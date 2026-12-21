@@ -5819,7 +5819,22 @@ private:
         if (slot.sampled == LLAMA_TOKEN_NULL || llama_vocab_is_eog(vocab, slot.sampled)) {
             return false;
         }
-        if (slot.deer_think_tokens < deer.min_think || (slot.deer_think_tokens - slot.deer_last_check) < deer.cooldown) {
+        // i423.5 (B7): Structural-closure guard & 2-stage adaptive <think> budget for compositional prompts
+        if (quality_guard_enabled && (slot.regime.fence_open || slot.regime.in_xml_tag ||
+                slot.regime.brace_depth > 0 || slot.regime.paren_depth > 0)) {
+            return false;
+        }
+        const int32_t n_pred_lim = (slot.task && slot.task->params.n_predict > 0) ? slot.task->params.n_predict : 4096;
+        const bool is_comp = quality_guard_enabled && slot.regime.compositional_prompt;
+        const int32_t soft_min_think = is_comp
+            ? std::min<int32_t>(1000, std::max<int32_t>(deer.min_think, n_pred_lim / 4))
+            : deer.min_think;
+        const int32_t hard_budget_think = is_comp
+            ? std::min<int32_t>(1500, std::max<int32_t>(soft_min_think + 200, (n_pred_lim * 2) / 5))
+            : std::max<int32_t>(deer.min_think * 6, 1800);
+        const bool in_stage2 = (slot.deer_think_tokens >= hard_budget_think) ||
+            (slot.n_remaining() != -1 && slot.n_remaining() <= std::min<int32_t>(2200, n_pred_lim / 2));
+        if (slot.deer_think_tokens < soft_min_think || (slot.deer_think_tokens - slot.deer_last_check) < deer.cooldown) {
             return false;
         }
         if (slot.prompt.n_tokens() + 2 >= slot.n_ctx) {
@@ -5828,8 +5843,17 @@ private:
         if (slot.n_remaining() != -1 && (slot.n_remaining() - (slot.sink_held ? 1 : 0)) < 3) {
             return false;
         }
-        if (!deer_has_transition_marker(slot.deer_recent_text)) {
-            return false;
+        if (!in_stage2) {
+            if (!deer_has_transition_marker(slot.deer_recent_text)) {
+                return false;
+            }
+        } else {
+            // Stage 2: allow probing at clean sentence/newline boundaries even without an explicit transition marker
+            const bool clean_boundary = !slot.deer_recent_text.empty() &&
+                (slot.deer_recent_text.back() == '\n' || slot.deer_recent_text.back() == '.');
+            if (!clean_boundary && !deer_has_transition_marker(slot.deer_recent_text)) {
+                return false;
+            }
         }
         if (!slot.task->params.sampling.grammar.empty() && slot.task->params.sampling.grammar_lazy) {
             if (!slot.smpl) {
@@ -6034,12 +6058,8 @@ private:
         if (!deer.enabled || !slot.task || slot.task->type != SERVER_TASK_TYPE_COMPLETION || !slot.task->need_sampling()) {
             return;
         }
-        // B7 (i414.6): Suppress DEER early </think> exit on compositional/structured-artifact prompts (SVG/HTML/layered)
-        if (quality_guard_enabled && slot.regime.compositional_prompt) {
-            slot.deer_in_think = false;
-            slot.deer_probe_tok = LLAMA_TOKEN_NULL;
-            return;
-        }
+        // B7 (i423.5): Keep DEER armed on compositional prompts; deer_should_probe/deer_handle_probe apply
+        // the structural-closure guard + 2-stage adaptive <think> budget so HTML/SVG prompts still emit output.
 
         slot.deer_think_start_tok = deer.think_start_tok;
         slot.deer_probe_tok       = deer.think_end_tok;
@@ -6451,13 +6471,35 @@ private:
         const float p_max = deer_probe_p_max(slot, tok_idx_probe);
         deer.total_probes++;
 
-        const bool high_conf = std::isfinite(p_max) && p_max >= deer.lambda;
+        const int32_t n_pred_lim = (slot.task && slot.task->params.n_predict > 0) ? slot.task->params.n_predict : 4096;
+        const bool is_comp = quality_guard_enabled && slot.regime.compositional_prompt;
+        const int32_t soft_min_think = is_comp
+            ? std::min<int32_t>(1000, std::max<int32_t>(deer.min_think, n_pred_lim / 4))
+            : deer.min_think;
+        const int32_t hard_budget_think = is_comp
+            ? std::min<int32_t>(1500, std::max<int32_t>(soft_min_think + 200, (n_pred_lim * 2) / 5))
+            : std::max<int32_t>(deer.min_think * 6, 1800);
+        const bool in_stage2 = (slot.deer_think_tokens >= hard_budget_think) ||
+            (slot.n_remaining() != -1 && slot.n_remaining() <= std::min<int32_t>(2200, n_pred_lim / 2));
+        float eff_lambda = deer.lambda;
+        int   req_consec = is_comp ? std::max(2, deer.consec) : deer.consec;
+        if (in_stage2) {
+            const float over = (float) std::max<int32_t>(0, slot.deer_think_tokens - hard_budget_think);
+            const float frac = std::min(1.0f, over / 300.0f);
+            eff_lambda = std::max(0.50f, deer.lambda - frac * (deer.lambda - 0.50f));
+            if (is_comp && slot.n_remaining() != -1 && slot.n_remaining() <= 2048) {
+                eff_lambda = std::min(eff_lambda, 0.25f);
+            }
+            req_consec = 1;
+        }
+
+        const bool high_conf = std::isfinite(p_max) && p_max >= eff_lambda;
         if (high_conf) {
             slot.deer_consec_hits++;
         } else {
             slot.deer_consec_hits = 0;
         }
-        const bool accept_exit = high_conf && slot.deer_consec_hits >= deer.consec;
+        const bool accept_exit = high_conf && slot.deer_consec_hits >= req_consec;
 
         if (accept_exit) {
             slot.deer_in_think    = false;
@@ -6793,7 +6835,8 @@ private:
 
                 GGML_ASSERT(accepted.size() >= 1);
 
-                // Phase 2B (i412.5 B3): Zero-extra-pass logit-margin oracle & coalesced speculative cut
+                const size_t n_acc_pre_b3 = accepted.size() > 0 ? (accepted.size() - 1) : 0;
+                // Phase 2B (i412.5 + i423.5 B3): Zero-extra-pass logit-margin oracle & coalesced speculative cut
                 // Cutting accepted at t_star >= 1 forces t_star to re-evaluate as t==0 (exact Top-6 via B1) on the next step
                 // using ONE single coalesced seq_rm (zero double seq_rm, zero KV state risk!).
                 if (quality_guard_enabled && vocab_risk.built() && !is_tree && !slot.spec_is_replay &&
@@ -6825,9 +6868,9 @@ private:
                                     ((f1 & VF_ARTIFACT_END) != 0);
                                 const bool crit_flip = !sim.in_think && (delta < 1.15f) &&
                                     (r1 == RISK_CRITICAL || r2 == RISK_CRITICAL);
-                                const bool prose_flip = !sim.in_think && (
-                                    (delta < 0.55f) ||
-                                    (delta < 1.05f && is_stem_or_leading_space_pair(vocab_risk, v1, v2)));
+                                const bool prose_flip = !sim.in_think && step_skips[u_idx] >= 2 && (
+                                    (delta < 0.35f) ||
+                                    (delta < 0.70f && is_stem_or_leading_space_pair(vocab_risk, v1, v2)));
                                 if (crit_flip || prose_flip || xml_defect || bad_close) {
                                     t_star = (int32_t) t;
                                     break;
@@ -6958,13 +7001,15 @@ private:
                     SLT_INF(slot, "accepted %2zu/%2zu draft tokens\n", accepted.size() - 1, n_draft);
                 }
 
-                common_speculative_accept(spec.get(), slot.id, accepted.size() - 1);
+                // i423.5: Feed pre-B3 acceptance into GateCost/Burst so quality cuts do not poison lambda() or burst EMA
+                const size_t n_acc_gate = (n_acc_pre_b3 > 0) ? n_acc_pre_b3 : (accepted.size() - 1);
+                common_speculative_accept(spec.get(), slot.id, n_acc_gate);
 
                 if (!is_tree && !slot.spec_is_replay && synth_probs.empty()) {
                     const double verify_ms = (!last_decode_has_prompt && n_active_in_view == 1) ? last_decode_ms : 0.0;
                     common_speculative_record_verify(
                             slot.spec, slot.id, verify_ms,
-                            (uint16_t) (1 + n_draft), (uint16_t) (accepted.size() - 1),
+                            (uint16_t) (1 + n_draft), (uint16_t) n_acc_gate,
                             slot_y.data(), slot_y.size());
                 }
 
