@@ -3765,7 +3765,7 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
     auto * lctx = static_cast<llama_context *>(user_data);
 
     if (dst == nullptr) {
-        return lctx->moe_cache && lctx->moe_cache->prepare_cpu(src, graph);
+        return lctx->moe_cache && lctx->moe_cache->prepare_cpu(src);
     }
 
     // the slot maps of the MoE cache

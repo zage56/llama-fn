@@ -1287,12 +1287,6 @@ struct linux_uring_ctx {
             ring_fd = (int) syscall(__NR_io_uring_setup, 128u, &p);
         }
         if (ring_fd < 0) {
-            // i445 (P0 operational guard): Warn loudly if io_uring is blocked (e.g., Docker default seccomp)
-            const int err = errno;
-            if (err == EPERM || err == ENOSYS) {
-                LLAMA_LOG_WARN("llama_moe_cache: io_uring_setup blocked (errno=%d: %s) — falling back to sync pread (check Docker seccomp!)\n",
-                    err, strerror(err));
-            }
             return false;
         }
         sq_entries = p.sq_entries;
@@ -3163,9 +3157,6 @@ struct llama_moe_cache::impl {
     ggml_tensor *        deferred_cpu_info_raw  = nullptr;
     ggml_tensor *        deferred_cpu_info_w    = nullptr;
     bool                 dyn_sg_enable          = [] { const char * v = getenv("LLAMA_MOE_DYNAMIC_SG"); return v != nullptr && atoi(v) != 0; }();
-    // i446 (100% lossless Pillar A): Deferred-Epoch Zero-Sync GPU MoE (uses GPU-resident slot_map_dev once cache is warm)
-    const bool           zero_sync_gpu_enable   = [] { const char * v = getenv("LLAMA_MOE_ZERO_SYNC_GPU"); return v == nullptr || atoi(v) != 0; }();
-    bool                 deferred_epoch_active  = false;
     const float          dyn_sg_thresh          = [] { const char * v = getenv("LLAMA_MOE_DYNAMIC_SG_THRESH"); return v && *v ? std::clamp((float) atof(v), 0.50f, 1.0f) : 0.985f; }();
     std::vector<uint8_t> dyn_sg_active;
     std::vector<uint8_t> dyn_sg_high_streak;
@@ -5473,8 +5464,7 @@ struct llama_moe_cache::impl {
             const size_t sg_log_t = (sg_async_refresh && n_sg > 0 && !full_res_g && (sg_refresh_n > 0 || sg_refresh_edge_n > 0 || sg_prompt)) ? (1 + n_sg) : 0;
             const bool have_sg_edge = has_sg_edges();
             const size_t n_edge_g = have_sg_edge ? (g.layers.size() - n_sg) : 0;
-            const bool zero_sync_g = zero_sync_gpu_enable && h2d_defer_on && !is_draft_model && !g.pinned_full && !full_res_g;
-            const size_t n_slot_map_dev = (full_res_g || g.tid_preresolve || zero_sync_g) ? g.layers.size() : (n_sg + n_edge_g);
+            const size_t n_slot_map_dev = (full_res_g || g.tid_preresolve) ? g.layers.size() : (n_sg + n_edge_g);
             size_t n_rb = 0;
             for (int32_t il : g.layers) {
                 if (is_supergraph_layer(il) || route_bias_alpha > 0.0f || base_layer_rb_alpha(il) > 0.0f) { n_rb++; }
@@ -5649,8 +5639,7 @@ struct llama_moe_cache::impl {
                     l.route_bias_sg_host.assign((size_t) g.ref[0]->ne[2], -1e6f);
                 }
                 const bool full_res_g_il = g.pinned_full || (g.n_slots >= (int32_t) g.layers.size() * (int32_t) g.ref[0]->ne[2]);
-                const bool zero_sync_g_il = zero_sync_gpu_enable && h2d_defer_on && !is_draft_model && !g.pinned_full && !full_res_g_il;
-                if (sg || edge_draft || full_res_g_il || g.tid_preresolve || zero_sync_g_il) {
+                if (sg || edge_draft || full_res_g_il || g.tid_preresolve) {
                     l.slot_map_dev = ggml_new_tensor_2d(meta_ctx, GGML_TYPE_I32, 1, g.ref[0]->ne[2]);
                     ggml_format_name(l.slot_map_dev, "moe_cache.slot_map_dev-%d", il);
                 }
@@ -7829,20 +7818,17 @@ struct llama_moe_cache::impl {
         return e_zero;
     }
 
-    bool prepare_cpu(const ggml_tensor * cpu_map, ggml_cgraph * graph = nullptr) {
+    bool prepare_cpu(const ggml_tensor * cpu_map) {
         const auto it = layer_of_cpu_map.find(cpu_map);
         if (it == layer_of_cpu_map.end()) {
             return false;
         }
-        const int32_t il = it->second;
-        const layer & l = layers[il];
-        const group & g = groups[l.ig];
-        if (deferred_epoch_active && graph != nullptr && l.slot_map_cpu != nullptr) {
-            copy(devices[g.id].backend, l.slot_map_cpu, nullptr, graph);
-        }
         if (async_populate && ram_hook_registered) {
             return true;
         }
+        const int32_t il = it->second;
+        const layer & l = layers[il];
+        const group & g = groups[l.ig];
         if (g.ram.active() && (!l.cpu_experts.empty() || pop_st.active)) {
             using clk = std::chrono::steady_clock;
             const clk::time_point tw0 = timing ? clk::now() : clk::time_point();
@@ -7928,15 +7914,12 @@ struct llama_moe_cache::impl {
 
         GGML_ASSERT(backend == devices[g.id].backend);
 
-        const bool deferred_cpu_entry = (dst == nullptr);
-        const ggml_tensor * match_src = deferred_cpu_entry ? l.cpu_map : dst;
-
         // the get_rows that looks up the slots of the selected experts
         const int n_nodes = ggml_graph_n_nodes(graph);
         const ggml_tensor * lookup = nullptr;
         for (int i = 0; i < n_nodes && lookup == nullptr; ++i) {
             const ggml_tensor * node = ggml_graph_node(graph, i);
-            if (node->op == GGML_OP_GET_ROWS && node->src[0] == match_src) {
+            if (node->op == GGML_OP_GET_ROWS && node->src[0] == dst) {
                 lookup = node;
             }
         }
@@ -8028,16 +8011,7 @@ struct llama_moe_cache::impl {
         // i416.1 + i420: Try HIP-graph-safe coherent router mailbox first (zero SDMA D2H, zero KFD ioctl!)
         // Unwrap RESHAPE/CONT/VIEW so n_tok > 1 (where selected_experts is ggml_cont'd) matches argsort->data published by topk_moe_cuda.
         bool used_mailbox = false;
-        if (deferred_cpu_entry && sel->data != nullptr && !has_pred) {
-            // i446: In deferred-epoch CPU-only entry, ggml_backend_sched already copied sel to CPU RAM!
-            memcpy(ids.data(), sel->data, sel_nb);
-            if (has_weights) {
-                weights_buf.resize(ids.size());
-                ggml_backend_tensor_get_async(backend, wt_t, weights_buf.data(), 0, wt_nb);
-                ggml_backend_synchronize(backend);
-            }
-            used_mailbox = true;
-        } else if (!has_pred && n_tok <= 16 && devices[g.id].read_router_mailbox_fn != nullptr) {
+        if (!has_pred && n_tok <= 16 && devices[g.id].read_router_mailbox_fn != nullptr) {
             if (has_weights) {
                 weights_buf.resize(ids.size());
             }
@@ -8108,10 +8082,7 @@ struct llama_moe_cache::impl {
 
         // part of the misses is computed on the CPU once the cache is full, the carry keeps the share right on average
         // Super-Graph layers use full admission (share_q = 0) during prompt eval so prompt topic experts populate VRAM before decode
-        // i446: Under deferred_cpu_entry (slot_map_dev already ran S_gpu_moe), 100% of VRAM misses go to CPU for step t
-        // while hot RAM misses promote asynchronously for step t+1.
-        const uint32_t share_q = deferred_cpu_entry ? 65536u
-            : (has_cpu && g.lru.n_filled == g.lru.capacity() && !is_supergraph_layer(il) ? cpu_share_q : 0);
+        const uint32_t share_q = has_cpu && g.lru.n_filled == g.lru.capacity() && !is_supergraph_layer(il) ? cpu_share_q : 0;
         auto n_cpu = [&](size_t n_miss) {
             const uint64_t acc = (uint64_t) n_miss*share_q + l.cpu_acc;
             l.cpu_acc = acc & 0xffff;
@@ -9528,9 +9499,7 @@ struct llama_moe_cache::impl {
         st.bytes  += bytes + commit_bytes;
 
         // pinned ring H2D avoids ROCm/HIP synchronous pageable-memory staging on every layer
-        if (dst != nullptr) {
-            set_meta_async(backend, dst, l.slot_map->data, ggml_nbytes(l.slot_map));
-        }
+        set_meta_async(backend, dst, l.slot_map->data, ggml_nbytes(l.slot_map));
 
         // i431.1: Check both fills and layer_defer_fills for cross-layer evictions so evicted SG/route_bias layers stay synced
         const bool any_fills = !fills.empty() || !layer_defer_fills.empty();
@@ -10091,27 +10060,8 @@ bool llama_moe_cache::begin_decode_step(int64_t n_tokens, int64_t n_outputs, con
     }
     const bool tid_topo_changed = pimpl->resolve_tid_groups(n_tokens, tokens);
     pimpl->cooc_prefetch_pre_l0(n_tokens, tokens);
-    bool deferred_epoch_changed = false;
-    if (pimpl->zero_sync_gpu_enable && pimpl->h2d_defer_on && !pimpl->is_draft_model && !pimpl->has_sg_mode()) {
-        bool all_full = !pimpl->groups.empty();
-        for (const auto & g : pimpl->groups) {
-            if (g.lru.n_filled < g.lru.capacity() || g.pinned_full) { all_full = false; break; }
-        }
-        const bool want_de = all_full && n_tokens >= 1 && n_tokens <= 16 && n_outputs == n_tokens;
-        if (want_de != pimpl->deferred_epoch_active) {
-            pimpl->deferred_epoch_active = want_de;
-            deferred_epoch_changed = true;
-            if (want_de) {
-                for (size_t il = 0; il < pimpl->layers.size(); ++il) {
-                    if (pimpl->layers[il].slot_map_dev != nullptr) {
-                        pimpl->sync_route_bias((int32_t) il);
-                    }
-                }
-            }
-        }
-    }
     if (!pimpl->has_sg_mode()) {
-        return tid_topo_changed || deferred_epoch_changed;
+        return tid_topo_changed;
     }
     const int32_t prev = pimpl->sg_refresh_mode;
     auto wait_stage = [&]() {
@@ -10986,19 +10936,21 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
         return { il, ggml_reshape_2d(ctx0, slots, selected_experts->ne[0], selected_experts->ne[1]), nullptr, nullptr };
     }
 
-    // i446 (100% lossless): Deferred-Epoch Zero-Sync GPU MoE — once VRAM cache is full, read GPU-resident slot_map_dev
-    // directly for S_gpu_moe (fusing Attn+Router+S_gpu_moe into 1 HIP graph, eliminating 40 GPU splits & 40 slot_map H2Ds),
-    // while cpu_map triggers copy() on CPU Split 2 cleanly!
-    const bool use_deferred_zero_sync = pimpl->deferred_epoch_active && !sg_direct &&
-        il >= 0 && il < (int32_t) pimpl->layers.size() &&
-        pimpl->layers[il].slot_map_dev != nullptr && cpu_map != nullptr &&
-        selected_experts->ne[1] >= 1 && selected_experts->ne[1] <= 16;
-
     // the slot map is a host weight, so the scheduler starts a new split here and copies it with the copy callback
     // the callback reads the selected experts, uploads the missing ones and updates the slot map
-    ggml_tensor * slots = ggml_get_rows(ctx0, use_deferred_zero_sync ? pimpl->layers[il].slot_map_dev : slot_map, ids); // [1, n_expert_used*n_tokens]
+    ggml_tensor * slots = ggml_get_rows(ctx0, slot_map, ids); // [1, n_expert_used*n_tokens]
     if (!ggml_backend_supports_op(pimpl->backend(il), slots)) {
         return {};
+    }
+    if (il >= 0 && il < (int32_t) pimpl->layers.size()) {
+        auto & l_il = pimpl->layers[il];
+        auto & aux_map = l_il.graph_aux_by_slots;
+        if (aux_map.size() >= 64 && aux_map.find(slots) == aux_map.end()) {
+            auto oldest = std::min_element(aux_map.begin(), aux_map.end(),
+                [](const auto & a, const auto & b) { return a.second.seq < b.second.seq; });
+            if (oldest != aux_map.end()) { aux_map.erase(oldest); }
+        }
+        aux_map[slots] = { pred_next_experts, layer.weights, g.res, g.ctx0, cur_gf_nodes, ++l_il.graph_aux_seq };
     }
     ggml_backend_sched_set_tensor_backend(g.sched, slots, pimpl->backend(il));
     g.cb(slots, "ffn_moe_slots", il);
@@ -11010,21 +10962,9 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
 
     // the misses computed from the host experts, read after the lookup has picked them
     ggml_tensor * cpu_ids = nullptr;
-    ggml_tensor * cpu_ids_raw = nullptr;
     if (cpu_map != nullptr) {
-        cpu_ids_raw = ggml_get_rows(ctx0, cpu_map, ids); // [1, n_expert_used*n_tokens]
-        cpu_ids = ggml_reshape_2d(ctx0, cpu_ids_raw, selected_experts->ne[0], selected_experts->ne[1]);
-    }
-    if (il >= 0 && il < (int32_t) pimpl->layers.size()) {
-        auto & l_il = pimpl->layers[il];
-        auto & aux_map = l_il.graph_aux_by_slots;
-        const ggml_tensor * aux_key = (use_deferred_zero_sync && cpu_ids_raw != nullptr) ? cpu_ids_raw : slots;
-        if (aux_map.size() >= 64 && aux_map.find(aux_key) == aux_map.end()) {
-            auto oldest = std::min_element(aux_map.begin(), aux_map.end(),
-                [](const auto & a, const auto & b) { return a.second.seq < b.second.seq; });
-            if (oldest != aux_map.end()) { aux_map.erase(oldest); }
-        }
-        aux_map[aux_key] = { pred_next_experts, layer.weights, g.res, g.ctx0, cur_gf_nodes, ++l_il.graph_aux_seq };
+        cpu_ids = ggml_get_rows(ctx0, cpu_map, ids); // [1, n_expert_used*n_tokens]
+        cpu_ids = ggml_reshape_2d(ctx0, cpu_ids, selected_experts->ne[0], selected_experts->ne[1]);
     }
 
     ggml_tensor * renorm = nullptr;
@@ -11168,8 +11108,8 @@ bool llama_moe_cache::copy(ggml_backend_t backend, const ggml_tensor * src, ggml
     return pimpl->copy(backend, src, dst, graph);
 }
 
-bool llama_moe_cache::prepare_cpu(const ggml_tensor * cpu_map, ggml_cgraph * graph) {
-    return pimpl->prepare_cpu(cpu_map, graph);
+bool llama_moe_cache::prepare_cpu(const ggml_tensor * cpu_map) {
+    return pimpl->prepare_cpu(cpu_map);
 }
 
 int64_t llama_moe_cache::copy_experts(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, int64_t e, int64_t last, int64_t dst_e_off) {

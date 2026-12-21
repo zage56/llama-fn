@@ -125,7 +125,7 @@ public:
     bool copy(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph);
 
     // reap in-flight Tier-2 RAM loads before a non-empty MoE CPU split runs (called via copy callback with dst == nullptr)
-    bool prepare_cpu(const ggml_tensor * cpu_map, ggml_cgraph * graph = nullptr);
+    bool prepare_cpu(const ggml_tensor * cpu_map);
 
     // for large batches: copy the experts of w that are in the cache, starting at expert e and up to expert last, to the copy dst of w
     // dst_e_off: expert index offset in dst (0 for full-layer dst, chunk start c0 for i384 chunked dst)
