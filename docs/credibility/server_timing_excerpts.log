@@ -1,0 +1,86 @@
+0.54.945.289 I common_speculative_init: SAM-Decoding enabled (max_tokens=131072, skip_l=6, ndraft=15)
+0.55.447.234 I === ENGINE MODE: LOSSY-OPTIMIZED (LLAMA_MOE_CACHE_ROUTE_BIAS, LLAMA_MOE_SSD_ASYNC_TAIL, DEER) ===
+24.35.711.373 I slot print_timing: id  0 | task 0 | draft acceptance = 0.30245 (17545 accepted / 58009 generated), mean len =  2.98
+24.35.711.441 I spec common_specu: SAM-Decoding stats: sam_skips=534, sam_extends=1913
+24.35.711.453 I slot print_timing: id  0 | task 0 | step breakdown   =  153.4 ms/step (steps=8858, graphs=39243) | sched=135.9ms [gpu=8.5ms (launch=7.8, drain=0.7), cpu_moe=39.4ms, moe_io_cb=81.1ms, wait_pref=7.5ms] | non_sched=17.5ms
+36.19.950.472 I slot print_timing: id  0 | task 15226 | draft acceptance = 0.31972 ( 7554 accepted / 23627 generated), mean len =  2.65
+36.19.950.509 I spec common_specu: SAM-Decoding stats: sam_skips=660, sam_extends=2884
+36.19.950.517 I slot print_timing: id  0 | task 15226 | step breakdown   =  142.9 ms/step (steps=4567, graphs=19576) | sched=124.3ms [gpu=11.0ms (launch=10.4, drain=0.6), cpu_moe=36.6ms, moe_io_cb=70.5ms, wait_pref=6.7ms] | non_sched=18.7ms
+57.15.171.274 I slot print_timing: id  0 | task 22437 | draft acceptance = 0.33681 (16437 accepted / 48802 generated), mean len =  2.60
+57.15.171.311 I spec common_specu: SAM-Decoding stats: sam_skips=1011, sam_extends=4327
+57.15.171.319 I slot print_timing: id  0 | task 22437 | step breakdown   =  116.9 ms/step (steps=10290, graphs=36587) | sched=101.2ms [gpu=7.4ms (launch=7.0, drain=0.4), cpu_moe=28.8ms, moe_io_cb=59.4ms, wait_pref=5.9ms] | non_sched=15.6ms
+78.10.481.977 I slot print_timing: id  0 | task 35503 | draft acceptance = 0.25428 (15503 accepted / 60969 generated), mean len =  2.43
+78.10.482.016 I spec common_specu: SAM-Decoding stats: sam_skips=1416, sam_extends=6693
+78.10.482.023 I slot print_timing: id  0 | task 35503 | step breakdown   =  110.9 ms/step (steps=10820, graphs=35220) | sched=95.5ms [gpu=6.0ms (launch=5.6, drain=0.4), cpu_moe=26.7ms, moe_io_cb=56.9ms, wait_pref=6.2ms] | non_sched=15.5ms
+88.05.357.609 I slot print_timing: id  0 | task 47658 | draft acceptance = 0.31878 ( 7521 accepted / 23593 generated), mean len =  2.42
+88.05.357.650 I spec common_specu: SAM-Decoding stats: sam_skips=1505, sam_extends=7519
+88.05.357.656 I slot print_timing: id  0 | task 47658 | step breakdown   =  102.8 ms/step (steps=5303, graphs=17271) | sched=88.3ms [gpu=6.7ms (launch=6.3, drain=0.4), cpu_moe=24.2ms, moe_io_cb=52.6ms, wait_pref=5.1ms] | non_sched=14.5ms
+92.38.994.534 I slot print_timing: id  0 | task 53522 | draft acceptance = 0.36248 ( 2873 accepted /  7926 generated), mean len =  2.22
+92.38.994.571 I spec common_specu: SAM-Decoding stats: sam_skips=1511, sam_extends=7759
+92.38.994.578 I slot print_timing: id  0 | task 53522 | step breakdown   =   98.0 ms/step (steps=2352, graphs=7765) | sched=83.0ms [gpu=8.3ms (launch=7.9, drain=0.4), cpu_moe=20.9ms, moe_io_cb=49.8ms, wait_pref=4.5ms] | non_sched=15.0ms
+106.01.667.948 I slot print_timing: id  0 | task 56099 | draft acceptance = 0.30577 ( 8723 accepted / 28528 generated), mean len =  2.97
+106.01.667.991 I spec common_specu: SAM-Decoding stats: sam_skips=1749, sam_extends=8617
+106.01.668.003 I slot print_timing: id  0 | task 56099 | step breakdown   =  169.3 ms/step (steps=4434, graphs=20718) | sched=151.8ms [gpu=8.2ms (launch=7.5, drain=0.6), cpu_moe=51.6ms, moe_io_cb=84.0ms, wait_pref=8.6ms] | non_sched=17.5ms
+107.24.535.232 I slot print_timing: id  0 | task 64394 | draft acceptance = 0.48074 (  649 accepted /  1350 generated), mean len =  3.67
+107.24.535.284 I spec common_specu: SAM-Decoding stats: sam_skips=1766, sam_extends=8643
+107.24.535.293 I slot print_timing: id  0 | task 64394 | step breakdown   =  128.2 ms/step (steps=243, graphs=790) | sched=111.9ms [gpu=15.3ms (launch=14.9, drain=0.4), cpu_moe=38.3ms, moe_io_cb=52.3ms, wait_pref=6.4ms] | non_sched=16.3ms
+108.23.704.832 I slot print_timing: id  0 | task 64642 | draft acceptance = 0.70000 (  217 accepted /   310 generated), mean len =  4.10
+108.23.704.902 I spec common_specu: SAM-Decoding stats: sam_skips=1768, sam_extends=8644
+108.23.704.914 I slot print_timing: id  0 | task 64642 | step breakdown   =  132.7 ms/step (steps=70, graphs=244) | sched=118.1ms [gpu=15.8ms (launch=15.5, drain=0.4), cpu_moe=42.0ms, moe_io_cb=54.8ms, wait_pref=5.8ms] | non_sched=14.6ms
+109.10.798.540 I slot print_timing: id  0 | task 64717 | draft acceptance = 0.65079 (   41 accepted /    63 generated), mean len =  3.05
+109.10.798.579 I spec common_specu: SAM-Decoding stats: sam_skips=1768, sam_extends=8645
+109.10.798.586 I slot print_timing: id  0 | task 64717 | step breakdown   =  124.2 ms/step (steps=20, graphs=65) | sched=120.5ms [gpu=16.6ms (launch=16.3, drain=0.3), cpu_moe=47.8ms, moe_io_cb=51.6ms, wait_pref=4.7ms] | non_sched=3.7ms
+110.18.637.714 I slot print_timing: id  0 | task 64741 | draft acceptance = 0.53824 (  380 accepted /   706 generated), mean len =  3.10
+110.18.637.750 I spec common_specu: SAM-Decoding stats: sam_skips=1772, sam_extends=8658
+110.18.637.758 I slot print_timing: id  0 | task 64741 | step breakdown   =  108.7 ms/step (steps=181, graphs=590) | sched=95.6ms [gpu=15.5ms (launch=15.2, drain=0.3), cpu_moe=27.9ms, moe_io_cb=47.7ms, wait_pref=4.7ms] | non_sched=13.1ms
+111.12.715.787 I slot print_timing: id  0 | task 64929 | draft acceptance = 0.54967 (  249 accepted /   453 generated), mean len =  4.28
+111.12.715.824 I spec common_specu: SAM-Decoding stats: sam_skips=1775, sam_extends=8669
+111.12.715.831 I slot print_timing: id  0 | task 64929 | step breakdown   =  122.1 ms/step (steps=76, graphs=265) | sched=107.8ms [gpu=15.8ms (launch=15.5, drain=0.4), cpu_moe=31.4ms, moe_io_cb=55.4ms, wait_pref=5.5ms] | non_sched=14.3ms
+121.29.268.825 I slot print_timing: id  0 | task 65010 | draft acceptance = 0.37520 ( 8678 accepted / 23129 generated), mean len =  2.62
+121.29.268.863 I spec common_specu: SAM-Decoding stats: sam_skips=1935, sam_extends=9330
+121.29.268.870 I slot print_timing: id  0 | task 65010 | step breakdown   =  105.5 ms/step (steps=5369, graphs=16865) | sched=91.1ms [gpu=8.8ms (launch=8.4, drain=0.4), cpu_moe=22.3ms, moe_io_cb=55.4ms, wait_pref=5.0ms] | non_sched=14.4ms
+128.11.644.295 I slot print_timing: id  0 | task 70551 | draft acceptance = 0.30940 ( 3676 accepted / 11881 generated), mean len =  2.27
+128.11.644.334 I spec common_specu: SAM-Decoding stats: sam_skips=1951, sam_extends=9727
+128.11.644.341 I slot print_timing: id  0 | task 70551 | step breakdown   =  121.6 ms/step (steps=2886, graphs=10655) | sched=106.4ms [gpu=6.8ms (launch=6.4, drain=0.4), cpu_moe=35.0ms, moe_io_cb=59.3ms, wait_pref=5.6ms] | non_sched=15.1ms
+129.10.503.104 I slot print_timing: id  0 | task 74375 | draft acceptance = 0.51744 (  267 accepted /   516 generated), mean len =  3.23
+129.10.503.141 I spec common_specu: SAM-Decoding stats: sam_skips=1953, sam_extends=9735
+129.10.503.149 I slot print_timing: id  0 | task 74375 | step breakdown   =  125.2 ms/step (steps=120, graphs=402) | sched=110.2ms [gpu=16.1ms (launch=15.7, drain=0.3), cpu_moe=38.4ms, moe_io_cb=50.2ms, wait_pref=5.8ms] | non_sched=15.0ms
+130.12.435.082 I slot print_timing: id  0 | task 74500 | draft acceptance = 0.48991 (  340 accepted /   694 generated), mean len =  3.14
+130.12.435.119 I spec common_specu: SAM-Decoding stats: sam_skips=1961, sam_extends=9745
+130.12.435.129 I slot print_timing: id  0 | task 74500 | step breakdown   =  110.4 ms/step (steps=159, graphs=512) | sched=96.9ms [gpu=15.1ms (launch=14.7, drain=0.4), cpu_moe=29.0ms, moe_io_cb=48.1ms, wait_pref=5.1ms] | non_sched=13.5ms
+131.21.922.730 I slot print_timing: id  0 | task 74665 | draft acceptance = 0.53067 (  346 accepted /   652 generated), mean len =  3.18
+131.21.922.787 I spec common_specu: SAM-Decoding stats: sam_skips=1967, sam_extends=9757
+131.21.922.798 I slot print_timing: id  0 | task 74665 | step breakdown   =  114.8 ms/step (steps=159, graphs=520) | sched=101.0ms [gpu=17.8ms (launch=17.5, drain=0.3), cpu_moe=30.8ms, moe_io_cb=47.8ms, wait_pref=4.9ms] | non_sched=13.8ms
+132.49.487.621 I slot print_timing: id  0 | task 74830 | draft acceptance = 0.46214 (  769 accepted /  1664 generated), mean len =  2.91
+132.49.487.678 I spec common_specu: SAM-Decoding stats: sam_skips=1983, sam_extends=9785
+132.49.487.687 I slot print_timing: id  0 | task 74830 | step breakdown   =  105.9 ms/step (steps=402, graphs=1279) | sched=92.1ms [gpu=11.0ms (launch=10.6, drain=0.4), cpu_moe=27.1ms, moe_io_cb=49.4ms, wait_pref=5.0ms] | non_sched=13.8ms
+133.39.457.488 I slot print_timing: id  0 | task 75241 | draft acceptance = 0.58993 (   82 accepted /   139 generated), mean len =  3.16
+133.39.457.558 I spec common_specu: SAM-Decoding stats: sam_skips=1983, sam_extends=9786
+133.39.457.570 I slot print_timing: id  0 | task 75241 | step breakdown   =  127.4 ms/step (steps=38, graphs=124) | sched=115.3ms [gpu=16.6ms (launch=16.3, drain=0.3), cpu_moe=40.5ms, moe_io_cb=53.1ms, wait_pref=5.3ms] | non_sched=12.1ms
+134.39.435.348 I slot print_timing: id  0 | task 75283 | draft acceptance = 0.53743 (  201 accepted /   374 generated), mean len =  2.58
+134.39.435.396 I spec common_specu: SAM-Decoding stats: sam_skips=1985, sam_extends=9789
+134.39.435.404 I slot print_timing: id  0 | task 75283 | step breakdown   =  116.2 ms/step (steps=127, graphs=415) | sched=103.8ms [gpu=15.9ms (launch=15.6, drain=0.3), cpu_moe=36.0ms, moe_io_cb=47.3ms, wait_pref=4.8ms] | non_sched=12.4ms
+135.57.008.226 I slot print_timing: id  0 | task 75420 | draft acceptance = 0.38547 (  451 accepted /  1170 generated), mean len =  2.96
+135.57.008.265 I spec common_specu: SAM-Decoding stats: sam_skips=1992, sam_extends=9825
+135.57.008.272 I slot print_timing: id  0 | task 75420 | step breakdown   =  114.7 ms/step (steps=230, graphs=726) | sched=101.0ms [gpu=11.8ms (launch=11.5, drain=0.3), cpu_moe=32.7ms, moe_io_cb=50.9ms, wait_pref=5.8ms] | non_sched=13.7ms
+136.57.092.143 I slot print_timing: id  0 | task 75659 | draft acceptance = 0.50662 (  306 accepted /   604 generated), mean len =  3.83
+136.57.092.181 I spec common_specu: SAM-Decoding stats: sam_skips=2002, sam_extends=9832
+136.57.092.189 I slot print_timing: id  0 | task 75659 | step breakdown   =  130.2 ms/step (steps=108, graphs=366) | sched=114.3ms [gpu=16.5ms (launch=16.2, drain=0.3), cpu_moe=38.4ms, moe_io_cb=53.9ms, wait_pref=5.8ms] | non_sched=15.9ms
+138.23.956.632 I slot print_timing: id  0 | task 75772 | draft acceptance = 0.42920 (  682 accepted /  1589 generated), mean len =  3.04
+138.23.956.673 I spec common_specu: SAM-Decoding stats: sam_skips=2011, sam_extends=9878
+138.23.956.680 I slot print_timing: id  0 | task 75772 | step breakdown   =  112.2 ms/step (steps=334, graphs=1072) | sched=97.4ms [gpu=13.4ms (launch=13.1, drain=0.3), cpu_moe=28.4ms, moe_io_cb=50.3ms, wait_pref=5.4ms] | non_sched=14.8ms
+139.33.270.960 I slot print_timing: id  0 | task 76122 | draft acceptance = 0.42443 (  410 accepted /   966 generated), mean len =  3.10
+139.33.270.997 I spec common_specu: SAM-Decoding stats: sam_skips=2022, sam_extends=9896
+139.33.271.005 I slot print_timing: id  0 | task 76122 | step breakdown   =  118.0 ms/step (steps=195, graphs=649) | sched=103.0ms [gpu=17.0ms (launch=16.7, drain=0.3), cpu_moe=30.6ms, moe_io_cb=50.3ms, wait_pref=5.5ms] | non_sched=14.9ms
+143.44.100.824 I slot print_timing: id  0 | task 76332 | draft acceptance = 0.34452 ( 2320 accepted /  6734 generated), mean len =  2.42
+143.44.100.881 I spec common_specu: SAM-Decoding stats: sam_skips=2037, sam_extends=10123
+143.44.100.891 I slot print_timing: id  0 | task 76332 | step breakdown   =  125.4 ms/step (steps=1631, graphs=5355) | sched=109.7ms [gpu=10.1ms (launch=9.7, drain=0.3), cpu_moe=25.4ms, moe_io_cb=69.2ms, wait_pref=5.2ms] | non_sched=15.7ms
+144.57.883.365 I slot print_timing: id  0 | task 78104 | draft acceptance = 0.46937 (  544 accepted /  1159 generated), mean len =  3.21
+144.57.883.409 I spec common_specu: SAM-Decoding stats: sam_skips=2045, sam_extends=10146
+144.57.883.416 I slot print_timing: id  0 | task 78104 | step breakdown   =  115.1 ms/step (steps=246, graphs=789) | sched=101.3ms [gpu=12.2ms (launch=11.9, drain=0.4), cpu_moe=33.0ms, moe_io_cb=50.9ms, wait_pref=5.5ms] | non_sched=13.7ms
+146.36.344.498 I slot print_timing: id  0 | task 78361 | draft acceptance = 0.56250 (    9 accepted /    16 generated), mean len =  2.80
+146.36.344.537 I spec common_specu: SAM-Decoding stats: sam_skips=2045, sam_extends=10146
+146.36.344.543 I slot print_timing: id  0 | task 78361 | step breakdown   =  155.9 ms/step (steps=5, graphs=19) | sched=153.2ms [gpu=27.3ms (launch=26.6, drain=0.7), cpu_moe=64.1ms, moe_io_cb=55.6ms, wait_pref=6.7ms] | non_sched=2.7ms
+149.18.379.820 I slot print_timing: id  0 | task 78376 | draft acceptance = 0.43333 (   26 accepted /    60 generated), mean len =  3.17
+149.18.379.870 I spec common_specu: SAM-Decoding stats: sam_skips=2046, sam_extends=10147
+149.18.379.879 I slot print_timing: id  0 | task 78376 | step breakdown   =  158.9 ms/step (steps=12, graphs=38) | sched=145.3ms [gpu=24.0ms (launch=23.6, drain=0.4), cpu_moe=61.7ms, moe_io_cb=53.0ms, wait_pref=6.9ms] | non_sched=13.6ms

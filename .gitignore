@@ -1,0 +1,22 @@
+# Build artifacts
+engine/build*/
+*.o
+*.a
+*.so
+*.so.*
+
+# Python
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Logs & temporary benchmark outputs
+*.log
+!docs/credibility/*.log
+*.err
+*.out
+*.bak
+*.orig
+*.rej
+*.swp
+/tmp/

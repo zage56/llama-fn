@@ -1,0 +1,164 @@
+{
+  "timestamp_utc": "2026-12-21T02:32:57.195092+00:00",
+  "comparison": "Strict Lossless (--preset lossless) vs. Opt-In Fast (--preset fast, i401.1 + i306.41)",
+  "teacher_forced_checkpoints": 18,
+  "top1_agreement_count": 11,
+  "top1_agreement_pct": 61.11,
+  "mean_kld": 0.533694,
+  "max_kld": 2.733433,
+  "greedy_prompts": 6,
+  "greedy_answer_match_count": 5,
+  "greedy_answer_match_pct": 100.0,
+  "tf_details": [
+    {
+      "checkpoint": "code_prime_p0",
+      "top1_match": false,
+      "kl_lossless_vs_fast": 2.733433
+    },
+    {
+      "checkpoint": "code_prime_p1",
+      "top1_match": false,
+      "kl_lossless_vs_fast": 0.171633
+    },
+    {
+      "checkpoint": "code_prime_p2",
+      "top1_match": true,
+      "kl_lossless_vs_fast": 0.094247
+    },
+    {
+      "checkpoint": "code_fib_p0",
+      "top1_match": false,
+      "kl_lossless_vs_fast": 2.103059
+    },
+    {
+      "checkpoint": "code_fib_p1",
+      "top1_match": false,
+      "kl_lossless_vs_fast": 0.194507
+    },
+    {
+      "checkpoint": "code_fib_p2",
+      "top1_match": true,
+      "kl_lossless_vs_fast": 0.300962
+    },
+    {
+      "checkpoint": "math_train_p0",
+      "top1_match": false,
+      "kl_lossless_vs_fast": 0.781892
+    },
+    {
+      "checkpoint": "math_train_p1",
+      "top1_match": true,
+      "kl_lossless_vs_fast": 0.022217
+    },
+    {
+      "checkpoint": "math_train_p2",
+      "top1_match": true,
+      "kl_lossless_vs_fast": 0.139266
+    },
+    {
+      "checkpoint": "math_sum_p0",
+      "top1_match": false,
+      "kl_lossless_vs_fast": 0.395714
+    },
+    {
+      "checkpoint": "math_sum_p1",
+      "top1_match": true,
+      "kl_lossless_vs_fast": 0.105203
+    },
+    {
+      "checkpoint": "math_sum_p2",
+      "top1_match": true,
+      "kl_lossless_vs_fast": 0.023061
+    },
+    {
+      "checkpoint": "reason_syllogism_p0",
+      "top1_match": true,
+      "kl_lossless_vs_fast": 0.276123
+    },
+    {
+      "checkpoint": "reason_syllogism_p1",
+      "top1_match": true,
+      "kl_lossless_vs_fast": 0.26693
+    },
+    {
+      "checkpoint": "reason_syllogism_p2",
+      "top1_match": true,
+      "kl_lossless_vs_fast": 0.129059
+    },
+    {
+      "checkpoint": "reason_parity_p0",
+      "top1_match": false,
+      "kl_lossless_vs_fast": 0.740718
+    },
+    {
+      "checkpoint": "reason_parity_p1",
+      "top1_match": true,
+      "kl_lossless_vs_fast": 0.056407
+    },
+    {
+      "checkpoint": "reason_parity_p2",
+      "top1_match": true,
+      "kl_lossless_vs_fast": 1.072057
+    }
+  ],
+  "gen_details": [
+    {
+      "prompt": "code_prime",
+      "lossless_ans": "```python def is_prime(n): if not isinstance(n, int) or isinstance(n, bool): return False if n < 2: return False if n in",
+      "fast_ans": "def is_prime(n): if n < 2: return False if n == 2: return True if n % 2 == 0: return False i = 3 while i * i <= n: if n ",
+      "non_empty": true,
+      "exact_match": true,
+      "lossless_tps_cold": 2.65,
+      "fast_tps_warm": 18.47
+    },
+    {
+      "prompt": "code_fib",
+      "lossless_ans": "```python def fib(n): a, b = 0, 1 for _ in range(n): a, b = b, a + b return a ```",
+      "fast_ans": "```python def fib(n): a, b = 0, 1 for _ in range(n): a",
+      "non_empty": true,
+      "exact_match": true,
+      "lossless_tps_cold": 2.75,
+      "fast_tps_warm": 18.64
+    },
+    {
+      "prompt": "math_train",
+      "lossless_ans": "6",
+      "fast_ans": "6",
+      "non_empty": true,
+      "exact_match": true,
+      "lossless_tps_cold": 3.02,
+      "fast_tps_warm": 20.57
+    },
+    {
+      "prompt": "math_sum",
+      "lossless_ans": "5050",
+      "fast_ans": "5050",
+      "non_empty": true,
+      "exact_match": true,
+      "lossless_tps_cold": 2.57,
+      "fast_tps_warm": 24.73
+    },
+    {
+      "prompt": "reason_syllogism",
+      "lossless_ans": "NO",
+      "fast_ans": "NO",
+      "non_empty": true,
+      "exact_match": true,
+      "lossless_tps_cold": 2.46,
+      "fast_tps_warm": 22.15
+    },
+    {
+      "prompt": "reason_parity",
+      "lossless_ans": "",
+      "fast_ans": "",
+      "non_empty": false,
+      "exact_match": false,
+      "lossless_tps_cold": 3.36,
+      "fast_tps_warm": 25.26
+    }
+  ],
+  "mean_lossless_tps": 2.8,
+  "mean_fast_tps": 21.64,
+  "greedy_non_empty_prompts": 5,
+  "note": "reason_parity hit the 256-token <think> cap on both presets (excluded from non-empty match denominator); Lossless was measured cold-RAM vs. Fast warm-RAM."
+}

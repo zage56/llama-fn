@@ -1,0 +1,318 @@
+#!/usr/bin/env bash
+# Portable, hardware-auto-detecting launcher for llama-fn (DeepSeek-V4.1-Flash & MoE models)
+#
+# Usage:
+#   MODEL_PATH=/path/to/model.gguf DSPARK_PATH=/path/to/dspark.gguf ./scripts/run_server.sh --preset lossless
+#   MODEL_PATH=/path/to/model.gguf DSPARK_PATH=/path/to/dspark.gguf ./scripts/run_server.sh --preset fast
+#
+# Optional environment variables:
+#   MODEL_PATH          Path to primary GGUF shard 1 (required)
+#   DSPARK_PATH         Path to DSpark draft GGUF (optional; enables speculative decoding)
+#   LORA_PATH           Optional LoRA adapter GGUF
+#   MMPROJ_PATH         Optional vision mmproj GGUF
+#   LLAMA_API_KEY       Optional API key (disabled by default for localhost)
+#   HOST                Bind address (default: 127.0.0.1)
+#   PORT                Listen port (default: 8080)
+#   CTX                 Context length (default: 131072)
+#   VRAM_RESERVE_MIB    Free VRAM headroom to preserve (default: 2600)
+#   RAM_RESERVE_MIB     Free host RAM headroom to preserve (default: 16384)
+#   MOE_CACHE_MIB       Override auto-detected GPU MoE cache size (MiB)
+#   LLAMA_MOE_RAM_MIB   Override auto-detected Tier-2 Wired RAM cache size (MiB)
+#   THREADS             Override auto-detected physical CPU core count
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+
+PRESET="lossless"
+EXTRA_CLI=()
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --preset)
+            PRESET="${2:?--preset requires lossless or fast}"
+            shift 2
+            ;;
+        --preset=*)
+            PRESET="${1#*=}"
+            shift
+            ;;
+        *)
+            EXTRA_CLI+=("$1")
+            shift
+            ;;
+    esac
+done
+
+if [[ "$PRESET" != "lossless" && "$PRESET" != "fast" ]]; then
+    echo "Error: --preset must be 'lossless' or 'fast' (got '$PRESET')" >&2
+    exit 1
+fi
+
+BIN="${BIN:-$ROOT_DIR/engine/build-hip/bin/llama-server}"
+if [[ ! -x "$BIN" ]]; then
+    for cand in "$ROOT_DIR/engine/build/bin/llama-server" "$ROOT_DIR/engine/build-cuda/bin/llama-server"; do
+        if [[ -x "$cand" ]]; then BIN="$cand"; break; fi
+    done
+fi
+if [[ ! -x "$BIN" ]]; then
+    echo "Error: llama-server binary not found at $BIN (build the engine first; see README.md)" >&2
+    exit 1
+fi
+
+if [[ -z "${MODEL_PATH:-}" ]]; then
+    echo "Error: MODEL_PATH is required (path to primary GGUF file)" >&2
+    exit 1
+fi
+
+HOST="${HOST:-127.0.0.1}"
+PORT="${PORT:-8080}"
+CTX="${CTX:-131072}"
+BATCH_SIZE="${BATCH_SIZE:-256}"
+UBATCH_SIZE="${UBATCH_SIZE:-32}"
+VRAM_RESERVE_MIB="${VRAM_RESERVE_MIB:-2600}"
+RAM_RESERVE_MIB="${RAM_RESERVE_MIB:-16384}"
+
+# --- Auto-detect free GPU VRAM (ROCm sysfs -> rocm-smi -> nvidia-smi) ---
+detect_free_vram_mib() {
+    local used total
+    for card in /sys/class/drm/card*/device; do
+        if [[ -r "$card/mem_info_vram_total" && -r "$card/mem_info_vram_used" ]]; then
+            total=$(cat "$card/mem_info_vram_total" 2>/dev/null || echo 0)
+            used=$(cat "$card/mem_info_vram_used" 2>/dev/null || echo 0)
+            if (( total > 4294967296 )); then
+                echo $(( (total - used) / 1048576 ))
+                return
+            fi
+        fi
+    done
+    if command -v nvidia-smi >/dev/null 2>&1; then
+        nvidia-smi --query-gpu=memory.free --format=csv,noheader,nounits 2>/dev/null | head -n1 | tr -d ' '
+        return
+    fi
+    echo 0
+}
+
+# --- Auto-detect available host RAM (MiB) ---
+detect_avail_ram_mib() {
+    awk '/^MemAvailable:/ {printf "%d", $2 / 1024}' /proc/meminfo 2>/dev/null || echo 0
+}
+
+# --- Auto-detect physical CPU cores ---
+detect_phys_cores() {
+    if command -v lscpu >/dev/null 2>&1; then
+        local c s
+        c=$(lscpu -p=CORE,SOCKET 2>/dev/null | grep -v '^#' | sort -u | wc -l)
+        if (( c > 0 )); then echo "$c"; return; fi
+    fi
+    nproc 2>/dev/null || echo 8
+}
+
+# --- Auto-detect multi-NUMA ---
+HAS_MULTI_NUMA=0
+if [[ -d /sys/devices/system/node/node1 ]]; then
+    HAS_MULTI_NUMA=1
+fi
+
+PHYS_CORES="$(detect_phys_cores)"
+# Reserve 2 cores for HIP dispatch, io_uring, and ram_ring copy_pool on multi-core hosts
+DEFAULT_THREADS="$PHYS_CORES"
+if (( PHYS_CORES > 4 )); then DEFAULT_THREADS=$(( PHYS_CORES - 2 )); fi
+THREADS="${THREADS:-$DEFAULT_THREADS}"
+
+# Auto-size GPU MoE cache if not explicitly set
+if [[ -z "${MOE_CACHE_MIB:-}" ]]; then
+    FREE_VRAM_MIB=$(detect_free_vram_mib)
+    # Dense weights + KV + DSpark + LoRA/mmproj + prefill compute overhead (overridable via MOE_OVERHEAD_MIB)
+    if [[ -n "${MOE_OVERHEAD_MIB:-}" ]]; then
+        OVERHEAD_MIB="$MOE_OVERHEAD_MIB"
+    else
+        OVERHEAD_MIB=10500
+        if (( CTX <= 32768 )); then OVERHEAD_MIB=9500; fi
+        if [[ -n "${DSPARK_PATH:-}" ]]; then
+            OVERHEAD_MIB=$((OVERHEAD_MIB + ${LLAMA_DSPARK_MOE_CACHE_MIB:-1200}))
+        fi
+        if [[ -n "${LORA_PATH:-}" ]]; then OVERHEAD_MIB=$((OVERHEAD_MIB + 512)); fi
+        if [[ -n "${MMPROJ_PATH:-}" ]]; then OVERHEAD_MIB=$((OVERHEAD_MIB + 1024)); fi
+        if (( UBATCH_SIZE >= 1024 )); then
+            OVERHEAD_MIB=$((OVERHEAD_MIB + 5300))
+        elif (( UBATCH_SIZE >= 256 )); then
+            OVERHEAD_MIB=$((OVERHEAD_MIB + 4900))
+        elif (( UBATCH_SIZE >= 64 )); then
+            OVERHEAD_MIB=$((OVERHEAD_MIB + 2600))
+        fi
+    fi
+    if (( FREE_VRAM_MIB > OVERHEAD_MIB + VRAM_RESERVE_MIB + 1024 )); then
+        MOE_CACHE_MIB=$(( FREE_VRAM_MIB - OVERHEAD_MIB - VRAM_RESERVE_MIB ))
+    else
+        MOE_CACHE_MIB=4096
+    fi
+fi
+
+# Auto-size Tier-2 Wired RAM cache if not explicitly set
+if [[ -z "${LLAMA_MOE_RAM_MIB:-}" ]]; then
+    AVAIL_RAM_MIB=$(detect_avail_ram_mib)
+    DSPARK_RAM_MIB="${DSPARK_RAM_MIB:-0}"
+    if [[ -n "${DSPARK_PATH:-}" && "$DSPARK_RAM_MIB" == "0" ]]; then DSPARK_RAM_MIB=8700; fi
+    BUDGET=$(( AVAIL_RAM_MIB - RAM_RESERVE_MIB - DSPARK_RAM_MIB ))
+    if (( BUDGET > 4096 )); then
+        export LLAMA_MOE_RAM_MIB="$BUDGET"
+    else
+        export LLAMA_MOE_RAM_MIB=0
+    fi
+fi
+
+# --- Common Lossless Engine Foundation ---
+# AMD ROCm MES multi-queue stall workaround (ROCm/TheRock#9297, rocm-systems#18400) — gated to AMD GPUs (0x1002)
+if grep -q "0x1002" /sys/class/drm/card*/device/vendor 2>/dev/null; then
+    export GPU_MAX_HW_QUEUES="${GPU_MAX_HW_QUEUES:-2}"
+fi
+export LLAMA_MOE_RAM_QUANT="${LLAMA_MOE_RAM_QUANT:-native}"
+export LLAMA_MOE_RAM_NUMA="${LLAMA_MOE_RAM_NUMA:-$HAS_MULTI_NUMA}"
+# i269: Keep THP=0 by default to prevent synchronous compact_zone / lock_mm_and_find_vma hangs during long O_DIRECT runs; interleave balances dual-socket DDR4
+export LLAMA_MOE_RAM_HUGEPAGE="${LLAMA_MOE_RAM_HUGEPAGE:-0}"
+export LLAMA_MOE_RAM_NUMA_MODE="${LLAMA_MOE_RAM_NUMA_MODE:-interleave}"
+export LLAMA_MOE_IO_URING="${LLAMA_MOE_IO_URING:-1}"
+export LLAMA_MOE_CACHE_DIRECT_IO="${LLAMA_MOE_CACHE_DIRECT_IO:-1}"
+export LLAMA_DRAFT_MLOCK="${LLAMA_DRAFT_MLOCK:-0}"
+export LLAMA_MOE_CACHE_LOOKAHEAD="${LLAMA_MOE_CACHE_LOOKAHEAD:-0}"
+export LLAMA_MOE_ASYNC_POPULATE="${LLAMA_MOE_ASYNC_POPULATE:-1}"
+
+# Lossless DSpark + SAM-Decoding + AdapMoE + Live E[tok]/ms Draft Gate
+export LLAMA_DSPARK_MOE_CACHE_MIB="${LLAMA_DSPARK_MOE_CACHE_MIB:-1200}"
+export LLAMA_DSPARK_MOE_CACHE_CPU_SHARE="${LLAMA_DSPARK_MOE_CACHE_CPU_SHARE:-0.98}"
+export LLAMA_SPEC_CONF_SKIP_TIER3="${LLAMA_SPEC_CONF_SKIP_TIER3:-1}"
+export LLAMA_SPEC_CONF_MIN_L="${LLAMA_SPEC_CONF_MIN_L:-6}"
+export LLAMA_SPEC_NGRAM_CACHE_NDRAFT="${LLAMA_SPEC_NGRAM_CACHE_NDRAFT:-15}"
+export LLAMA_DSPARK_SUFFIX_EXTEND="${LLAMA_DSPARK_SUFFIX_EXTEND:-1}"
+export LLAMA_SPEC_SAM="${LLAMA_SPEC_SAM:-1}"
+export LLAMA_SPEC_SAM_SKIP_L="${LLAMA_SPEC_SAM_SKIP_L:-6}"
+export LLAMA_SPEC_SAM_NDRAFT="${LLAMA_SPEC_SAM_NDRAFT:-15}"
+export LLAMA_DSPARK_2PASS="${LLAMA_DSPARK_2PASS:-1}"
+export LLAMA_DSPARK_2PASS_THRESH="${LLAMA_DSPARK_2PASS_THRESH:-0.42}"
+export LLAMA_DSPARK_GATE="${LLAMA_DSPARK_GATE:-1}"
+export LLAMA_DSPARK_GATE_MIN_DC="${LLAMA_DSPARK_GATE_MIN_DC:-6.0}"
+export LLAMA_DSPARK_GATE_MIN_THR="${LLAMA_DSPARK_GATE_MIN_THR:-0.25}"
+export LLAMA_DSPARK_GATE_NO_FAST_SPLIT="${LLAMA_DSPARK_GATE_NO_FAST_SPLIT:-1}"
+export LLAMA_STEP_PROFILE="${LLAMA_STEP_PROFILE:-1}"
+export LLAMA_MOE_TIDEWAY="${LLAMA_MOE_TIDEWAY:-1}"
+export LLAMA_MOE_TIDEWAY_D2H="${LLAMA_MOE_TIDEWAY_D2H:-1}"
+export LLAMA_DSPARK_BURST="${LLAMA_DSPARK_BURST:-1}"
+export LLAMA_DSPARK_TREE="${LLAMA_DSPARK_TREE:-0}"
+export LLAMA_MOE_ADAP_ALLOC="${LLAMA_MOE_ADAP_ALLOC:-1}"
+
+export GGML_CUDA_ENABLE_UNIFIED_MEMORY=0
+export GGML_CUDA_GRAPH_CHUNK_SIZE=0
+export GGML_CUDA_GRAPH_OPT="${GGML_CUDA_GRAPH_OPT:-1}"
+# i346 / i384: Keep ub<=32 prompt eval on Tier-2 RAM (min_batch=64), use K=64 chunked GPU prefill for ub>=64 (min_batch=32)
+if [[ -z "${GGML_OP_OFFLOAD_MIN_BATCH:-}" ]]; then
+    if (( UBATCH_SIZE >= 64 )); then
+        export GGML_OP_OFFLOAD_MIN_BATCH=32
+    else
+        export GGML_OP_OFFLOAD_MIN_BATCH=64
+    fi
+fi
+export LLAMA_MOE_PREFILL_CHUNK="${LLAMA_MOE_PREFILL_CHUNK:-64}"
+export LLAMA_MOE_CACHE_SG_SHARE="${LLAMA_MOE_CACHE_SG_SHARE:-0.0}"
+# Note: Do NOT export LLAMA_MOE_CACHE_EXACT_LAYERS when SG_SHARE=0.0; setting it forces
+# has_sg_mode()=true / has_sg_edges()=true, allocating 80 unused tensors and firing 2x extra
+# pageable H2D flushes per eviction in sync_route_bias() (and mis-flagging >40-layer models).
+
+# --- Preset-Specific Separation: STRICT LOSSLESS vs OPT-IN FAST (LOSSY) ---
+if [[ "$PRESET" == "lossless" ]]; then
+    export CTK="${CTK:-f16}"
+    export CTV="${CTV:-f16}"
+    export LLAMA_MOE_RAM_QUANT=native
+    export LLAMA_MOE_CACHE_SG_SHARE=0.0
+    export LLAMA_MOE_CACHE_ROUTE_BIAS=0
+    export LLAMA_MOE_CACHE_SKIP_WT=0
+    export LLAMA_MOE_CACHE_EXACT_LAYERS=""
+    export LLAMA_MOE_CACHE_RB_ZERO_LAYERS=""
+    export LLAMA_MOE_SSD_ASYNC_TAIL=0
+    export LLAMA_MOE_SSD_ANCHOR_LAYERS=""
+    export LLAMA_MOE_SSD_MASS_TAU=0
+    export LLAMA_MOE_SSD_SKIP_MIN_RANK=0
+    export LLAMA_MOE_ADAP_K_ENABLE=0
+    export LLAMA_DEER_ENABLE=0
+    export LLAMA_SINK_REJECT=0
+    export LLAMA_LOOP_RECOVERY=0
+    export LLAMA_PHASE_ROUTING=0
+    export LLAMA_CONF_ROUTING=0
+    export LLAMA_MOE_DYNAMIC_SG=0
+    export LLAMA_MOE_BATCH_CPU_CAP=0
+    export LLAMA_MOE_BATCH_SSD_CAP=0
+    export LLAMA_MOE_MID_CPU_CAP=0
+    export LLAMA_MOE_DEFER_CPU=0
+    export LLAMA_MOE_PREFILL_SSD_KEEP=0
+    export LLAMA_MOE_PREFILL_SSD_ADAPTIVE=0
+    export LLAMA_MOE_CACHE_RAM_BIAS=0
+    export LLAMA_MOE_ACCEPTED_COMMIT=0
+    export LLAMA_MOE_COMMIT_WEIGHT=0
+    export LLAMA_DSPARK_ROUTE_BIAS=0
+    export LLAMA_DSPARK_CPU_CAP=0
+else
+    export CTK="${CTK:-f16}"
+    export CTV="${CTV:-f16}"
+    # Opt-in Fast (Lossy-Routed + Dynamic Self-Healing) preset — tuned for >=95% accuracy with maximum speed
+    export LLAMA_MOE_CACHE_ROUTE_BIAS="${LLAMA_MOE_CACHE_ROUTE_BIAS:-0.088}"
+    export LLAMA_MOE_CACHE_RB_ZERO_LAYERS="${LLAMA_MOE_CACHE_RB_ZERO_LAYERS:--2,-1}"
+    export LLAMA_MOE_SSD_ASYNC_TAIL="${LLAMA_MOE_SSD_ASYNC_TAIL:-1}"
+    export LLAMA_MOE_SSD_SKIP_MIN_RANK="${LLAMA_MOE_SSD_SKIP_MIN_RANK:-2}"
+    export LLAMA_MOE_SSD_MASS_TAU="${LLAMA_MOE_SSD_MASS_TAU:-1.01}"
+    export LLAMA_MOE_SSD_ANCHOR_LAYERS="${LLAMA_MOE_SSD_ANCHOR_LAYERS:-0,1,-2,-1}"
+    export LLAMA_MOE_ADAP_K_ENABLE="${LLAMA_MOE_ADAP_K_ENABLE:-0}"
+    export LLAMA_DEER_ENABLE="${LLAMA_DEER_ENABLE:-1}"
+    # Model-gated inside server-context.cpp (only active on deepseek41 architecture; opt-in, 0 by default)
+    export LLAMA_SINK_REJECT="${LLAMA_SINK_REJECT:-0}"
+    export LLAMA_LOOP_RECOVERY="${LLAMA_LOOP_RECOVERY:-1}"
+    export LLAMA_LOOP_RECOVERY_STEPS="${LLAMA_LOOP_RECOVERY_STEPS:-32}"
+    export LLAMA_CONF_ROUTING="${LLAMA_CONF_ROUTING:-0}"
+    export LLAMA_PHASE_ROUTING="${LLAMA_PHASE_ROUTING:-0}"
+    export LLAMA_MOE_DYNAMIC_SG="${LLAMA_MOE_DYNAMIC_SG:-0}"
+    export LLAMA_MOE_BATCH_CPU_CAP="${LLAMA_MOE_BATCH_CPU_CAP:-2}"
+    export LLAMA_MOE_BATCH_SSD_CAP="${LLAMA_MOE_BATCH_SSD_CAP:-1}"
+    export LLAMA_MOE_COMMIT_WEIGHT="${LLAMA_MOE_COMMIT_WEIGHT:-0}"
+    export LLAMA_MOE_CACHE_RAM_BIAS="${LLAMA_MOE_CACHE_RAM_BIAS:-0}"
+    export LLAMA_MOE_ACCEPTED_COMMIT="${LLAMA_MOE_ACCEPTED_COMMIT:-0}"
+fi
+
+ARGS=(
+    -m "$MODEL_PATH"
+    -ngl 99
+    --cpu-moe
+    -ot "token_embd.weight=CPU"
+    --moe-cache-mib "$MOE_CACHE_MIB"
+    --moe-cache-cpu-share "${MOE_CPU_SHARE:-0.95}"
+    -fit off
+    -c "$CTX"
+    -np "${NP:-1}"
+    -b "$BATCH_SIZE" -ub "$UBATCH_SIZE"
+    -fa on
+    -ctk "${CTK:-f16}" -ctv "${CTV:-f16}"
+    -t "$THREADS"
+    --cache-ram "${CACHE_RAM:-1024}"
+    --host "$HOST"
+    --port "$PORT"
+)
+
+if (( HAS_MULTI_NUMA == 1 )); then
+    ARGS+=(--numa distribute)
+fi
+
+if [[ -n "${DSPARK_PATH:-}" ]]; then
+    ARGS+=(-md "$DSPARK_PATH" -cmoed -ngld 99 --spec-type ngram-cache,draft-dspark --spec-draft-n-max 15)
+fi
+
+if [[ -n "${LORA_PATH:-}" ]]; then
+    ARGS+=(--lora "$LORA_PATH")
+fi
+
+if [[ -n "${MMPROJ_PATH:-}" ]]; then
+    ARGS+=(--mmproj "$MMPROJ_PATH")
+fi
+
+if [[ -n "${LLAMA_API_KEY:-}" ]]; then
+    ARGS+=(--api-key "$LLAMA_API_KEY")
+fi
+
+echo "[llama-fn] preset=$PRESET threads=$THREADS numa=$HAS_MULTI_NUMA moe_cache_mib=$MOE_CACHE_MIB ram_mib=$LLAMA_MOE_RAM_MIB ctx=$CTX" >&2
+exec "$BIN" "${ARGS[@]}" "${EXTRA_CLI[@]}"
