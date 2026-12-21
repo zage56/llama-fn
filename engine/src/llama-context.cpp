@@ -1640,6 +1640,20 @@ void llama_context::moe_cache_set_dspark_extract_layers(const int32_t * layer_id
     }
 }
 
+void llama_context::moe_cache_set_token_risk_mask(const uint8_t * risk, int32_t n_tok, float tau_mass_base) {
+    if (moe_cache) {
+        moe_cache->set_token_risk_mask(risk, n_tok, tau_mass_base);
+    }
+}
+
+void llama_context::moe_cache_get_step_skips(int32_t * out_skips, int32_t max_tok) const {
+    if (moe_cache) {
+        moe_cache->get_step_skips(out_skips, max_tok);
+    } else if (out_skips && max_tok > 0) {
+        std::memset(out_skips, 0, (size_t) max_tok * sizeof(int32_t));
+    }
+}
+
 void llama_context::set_sink_col(int32_t col) {
     const int32_t new_col = col < 0 ? -1 : col;
     if (cparams.sink_col != new_col) {
@@ -5416,6 +5430,23 @@ void llama_moe_cache_set_dspark_extract_layers(llama_context * ctx, const int32_
         return;
     }
     ctx->moe_cache_set_dspark_extract_layers(layer_ids, n_extract);
+}
+
+void llama_moe_cache_set_token_risk_mask(llama_context * ctx, const uint8_t * risk, int32_t n_tok, float tau_mass_base) {
+    if (!ctx) {
+        return;
+    }
+    ctx->moe_cache_set_token_risk_mask(risk, n_tok, tau_mass_base);
+}
+
+void llama_moe_cache_get_step_skips(llama_context * ctx, int32_t * out_skips, int32_t max_tok) {
+    if (!ctx) {
+        if (out_skips && max_tok > 0) {
+            std::memset(out_skips, 0, (size_t) max_tok * sizeof(int32_t));
+        }
+        return;
+    }
+    ctx->moe_cache_get_step_skips(out_skips, max_tok);
 }
 
 void llama_set_sink_col(llama_context * ctx, int32_t col) {

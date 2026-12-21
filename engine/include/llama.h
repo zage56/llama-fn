@@ -1256,6 +1256,9 @@ extern "C" {
     // i395: Per-token calibrated DSpark survival weights + extract-layer exemption
     LLAMA_API void llama_moe_cache_set_token_commit_weights(struct llama_context * ctx, const float * sv, int32_t n_tok);
     LLAMA_API void llama_moe_cache_set_dspark_extract_layers(struct llama_context * ctx, const int32_t * layer_ids, int32_t n_extract);
+    // i409.5/i411.5/i412.5 (Phase 2 B1/B2/B3): Per-token structural risk mask + CARE tau_mass + step skip telemetry
+    LLAMA_API void llama_moe_cache_set_token_risk_mask(struct llama_context * ctx, const uint8_t * risk, int32_t n_tok, float tau_mass_base);
+    LLAMA_API void llama_moe_cache_get_step_skips(struct llama_context * ctx, int32_t * out_skips, int32_t max_tok);
 
     //
     // backend sampling API [EXPERIMENTAL]

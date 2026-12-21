@@ -3685,6 +3685,11 @@ struct llama_moe_cache::impl {
     bool          commit_weight_on     = [] { const char * v = getenv("LLAMA_MOE_COMMIT_WEIGHT"); return v && atoi(v) != 0; }();
     float         token_commit_w[16]   = { 1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1 };
     int32_t       token_commit_n       = 0;
+    // i409.5/i411.5/i412.5 (Phase 2 B1/B2/B3): Per-token structural risk mask + CARE tau_mass + step skip counts
+    uint8_t       token_risk_mask[16]  = {};
+    int32_t       token_risk_n         = 0;
+    float         token_tau_mass_base  = 0.85f;
+    int32_t       step_tok_skips[16]   = {};
     std::vector<uint8_t> dspark_extract_mask;
     std::vector<uint8_t> rb_zero_mask;
     std::vector<uint8_t> rb_mid_mask;
@@ -8131,21 +8136,102 @@ struct llama_moe_cache::impl {
                     }
                 }
             }
+            // i409.5 (B1) + i411.5 (B2): Per-token structural-risk protection (t==0 + RISK_CRITICAL) & CARE cumulative-mass admission
+            const bool use_b1_b2 = !is_draft_model && !exact_recovery_mode && token_risk_n > 0 && (do_ssd_tail || do_batch_cap);
+            std::vector<uint8_t> b1_protected;
+            std::vector<uint8_t> b2_care_keep;
+            if (use_b1_b2) {
+                b1_protected.assign(n_expert_model, 0);
+                b2_care_keep.assign(n_expert_model, 0);
+                const int32_t n_layers_tot = (int32_t) layers.size();
+                const bool in_think_regime = (token_tau_mass_base <= 0.78f);
+                const float depth_ramp = (il >= n_layers_tot - 2) ? 0.15f
+                    : ((il > n_layers_tot - 7) ? 0.025f * (float) (il - (n_layers_tot - 7)) : 0.0f);
+                for (int64_t t = 0; t < n_tok; ++t) {
+                    const uint8_t risk = (t < token_risk_n) ? token_risk_mask[t] : (t == 0 ? 2u : 1u);
+                    if (t == 0) {
+                        for (int32_t k = 0; k < n_used; ++k) {
+                            const int32_t e = ids[t * n_used + k];
+                            if (e >= 0 && e < n_expert_model) {
+                                b1_protected[e] = 1;
+                                if (do_batch_cap) {
+                                    batch_dom_r0[e] = 1;
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    if (risk >= 2u) {
+                        const int32_t k_prot = in_think_regime ? 2 : 3;
+                        const int32_t k_dom  = in_think_regime ? 1 : 2;
+                        for (int32_t k = 0; k < std::min(n_used, k_prot); ++k) {
+                            const int32_t e = ids[t * n_used + k];
+                            if (e >= 0 && e < n_expert_model) {
+                                b1_protected[e] = 1;
+                                if (do_batch_cap && k < k_dom) {
+                                    batch_dom_r0[e] = 1;
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    if (has_weights && n_used <= 16) {
+                        float w_reg[16];
+                        float w_tot = 0.0f, w_acc = 0.0f;
+                        uint16_t admit = 0;
+                        for (int32_t k = 0; k < n_used; ++k) {
+                            const int32_t e = ids[t * n_used + k];
+                            if (e < 0 || e >= n_expert_model) { w_reg[k] = 0.0f; continue; }
+                            w_reg[k] = weights_buf[t * n_used + k] * expert_contrib_scale(e);
+                            w_tot += w_reg[k];
+                            const bool is_warm = (slots[e] < g.n_slots) || (g.ram.active() && g.ram.lookup(il, e) >= 0);
+                            if (is_warm) {
+                                admit |= (uint16_t) (1u << k);
+                                w_acc += w_reg[k];
+                            }
+                        }
+                        const float risk_delta = (risk == 0u) ? -0.05f : 0.0f;
+                        const float think_delta = in_think_regime ? -0.12f : 0.0f;
+                        const float tau_eff = std::clamp(token_tau_mass_base + risk_delta + think_delta + depth_ramp, 0.55f, 0.88f);
+                        if (w_acc < tau_eff * w_tot || admit == 0) {
+                            int32_t cold_ord[16], n_cold = 0;
+                            for (int32_t k = 0; k < n_used; ++k) {
+                                if (!(admit & (1u << k))) { cold_ord[n_cold++] = k; }
+                            }
+                            std::sort(cold_ord, cold_ord + n_cold, [&](int32_t a, int32_t b) { return w_reg[a] > w_reg[b]; });
+                            for (int32_t c = 0; c < n_cold && (w_acc < tau_eff * w_tot || admit == 0); ++c) {
+                                const int32_t idx = cold_ord[c];
+                                admit |= (uint16_t) (1u << idx);
+                                w_acc += w_reg[idx];
+                            }
+                        }
+                        for (int32_t k = 0; k < n_used; ++k) {
+                            if (admit & (1u << k)) {
+                                const int32_t e = ids[t * n_used + k];
+                                if (e >= 0 && e < n_expert_model && slots[e] >= g.n_slots) {
+                                    b2_care_keep[e] = 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             for (const auto & f : cpu) {
                 const bool by_rank = skip_on && min_rank[f.expert] >= skip_rank;
                 const bool by_wt   = do_wt_skip && min_rank[f.expert] > 0 && max_rel_w[f.expert] < skip_wt_ratio;
-                // Policy 1 + i345 + i355 (MoE-Spec): execute 100% of VRAM + Wired RAM hits;
-                // on is_anchor layers, ONLY single-token draft-only cold SSD misses at rank >= 2 skip + async-admit;
-                // on non-anchor layers, anchor token keeps ssd_skip_min_rank while draft-only skips at rank >= 1.
+                // Policy 1 + i345 + i355 (MoE-Spec) + i409.5/i411.5 (B1/B2):
+                // Never drop experts needed by t==0 / RISK_CRITICAL or retained by CARE cumulative-mass gate!
+                const bool protected_e = use_b1_b2 && (b1_protected[f.expert] != 0 || b2_care_keep[f.expert] != 0);
                 const bool is_draft_only_e = (draft_only_ptr != nullptr && draft_only_ptr[f.expert] != 0);
                 const bool is_ssd_miss = do_ssd_tail && (g.ram.lookup(il, f.expert) < 0) && (!is_anchor || is_draft_only_e);
                 const int32_t eff_ssd_min_rank = is_anchor
                     ? std::max(ssd_skip_min_rank, 2)
                     : (is_draft_only_e ? std::min(ssd_skip_min_rank, 1) : ssd_skip_min_rank);
-                const bool by_ssd_tail = is_ssd_miss && min_rank[f.expert] >= eff_ssd_min_rank &&
-                                         (!has_weights || max_rel_w[f.expert] < ssd_mass_tau);
-                const bool by_adap_k = do_adap_k && !adap_k_keep_cpu[f.expert];
-                const bool by_dyn_sg = do_dyn_sg && min_rank[f.expert] > 0;
+                const bool by_ssd_tail = !protected_e && is_ssd_miss &&
+                                         min_rank[f.expert] >= eff_ssd_min_rank &&
+                                         (use_b1_b2 ? true : (!has_weights || max_rel_w[f.expert] < ssd_mass_tau));
+                const bool by_adap_k = !protected_e && do_adap_k && !adap_k_keep_cpu[f.expert];
+                const bool by_dyn_sg = !protected_e && do_dyn_sg && min_rank[f.expert] > 0;
                 if (by_rank || by_wt || by_ssd_tail || by_adap_k || by_dyn_sg) {
                     skip_mark[f.expert] = 1;
                     n_skip_layer++;
@@ -8200,6 +8286,17 @@ struct llama_moe_cache::impl {
                                 batch_cap_skipped++;
                                 if (g.ram.active()) { ram_admit_enqueue(l.ig, il, c.e); }
                             }
+                        }
+                    }
+                }
+            }
+            // i412.5 (B3): Record per-token skip counts across layers for surgical 1-token exact re-verify
+            if (n_skip_layer > 0 && !is_draft_model && n_tok <= 16) {
+                for (int64_t t = 0; t < n_tok; ++t) {
+                    for (int32_t k = 0; k < n_used; ++k) {
+                        const int32_t e = ids[t * n_used + k];
+                        if (e >= 0 && e < n_expert_model && skip_mark[e]) {
+                            step_tok_skips[t]++;
                         }
                     }
                 }
@@ -9390,6 +9487,31 @@ void llama_moe_cache::set_dspark_extract_layers(const int32_t * layer_ids, int32
         if (lid >= 0 && lid < (int32_t) pimpl->dspark_extract_mask.size()) {
             pimpl->dspark_extract_mask[lid] = 1;
         }
+    }
+}
+
+void llama_moe_cache::set_token_risk_mask(const uint8_t * risk, int32_t n_tok, float tau_mass_base) {
+    if (pimpl->is_draft_model) {
+        return;
+    }
+    const int32_t n = std::clamp<int32_t>(n_tok, 0, 16);
+    pimpl->token_risk_n = n;
+    pimpl->token_tau_mass_base = std::clamp(tau_mass_base, 0.65f, 1.00f);
+    for (int32_t i = 0; i < n; ++i) {
+        pimpl->token_risk_mask[i] = risk ? risk[i] : (i == 0 ? 2u : 1u);
+    }
+    for (int32_t i = 0; i < 16; ++i) {
+        pimpl->step_tok_skips[i] = 0;
+    }
+}
+
+void llama_moe_cache::get_step_skips(int32_t * out_skips, int32_t max_tok) const {
+    if (!out_skips || max_tok <= 0) {
+        return;
+    }
+    const int32_t n = std::min<int32_t>(max_tok, 16);
+    for (int32_t i = 0; i < n; ++i) {
+        out_skips[i] = pimpl->step_tok_skips[i];
     }
 }
 
