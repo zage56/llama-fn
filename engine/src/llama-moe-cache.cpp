@@ -9166,10 +9166,16 @@ struct llama_moe_cache::impl {
             const bool can_release = tideway_exclusive && !needs_requant && devices[g.id].ram_ring.ready();
             for (size_t fi = 0; fi < fills.size(); ++fi) {
                 if (fill_ram_slots[fi] >= 0) {
-                    const uint8_t * r0 = (!g.ram.banks.empty() && g.ram.banks[0] != nullptr)
-                        ? ((const uint8_t *) g.ram.banks[0]->data + (size_t) fill_ram_slots[fi] * g.ram.banks[0]->nb[2])
-                        : nullptr;
-                    const bool is_direct_dma = (r0 != nullptr && devices[g.id].ram_ring.is_pinned_dma(r0, g.ram.banks[0]->nb[2]));
+                    bool is_direct_dma = false;
+                    for (const ggml_tensor * bk : g.ram.banks) {
+                        if (bk != nullptr) {
+                            const uint8_t * rb = (const uint8_t *) bk->data + (size_t) fill_ram_slots[fi] * bk->nb[2];
+                            if (devices[g.id].ram_ring.is_pinned_dma(rb, bk->nb[2])) {
+                                is_direct_dma = true;
+                                break;
+                            }
+                        }
+                    }
                     // i419.4: Never release a pinned direct-DMA slot from g.ram while GPU H2D is still reading it!
                     if (can_release && !is_direct_dma) {
                         g.ram.release(il, fills[fi].expert);

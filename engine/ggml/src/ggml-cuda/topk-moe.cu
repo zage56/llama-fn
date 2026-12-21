@@ -2037,7 +2037,7 @@ static void maybe_publish_router_mailbox(
         const ggml_tensor * ids,
         const ggml_tensor * weights,
         int n_rows, int n_expert_used) {
-    if (ids == nullptr || n_rows < 1 || n_rows > ggml_cuda_router_mailbox::MAX_ROWS ||
+    if (ctx.curr_stream_no != 0 || ids == nullptr || n_rows < 1 || n_rows > ggml_cuda_router_mailbox::MAX_ROWS ||
         n_expert_used < 1 || n_expert_used > ggml_cuda_router_mailbox::MAX_USED) {
         return;
     }

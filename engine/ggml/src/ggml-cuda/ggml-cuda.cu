@@ -3396,6 +3396,11 @@ static void ggml_cuda_graph_launch_chunk(ggml_backend_cuda_context * cuda_ctx, g
 static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, const bool use_cuda_graph, const bool cuda_graph_update_required, const void * graph_key) {
     bool graph_evaluated_or_captured = false;
 
+    // i418.1: Clear last-published mailbox pointers on every graph_compute split so a subgraph
+    // that does not publish cannot match reused scratch addresses from an earlier layer/step.
+    cuda_ctx->router_mailbox_last_ids_ptr[0] = nullptr;
+    cuda_ctx->router_mailbox_last_wt_ptr[0]  = nullptr;
+
     // flag used to determine whether it is an integrated_gpu
     const bool integrated            = ggml_cuda_info().devices[cuda_ctx->device].integrated;
 
