@@ -1,6 +1,26 @@
 # Changelog
 
-> **Iteration Numbering Convention:** Each distinct optimization or feature carries its own `i###` iteration number. Non-lossy follow-up refinements/bugfixes use `.01`–`.49` (e.g., `i306.41`, `i384.1`, `i401.1`); lossy iterations strictly use `.5`–`.9` (e.g., `i353.7`, `i357.5`, `i381.5`, `i383.5`, `i395.5`).
+> **Iteration Numbering Convention:** Each distinct optimization or feature carries its own `i###` iteration number. Non-lossy follow-up refinements/bugfixes use `.01`–`.49` (e.g., `i306.41`, `i384.1`, `i401.1`, `i418.2`); lossy iterations strictly use `.5`–`.9` (e.g., `i353.7`, `i357.5`, `i381.5`, `i383.5`, `i395.5`, `i409.5`–`i412.5`).
+
+## Release v1.1.0 (Local Branch `v1.1` — Pending Tag/Publish)
+
+### Phase 1 — Centralized Dynamic VRAM Governor (`i403`–`i408`, Lossless)
+- **`i403`–`i405` — Dynamic Prefill ↔ Decode VRAM Handoff (`LLAMA_VRAM_DYNAMIC=1`):** Aliases `-ub 2048` prefill compute scratch inside the MoE cache VRAM buffer and restores full Tier-1 capacity for decode (`MOE_CACHE_MIB=17000` at `128K` ctx boots with `3,940–4,137 MiB` free VRAM vs `420 MiB` free at `12600 MiB` in `v1.0.0`).
+- **`i405.1` — Fused 4D `g.gud_bank` & Tiered Prefill Borrow:** Packs `gate/up/down` banks into a single contiguous 4D `gud_bank` so tail slots form a contiguous borrowable slice (`Regime 1 <= 512` tok borrows `2,816 MiB`; `Regime 2 > 512` tok borrows the full prefill slice).
+- **`i406`–`i408` — Dynamic DSpark/KV Headroom, Auto-Sizing & Async Prefill Overlap:** Updates `scripts/run_server.sh` VRAM overhead policy for `LLAMA_VRAM_DYNAMIC=1`, caps DSpark `n_ubatch`, and overlaps prefill staging.
+
+### Phase 2 — Fast-Mode Structural Quality Guard (`i409.5`–`i412.5`, `--preset fast` Only)
+- **`i409.5` — Structural Risk Table & 5-Regime Automaton (`engine/include/llama-regime.h`):** Classifies vocabulary tokens (`SAFE`/`NORMAL`/`CRITICAL`) and tracks `<think>` / code fence / brace state.
+- **`i411.5` — Risk-Aware Batch-Union Protection (`B1`) & CARE Admission (`B2`):** Tightens routing on `CRITICAL` tokens and `t==0` anchors while using cumulative router mass admission.
+- **`i412.5` — `LLAMA_QUALITY_GUARD`, `B7` Compositional `DEER` Guard & `B3` Coalesced Speculative Cut (`server-context.cpp`):** Explicitly disabled (`LLAMA_QUALITY_GUARD=0`) on `--preset lossless`; verified `math_exact`, `code_merge_sort`, `niah_4k5`, and direct `hexagon_html` pass with balanced braces and zero stray `</think>`.
+
+### Phase 3 — Lossless Memory, Sync, Mailbox, Co-Occurrence Prefetch & NVMe CED (`i415`–`i419.4`)
+- **`i415` / `i415.1` — Whole-Expert `MPOL_BIND` `shard_bind` & Zero-`memcpy` Direct-DMA H2D / Tideway D2H (`llama-moe-cache.cpp`, `run_server.sh`):** Keeps each expert 100% socket-local and registers GPU-local Tier-2 RAM slabs (`hipHostRegister` `0x03`) for direct-DMA H2D and Tideway D2H bypass (`0` page faults, `d2h_skip=0`).
+- **`i416` / `i416.1` — Hybrid HIP Spin Wait & HIP-Graph-Safe 1-Warp Coherent Router Mailbox (`ggml-cuda.cu`, `topk-moe.cu`):** Adds bounded user-space `hipStreamQuery`/`hipEventQuery` spin (`GGML_HIP_SPIN_US=2000`) and a 1-warp coherent mapped-memory router mailbox (`LLAMA_ROUTER_MAILBOX=1`, `-3.01 ms/step` sync).
+- **`i417` — Router Mailbox Consumer & Online `(token_id, il)` Co-Occurrence Pre-L0 SSD→RAM Prefetcher (`llama-moe-cache.cpp`):** `30 MiB` packed Space-Saving co-occurrence table (`LLAMA_MOE_COOC_PREFETCH=1`) pre-staging likely experts before Layer 0 (`prefetch` `51.38 → 49.51 ms`).
+- **`i418` — GPU-Side `ev_layer_inp_written` Overlap for Short `ctx_dft` Batches (`llama-context.cpp`):** Records `ev_layer_inp_written` before logits D2H and uses GPU-side `event_wait` on short DSpark decode/verify batches.
+- **`i419.2` — Persistent 2048-Aligned NVMe `CED` Prefix Store (`server-context.cpp`):** Content-addressed NVMe prefix cache (`LLAMA_CED_CACHE_DIR`) with `20.8 ms` cold-server restore (`4,096`-token `niah_4k5` restored with only `368` tail tokens evaluated).
+- **`i419.3` / `i419.4` / `i418.1` / `i418.2` — Batched Audit & Verification Fixes:** Fixed `GGML_OP_OFFLOAD_MIN_BATCH=17` (restoring `B<=16` `cpu_map` fast path and lifting warm decode to `32.4–37.7 t/s`), `restore_slot_range` `head[0]` insertion, Tideway `gud_bank` `d2h_compat` & all-bank direct-DMA release guard, `B3` sampler rollback, router mailbox per-split pointer clearing & stream-0 gating, and `g.gud_bank` `+1` `ggml_context` pool sizing (fixing `--preset lossless` boot; verified `3/3 PASS` on strict lossless with `3,942 MiB` free VRAM).
 
 ## Release v1.0.0 — Initial Public Release
 
