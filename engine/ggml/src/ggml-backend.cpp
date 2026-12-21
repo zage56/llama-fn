@@ -2906,14 +2906,16 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
             const char * v = getenv("GGML_SCHED_ZERO_BYPASS");
             return v == NULL || atoi(v) != 0;
         }();
-        const bool is_empty_moe_cpu = !sched->callback_eval && zero_bypass_on && kind == 0 && ggml_sched_is_empty_moe_cpu_split(split);
-        if (!is_empty_moe_cpu && kind == 0 && sched->callback_copy != NULL && split->graph.n_nodes > 0) {
+        // i446: Call cpu_map callback BEFORE checking is_empty_moe_cpu so deferred-epoch zero-sync GPU MoE
+        // populates cpu_map first, allowing zero_bypass to still skip 100%-VRAM-hit layers cleanly!
+        if (!sched->callback_eval && kind == 0 && sched->callback_copy != NULL && split->graph.n_nodes > 0) {
             struct ggml_tensor * n0 = split->graph.nodes[0];
             if (n0->op == GGML_OP_GET_ROWS && n0->src[0] != NULL &&
                 strncmp(n0->src[0]->name, "moe_cache.cpu_map-", 18) == 0) {
                 sched->callback_copy(split_backend, n0->src[0], NULL, &split->graph, sched->callback_copy_user_data);
             }
         }
+        const bool is_empty_moe_cpu = !sched->callback_eval && zero_bypass_on && kind == 0 && ggml_sched_is_empty_moe_cpu_split(split);
 
         if (!sched->callback_eval) {
             if (is_empty_moe_cpu) {
