@@ -6537,15 +6537,19 @@ private:
                     }
                 }
             }
+            const bool ban_deer_eos_p = quality_guard_enabled && slot.regime.compositional_prompt;
+            const llama_token eos_tok_p = ban_deer_eos_p ? llama_vocab_eos(vocab) : LLAMA_TOKEN_NULL;
             llama_token id;
             {
                 scoped_timer timer(t_sampl, n_sampl);
                 id = common_sampler_sample(slot.smpl.get(), slot.ctx_tgt, tok_idx_probe);
-                if (id == slot.deer_probe_tok) {
+                if (id == slot.deer_probe_tok || (ban_deer_eos_p && eos_tok_p != LLAMA_TOKEN_NULL && id == eos_tok_p)) {
                     const float * lg_p = llama_get_logits_ith(slot.ctx_tgt, tok_idx_probe);
                     const int32_t nv_p = llama_vocab_n_tokens(vocab);
                     if (lg_p != nullptr && nv_p > 0) {
-                        id = common_sampler_sample_alt(slot.smpl.get(), lg_p, (size_t) nv_p, { slot.deer_probe_tok }, {});
+                        std::vector<llama_token> bans = { slot.deer_probe_tok };
+                        if (ban_deer_eos_p && eos_tok_p >= 0 && eos_tok_p < nv_p) { bans.push_back(eos_tok_p); }
+                        id = common_sampler_sample_alt(slot.smpl.get(), lg_p, (size_t) nv_p, bans, {});
                     }
                 }
             }
@@ -6732,18 +6736,16 @@ private:
             // i431.5 + i433: Guarantee zero stray </think> after DEER exit, and block immediate EOG for 64 tokens on compositional prompts
             const bool ban_deer_close_1 = slot.deer_exits > 0 && !slot.deer_in_think && slot.deer_probe_tok != LLAMA_TOKEN_NULL;
             const bool ban_deer_eos_1   = ban_deer_close_1 && quality_guard_enabled && slot.regime.compositional_prompt &&
-                slot.stats.n_gen < (int32_t) (slot.deer_think_tokens + 64);
+                slot.stats.n_gen < (uint64_t) std::max<int32_t>(0, slot.deer_think_tokens) + 64ULL;
+            const llama_token eos_tok_1 = ban_deer_eos_1 ? llama_vocab_eos(vocab) : LLAMA_TOKEN_NULL;
             if (ban_deer_close_1) {
                 float * lg_1 = llama_get_logits_ith(slot.ctx_tgt, tok_idx);
                 const int32_t nv_1 = llama_vocab_n_tokens(vocab);
                 if (lg_1 != nullptr && slot.deer_probe_tok >= 0 && slot.deer_probe_tok < nv_1) {
                     lg_1[slot.deer_probe_tok] = -INFINITY;
                 }
-                if (ban_deer_eos_1 && lg_1 != nullptr) {
-                    const llama_token eos_tok = llama_vocab_eos(vocab);
-                    if (eos_tok >= 0 && eos_tok < nv_1) {
-                        lg_1[eos_tok] = -INFINITY;
-                    }
+                if (ban_deer_eos_1 && lg_1 != nullptr && eos_tok_1 >= 0 && eos_tok_1 < nv_1) {
+                    lg_1[eos_tok_1] = -INFINITY;
                 }
             }
 
@@ -6751,11 +6753,13 @@ private:
             {
                 scoped_timer timer(t_sampl, n_sampl);
                 id = common_sampler_sample(slot.smpl.get(), slot.ctx_tgt, tok_idx);
-                if (ban_deer_close_1 && id == slot.deer_probe_tok) {
+                if (ban_deer_close_1 && (id == slot.deer_probe_tok || (ban_deer_eos_1 && eos_tok_1 != LLAMA_TOKEN_NULL && id == eos_tok_1))) {
                     const float * lg_1 = llama_get_logits_ith(slot.ctx_tgt, tok_idx);
                     const int32_t nv_1 = llama_vocab_n_tokens(vocab);
                     if (lg_1 != nullptr && nv_1 > 0) {
-                        id = common_sampler_sample_alt(slot.smpl.get(), lg_1, (size_t) nv_1, { slot.deer_probe_tok }, {});
+                        std::vector<llama_token> bans = { slot.deer_probe_tok };
+                        if (ban_deer_eos_1 && eos_tok_1 >= 0 && eos_tok_1 < nv_1) { bans.push_back(eos_tok_1); }
+                        id = common_sampler_sample_alt(slot.smpl.get(), lg_1, (size_t) nv_1, bans, {});
                     }
                 }
             }
@@ -6865,17 +6869,17 @@ private:
 
                 // i431.5 + i433: Mask </think> (and early EOG on compositional prompts) across all speculative rows after DEER exit
                 const bool ban_deer_eos_s = ban_deer_close_s && quality_guard_enabled && slot.regime.compositional_prompt &&
-                    slot.stats.n_gen < (int32_t) (slot.deer_think_tokens + 64);
+                    slot.stats.n_gen < (uint64_t) std::max<int32_t>(0, slot.deer_think_tokens) + 64ULL;
+                const llama_token eos_tok_s = ban_deer_eos_s ? llama_vocab_eos(vocab) : LLAMA_TOKEN_NULL;
                 if (ban_deer_close_s) {
                     const int32_t nv_s = llama_vocab_n_tokens(vocab);
-                    const llama_token eos_tok = ban_deer_eos_s ? llama_vocab_eos(vocab) : LLAMA_TOKEN_NULL;
                     if (slot.deer_probe_tok >= 0 && slot.deer_probe_tok < nv_s) {
                         for (int idx_s : spec_i_batch) {
                             float * lg_s = llama_get_logits_ith(slot.ctx_tgt, idx_s - off);
                             if (lg_s != nullptr) {
                                 lg_s[slot.deer_probe_tok] = -INFINITY;
-                                if (eos_tok >= 0 && eos_tok < nv_s) {
-                                    lg_s[eos_tok] = -INFINITY;
+                                if (eos_tok_s >= 0 && eos_tok_s < nv_s) {
+                                    lg_s[eos_tok_s] = -INFINITY;
                                 }
                             }
                         }
@@ -6910,10 +6914,10 @@ private:
                     accepted = common_sampler_sample_and_accept_n(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft, false, want_slot_y ? &slot_y : nullptr);
                 }
 
-                // i431.5 + i430.1: Backend-sampling fallback — if any accepted token is a stray </think>, cut & resample without it
+                // i431.5 + i430.1 + i431.1: Backend-sampling fallback — if any accepted token is stray </think> or guarded EOG, cut & resample
                 if (ban_deer_close_s) {
                     for (size_t t = 0; t < accepted.size(); ++t) {
-                        if (accepted[t] == slot.deer_probe_tok) {
+                        if (accepted[t] == slot.deer_probe_tok || (ban_deer_eos_s && eos_tok_s != LLAMA_TOKEN_NULL && accepted[t] == eos_tok_s)) {
                             const int32_t row_s = spec_i_batch[is_tree ? won_nodes[t] : t] - off;
                             const float * lg_s = llama_get_logits_ith(slot.ctx_tgt, row_s);
                             const int32_t nv_s = llama_vocab_n_tokens(vocab);
@@ -6922,7 +6926,9 @@ private:
                                 for (size_t j = 0; j < t; ++j) {
                                     common_sampler_accept(smpl_try.get(), accepted[j], /* accept_grammar = */ true);
                                 }
-                                const llama_token repl = common_sampler_sample_alt(smpl_try.get(), lg_s, (size_t) nv_s, { slot.deer_probe_tok }, {});
+                                std::vector<llama_token> bans = { slot.deer_probe_tok };
+                                if (ban_deer_eos_s && eos_tok_s >= 0 && eos_tok_s < nv_s) { bans.push_back(eos_tok_s); }
+                                const llama_token repl = common_sampler_sample_alt(smpl_try.get(), lg_s, (size_t) nv_s, bans, {});
                                 if (repl != LLAMA_TOKEN_NULL) {
                                     accepted.resize(t);
                                     accepted.push_back(repl);

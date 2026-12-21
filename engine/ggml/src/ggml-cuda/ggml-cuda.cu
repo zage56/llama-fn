@@ -1003,13 +1003,17 @@ static std::mutex ggml_cuda_lock;
 static std::condition_variable ggml_cuda_lock_cv;
 static std::atomic<int> ggml_cuda_lock_counter;
 
-// i431: File-local deferred H2D pending state per CUDA context (avoids common.cuh rebuild)
+// i431 + i431.1: File-local deferred H2D pending state per CUDA context (leaf-mutex guarded, zero common.cuh change)
+static std::mutex s_h2d_deferred_mutex;
 static std::unordered_map<const ggml_backend_cuda_context *, bool> s_h2d_deferred_pending;
 
 ggml_backend_cuda_context::~ggml_backend_cuda_context() {
     std::unique_lock<std::mutex> lock(ggml_cuda_lock);
     ggml_cuda_lock_cv.wait(lock, []{ return ggml_cuda_lock_counter.load(std::memory_order_relaxed) == 0; });
-    s_h2d_deferred_pending.erase(this);
+    {
+        std::lock_guard<std::mutex> dlock(s_h2d_deferred_mutex);
+        s_h2d_deferred_pending.erase(this);
+    }
 
     ggml_cuda_set_device(device);
     if (copy_event != nullptr) {
@@ -5510,26 +5514,33 @@ static void ggml_backend_cuda_h2d_wait_on_compute(ggml_backend_t backend) {
     }
 }
 
-// i431: Deferred-commit async H2D helpers (do NOT set h2d_pending, so graph_compute / synchronize never stall per layer)
+// i431 + i431.1: Deferred-commit async H2D helpers (do NOT set h2d_pending, so graph_compute / synchronize never stall per layer)
 static void ggml_backend_cuda_h2d_copy_deferred_async(ggml_backend_t backend, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
     if (backend == nullptr || !ggml_backend_is_cuda(backend)) { return; }
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
     ggml_cuda_set_device(cuda_ctx->device);
     cudaStream_t hs = cuda_ctx->ensure_h2d_stream();
     CUDA_CHECK(cudaMemcpyAsync((char *) tensor->data + offset, data, size, cudaMemcpyHostToDevice, hs));
+    std::lock_guard<std::mutex> dlock(s_h2d_deferred_mutex);
     s_h2d_deferred_pending[cuda_ctx] = true;
 }
 
 static void ggml_backend_cuda_h2d_wait_deferred_on_compute(ggml_backend_t backend) {
     if (backend == nullptr || !ggml_backend_is_cuda(backend)) { return; }
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
-    auto it = s_h2d_deferred_pending.find(cuda_ctx);
-    if (it != s_h2d_deferred_pending.end() && it->second &&
-        cuda_ctx->h2d_stream != nullptr && cuda_ctx->h2d_done_event != nullptr) {
+    bool pending = false;
+    {
+        std::lock_guard<std::mutex> dlock(s_h2d_deferred_mutex);
+        auto it = s_h2d_deferred_pending.find(cuda_ctx);
+        if (it != s_h2d_deferred_pending.end() && it->second) {
+            pending = true;
+            it->second = false;
+        }
+    }
+    if (pending && cuda_ctx->h2d_stream != nullptr && cuda_ctx->h2d_done_event != nullptr) {
         ggml_cuda_set_device(cuda_ctx->device);
         CUDA_CHECK(cudaEventRecord(cuda_ctx->h2d_done_event, cuda_ctx->h2d_stream));
         CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx->stream(), cuda_ctx->h2d_done_event, 0));
-        it->second = false;
     }
 }
 
@@ -5540,6 +5551,7 @@ static void ggml_backend_cuda_h2d_sync_deferred_host(ggml_backend_t backend) {
         ggml_cuda_set_device(cuda_ctx->device);
         CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->h2d_stream));
     }
+    std::lock_guard<std::mutex> dlock(s_h2d_deferred_mutex);
     s_h2d_deferred_pending[cuda_ctx] = false;
 }
 

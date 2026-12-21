@@ -6702,7 +6702,12 @@ struct llama_moe_cache::impl {
                     const int32_t * row = l.tid2eid_host.data() + (size_t) tokens[t] * (size_t) l.tid2eid_k;
                     std::memcpy(layer_ids.data() + (size_t) t * (size_t) l.tid2eid_k, row, (size_t) l.tid2eid_k * sizeof(int32_t));
                 }
-                size_t n_hit = 0;
+                // i431 + i431.1: Safety fallback BEFORE g.lru.plan() if copy() runs without a preceding begin_decode_step()
+        if (!g.deferred_h2d.empty() && g.deferred_h2d_tok != tok_gen) {
+            commit_deferred_h2d_group(g, /*host_sync=*/ false);
+        }
+
+        size_t n_hit = 0;
                 auto no_cpu = [](size_t) -> size_t { return 0; };
                 if (!g.lru.plan(il, layer_ids.data(), layer_ids.size(), n_tokens, l.tid2eid_k, 0, no_cpu, fills, cpu, n_hit, /*strict_batch=*/true)) {
                     all_planned = false;
@@ -6837,7 +6842,12 @@ struct llama_moe_cache::impl {
                 if (sel[il].empty()) {
                     continue;
                 }
-                size_t n_hit = 0;
+                // i431 + i431.1: Safety fallback BEFORE g.lru.plan() if copy() runs without a preceding begin_decode_step()
+        if (!g.deferred_h2d.empty() && g.deferred_h2d_tok != tok_gen) {
+            commit_deferred_h2d_group(g, /*host_sync=*/ false);
+        }
+
+        size_t n_hit = 0;
                 auto no_cpu = [](size_t) { return (size_t) 0; };
                 if (!g.lru.plan(il, sel[il].data(), sel[il].size(), 1, (int32_t) sel[il].size(), n_zero, no_cpu, fills, cpu, n_hit)) {
                     continue;
@@ -7088,7 +7098,8 @@ struct llama_moe_cache::impl {
                 if (it.ram_slot >= 0) {
                     g.pending_ram_unpins.push_back(it.ram_slot);
                 }
-                if (it.il >= 0 && it.il < (int32_t) layers.size() && layers[it.il].slot_map_dev != nullptr) {
+                if (it.il >= 0 && it.il < (int32_t) layers.size() &&
+                    (layers[it.il].slot_map_dev != nullptr || layers[it.il].route_bias != nullptr || base_layer_rb_alpha(it.il) > 0.0f)) {
                     sync_route_bias(it.il);
                 }
             }
@@ -8246,6 +8257,11 @@ struct llama_moe_cache::impl {
             return !g.ram.inflight || g.ram.inflight[rs].load(std::memory_order_acquire) == 0;
         };
 
+        // i431 + i431.1: Safety fallback BEFORE g.lru.plan() if copy() runs without a preceding begin_decode_step()
+        if (!g.deferred_h2d.empty() && g.deferred_h2d_tok != tok_gen) {
+            commit_deferred_h2d_group(g, /*host_sync=*/ false);
+        }
+
         size_t n_hit = 0;
         if (!g.lru.plan(il, ids.data(), ids.size(), n_tok, n_used, g_zero, n_cpu, fills, cpu, n_hit,
                 /*strict_batch=*/false, draft_only_ptr, gate, in_ram, /*track_adap=*/(n_tok <= 16))) {
@@ -8792,15 +8808,11 @@ struct llama_moe_cache::impl {
         n_skipped_total += n_skip_layer;
         n_cpu_total     += cpu.size();
         auto skipped = [&](int32_t e) { return n_skip_layer > 0 && skip_mark[e] != 0; };
-        // i431: Safety fallback if copy() runs without a preceding begin_decode_step()
-        if (!g.deferred_h2d.empty() && g.deferred_h2d_tok != tok_gen) {
-            commit_deferred_h2d_group(g, /*host_sync=*/ false);
-        }
         // i431: Defer zero-copy pinned RAM->VRAM promotions by 1 ubatch (zero stream 0 H2D stall on layer il!)
         struct defer_fill_entry { moe_cache_lru::fill f; int32_t rs; };
         std::vector<defer_fill_entry> layer_defer_fills;
         if (h2d_defer_on && !is_draft_model && n_tok <= 16 && has_cpu && g_zero > 0 && ram_active &&
-            !needs_requant && !direct && !is_supergraph_layer(il) && !is_full_resident_layer(il) &&
+            fast_ram_h2d && !direct && !is_supergraph_layer(il) && !is_full_resident_layer(il) &&
             !g.tid_preresolve && !fills.empty() &&
             devices[g.id].h2d_begin_fn != nullptr &&
             devices[g.id].h2d_copy_deferred_fn != nullptr &&
@@ -9486,20 +9498,26 @@ struct llama_moe_cache::impl {
         // pinned ring H2D avoids ROCm/HIP synchronous pageable-memory staging on every layer
         set_meta_async(backend, dst, l.slot_map->data, ggml_nbytes(l.slot_map));
 
-        if (l.slot_map_dev != nullptr) {
-            if (!fills.empty()) {
-                // Only sync other layers in the group when a fill evicted a slot from another layer
-                bool evict_other = false;
-                for (const auto & f : fills) {
-                    if (f.evict_il >= 0 && f.evict_il != il) { evict_other = true; break; }
+        // i431.1: Check both fills and layer_defer_fills for cross-layer evictions so evicted SG/route_bias layers stay synced
+        const bool any_fills = !fills.empty() || !layer_defer_fills.empty();
+        bool evict_other = false;
+        for (const auto & f : fills) {
+            if (f.evict_il >= 0 && f.evict_il != il) { evict_other = true; break; }
+        }
+        if (!evict_other) {
+            for (const auto & df : layer_defer_fills) {
+                if (df.f.evict_il >= 0 && df.f.evict_il != il) { evict_other = true; break; }
+            }
+        }
+        if (evict_other) {
+            for (int32_t jl : g.layers) {
+                if (layers[jl].slot_map_dev != nullptr || layers[jl].route_bias != nullptr || base_layer_rb_alpha(jl) > 0.0f) {
+                    sync_route_bias(jl);
                 }
-                if (evict_other) {
-                    for (int32_t jl : g.layers) {
-                        sync_route_bias(jl);
-                    }
-                } else {
-                    sync_route_bias(il);
-                }
+            }
+        } else if (l.slot_map_dev != nullptr) {
+            if (any_fills) {
+                sync_route_bias(il);
             }
         } else if (base_layer_rb_alpha(il) > 0.0f) {
             sync_route_bias(il);
