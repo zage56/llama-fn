@@ -1568,14 +1568,15 @@ GGML_MXFP4_STRATA_DEFINE_ROWS(6)
 
 void ggml_vec_dot_mxfp4_q8_0_strata_rows(int n, float * const * GGML_RESTRICT dst_cols, int64_t r0, int64_t r1,
         const char * GGML_RESTRICT w, size_t rb, const uint8_t * const * GGML_RESTRICT acts, int n_y) {
-    // i440: Cap micro-GEMM width to N_COLS=4 (8 YMM accumulators) so Skylake-SP 16-YMM AVX2 avoids K-loop register spills
-    for (int i0 = 0; i0 < n_y; i0 += 4) {
-        const int c = n_y - i0 < 4 ? n_y - i0 : 4;
+    for (int i0 = 0; i0 < n_y; i0 += 6) {
+        const int c = n_y - i0 < 6 ? n_y - i0 : 6;
         switch (c) {
             case 1: ggml_mxfp4_strata_rows_1(n, dst_cols + i0, r0, r1, w, rb, acts + i0); break;
             case 2: ggml_mxfp4_strata_rows_2(n, dst_cols + i0, r0, r1, w, rb, acts + i0); break;
             case 3: ggml_mxfp4_strata_rows_3(n, dst_cols + i0, r0, r1, w, rb, acts + i0); break;
-            default: ggml_mxfp4_strata_rows_4(n, dst_cols + i0, r0, r1, w, rb, acts + i0); break;
+            case 4: ggml_mxfp4_strata_rows_4(n, dst_cols + i0, r0, r1, w, rb, acts + i0); break;
+            case 5: ggml_mxfp4_strata_rows_5(n, dst_cols + i0, r0, r1, w, rb, acts + i0); break;
+            default: ggml_mxfp4_strata_rows_6(n, dst_cols + i0, r0, r1, w, rb, acts + i0); break;
         }
     }
 }
