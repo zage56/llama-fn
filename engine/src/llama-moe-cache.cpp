@@ -8389,7 +8389,7 @@ struct llama_moe_cache::impl {
         // while allowing strictly draft_only (t>=1 single-token) rank>=2 cold SSD/CPU tail budgeting.
         const bool anchor_draft_ok = is_anchor && draft_only_ptr != nullptr && n_tok >= 2 && n_tok <= 16 && !is_draft_model;
         const bool do_ssd_tail = !exact_recovery_mode && !do_dyn_sg && ssd_async_tail && g.ram.active() && has_cpu && !cpu.empty() && n_tok <= 16 && (!is_anchor || anchor_draft_ok);
-        const bool is_mid_adap = (il >= 4 && il <= 35);
+        const bool is_mid_adap = (il >= 6 && il <= 33);
         const bool do_adap_k   = !exact_recovery_mode && !do_dyn_sg && adap_k_enable && is_mid_adap && has_weights && has_cpu && !cpu.empty() && n_tok <= 16 && !is_draft_model && !is_anchor;
         // i345 + i355 + i371 + i373.5: Anchor-protected draft-only expert budgeting on target (n_tok=2..16),
         // plus opt-in draft-model (DSpark) CPU cap (100% lossless to target accuracy!) and mid-layer cap (L10..33 !is_anchor).
@@ -8506,9 +8506,9 @@ struct llama_moe_cache::impl {
                     const bool protect_k1 = (t == 0 || risk_t >= 2);
                     const float sv_t = (t < token_commit_n) ? std::clamp(token_commit_w[t], 0.0f, 1.0f) : (t == 0 ? 1.0f : 0.5f);
                     const float tau_k = (t == 0)
-                        ? 0.88f
-                        : std::clamp(0.76f - 0.10f * (1.0f - sv_t) + (risk_t >= 2 ? 0.06f : 0.0f), 0.68f, 0.86f);
-                    const int32_t k_min = (t == 0) ? 4 : 3;
+                        ? 0.90f
+                        : std::clamp(0.86f - 0.08f * (1.0f - sv_t) + (risk_t >= 2 ? 0.04f : 0.0f), 0.78f, 0.92f);
+                    const int32_t k_min = 4;
                     const int32_t n_u = std::min<int32_t>(n_used, 16);
                     for (int32_t k = 0; k < n_u; ++k) {
                         const int32_t e = ids[t*n_used + k];
