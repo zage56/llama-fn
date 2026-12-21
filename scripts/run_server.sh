@@ -131,9 +131,10 @@ if [[ -z "${MOE_CACHE_MIB:-}" ]]; then
     if [[ -n "${MOE_OVERHEAD_MIB:-}" ]]; then
         OVERHEAD_MIB="$MOE_OVERHEAD_MIB"
     elif [[ "${LLAMA_VRAM_DYNAMIC}" == "1" ]]; then
-        # i407: Under LLAMA_VRAM_DYNAMIC=1, -ub 2048 PP scratch aliases inside d.buf and DSpark n_ubatch is capped to 256
-        OVERHEAD_MIB=9500
-        if (( CTX <= 32768 )); then OVERHEAD_MIB=9000; fi
+        # i407 + i445 (Project Maya): Under LLAMA_VRAM_DYNAMIC=1, -ub 2048 PP scratch aliases inside d.buf and DSpark n_ubatch is capped to 256;
+        # reclaim ~1.2 GiB of measured idle decode VRAM into resident MoE experts while keeping boot_free_vram >= 2600 MiB.
+        OVERHEAD_MIB=8300
+        if (( CTX <= 32768 )); then OVERHEAD_MIB=7800; fi
         if [[ -n "${DSPARK_PATH:-}" ]]; then
             OVERHEAD_MIB=$((OVERHEAD_MIB + ${LLAMA_DSPARK_MOE_CACHE_MIB:-1200} + 1600))
         fi
@@ -215,7 +216,7 @@ export LLAMA_STEP_PROFILE="${LLAMA_STEP_PROFILE:-1}"
 export LLAMA_MOE_TIDEWAY="${LLAMA_MOE_TIDEWAY:-1}"
 export LLAMA_MOE_TIDEWAY_D2H="${LLAMA_MOE_TIDEWAY_D2H:-1}"
 export LLAMA_DSPARK_BURST="${LLAMA_DSPARK_BURST:-1}"
-export LLAMA_DSPARK_TREE="${LLAMA_DSPARK_TREE:-1}"
+export LLAMA_DSPARK_TREE="${LLAMA_DSPARK_TREE:-0}"
 export LLAMA_DSPARK_EVICT_PAVA="${LLAMA_DSPARK_EVICT_PAVA:-1}"
 export LLAMA_MOE_ADAP_ALLOC="${LLAMA_MOE_ADAP_ALLOC:-1}"
 
