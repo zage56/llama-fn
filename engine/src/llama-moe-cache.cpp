@@ -2833,7 +2833,8 @@ struct llama_moe_cache::impl {
               key_of(std::move(o.key_of)), ref_bit(std::move(o.ref_bit)), pinned_gen(std::move(o.pinned_gen)),
               inflight(std::move(o.inflight)),
               slot_of(std::move(o.slot_of)), free_list{std::move(o.free_list[0]), std::move(o.free_list[1])},
-              clock_hand{o.clock_hand[0], o.clock_hand[1]}, batch_gen(o.batch_gen), n_used(o.n_used), anchor_mask(o.anchor_mask) {
+              clock_hand{o.clock_hand[0], o.clock_hand[1]}, batch_gen(o.batch_gen), n_used(o.n_used), anchor_mask(o.anchor_mask),
+              pinned_dma_regs(std::move(o.pinned_dma_regs)) {
             o.arena = nullptr;
             o.arena_size = 0;
             o.n_slots = 0;
@@ -8857,12 +8858,13 @@ struct llama_moe_cache::impl {
                 for (size_t ip = 0; ip < l.experts.size(); ++ip) {
                     const ggml_tensor * bank  = g.banks[ip];
                     const ggml_tensor * rbank = g.ram.banks[ip];
+                    const size_t bank_mb = bank ? bank_matrix_bytes(bank) : 0;
                     if (bank == nullptr || rbank == nullptr || bank->type != rbank->type ||
-                            bank->nb[2] != rbank->nb[2] || (bank->flags & GGML_TENSOR_FLAG_WHT32)) {
+                            bank_mb != rbank->nb[2] || (bank->flags & GGML_TENSOR_FLAG_WHT32)) {
                         d2h_compat = false;
                         break;
                     }
-                    total_wb_bytes += bank->nb[2];
+                    total_wb_bytes += bank_mb;
                 }
                 if (d2h_compat && total_wb_bytes > 0) {
                     for (size_t fi = 0; fi < fills.size(); ++fi) {

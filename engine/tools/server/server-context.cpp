@@ -5201,7 +5201,8 @@ private:
                                     snprintf(fname, sizeof(fname), "%016llx%016llx_%zu.dsv4ced",
                                              (unsigned long long) h1, (unsigned long long) h2, n_chunk);
                                     std::string cpath = std::string(ced_dir) + "/" + fname;
-                                    if (std::filesystem::exists(cpath)) {
+                                    std::error_code ec_ex;
+                                    if (std::filesystem::exists(cpath, ec_ex) && !ec_ex) {
                                         const int64_t t_ced0 = ggml_time_us();
                                         slot.mem.seq_rm(slot.id, -1, -1);
                                         size_t n_loaded = 0;
@@ -5216,6 +5217,8 @@ private:
                                             SLT_INF(slot, "i419.2 CED NVMe prefix HIT: restored %zu tokens in %.1f ms (%s)\n",
                                                     n_chunk, (ggml_time_us() - t_ced0) * 1e-3, fname);
                                         } else {
+                                            slot.prompt.clear();
+                                            n_past = 0;
                                             SLT_WRN(slot, "i419.2 CED NVMe prefix load mismatch (nread=%zu n_loaded=%zu want=%zu %s)\n",
                                                     nread, n_loaded, n_chunk, fname);
                                         }
@@ -6565,10 +6568,11 @@ private:
                         char fname[64];
                         snprintf(fname, sizeof(fname), "%016llx%016llx_%zu.dsv4ced",
                                  (unsigned long long) h1, (unsigned long long) h2, n_chunk);
-                        std::filesystem::create_directories(ced_dir);
+                        std::error_code ec_fs;
+                        std::filesystem::create_directories(ced_dir, ec_fs);
                         std::string cpath = std::string(ced_dir) + "/" + fname;
-                        if (!std::filesystem::exists(cpath)) {
-                            std::string tpath = cpath + ".tmp";
+                        if (!ec_fs && !std::filesystem::exists(cpath, ec_fs) && !ec_fs) {
+                            std::string tpath = cpath + ".tmp." + std::to_string(slot.id) + "." + std::to_string(ggml_time_us());
                             const int64_t t_ced0 = ggml_time_us();
                             const size_t nw = llama_state_seq_save_file(ctx_tgt, tpath.c_str(), slot.id, ptoks.data(), n_chunk);
                             if (nw > 0) {
@@ -6577,7 +6581,12 @@ private:
                                 if (!ec) {
                                     SLT_INF(slot, "i419.2 CED NVMe prefix SAVED: %zu tokens (%.1f MiB) in %.1f ms (%s)\n",
                                             n_chunk, nw / 1048576.0, (ggml_time_us() - t_ced0) * 1e-3, fname);
+                                } else {
+                                    std::filesystem::remove(tpath, ec);
                                 }
+                            } else {
+                                std::error_code ec_rm;
+                                std::filesystem::remove(tpath, ec_rm);
                             }
                         }
                     }
@@ -6752,7 +6761,7 @@ private:
                     (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_draft > llama_n_rs_seq(ctx_tgt)));
 
                 const bool guard_slot = sink_can_guard(slot);
-                smpl_save.reset((use_ckpt_tgt || guard_slot) ? common_sampler_clone(slot.smpl.get()) : nullptr);
+                smpl_save.reset((use_ckpt_tgt || guard_slot || quality_guard_enabled) ? common_sampler_clone(slot.smpl.get()) : nullptr);
 
                 GGML_ASSERT(spec_i_batch.size() == n_draft + 1);
                 GGML_ASSERT(slot.spec_draft_q.empty() || (slot.spec_draft_q.size() == slot.spec_draft.size()));
@@ -6790,14 +6799,15 @@ private:
                 if (quality_guard_enabled && vocab_risk.built() && !is_tree && !slot.spec_is_replay &&
                     synth_probs.empty() && accepted.size() > 1) {
                     int32_t step_skips[16] = {};
-                    llama_moe_cache_get_step_skips(slot.ctx_tgt, step_skips, (int32_t) std::min<size_t>(accepted.size(), 16));
+                    llama_moe_cache_get_step_skips(slot.ctx_tgt, step_skips, 16);
                     const int32_t n_vocab = llama_vocab_n_tokens(vocab);
                     SlotRegimeState sim = slot.regime;
                     int32_t t_star = -1;
                     for (size_t t = 0; t < accepted.size(); ++t) {
                         const llama_token v_acc = accepted[t];
-                        if (t >= 1 && t < 16 && step_skips[t] > 0) {
-                            const float * lg = llama_get_logits_ith(slot.ctx_tgt, spec_i_batch[t] - off);
+                        const int32_t u_idx = spec_i_batch[t] - off;
+                        if (t >= 1 && u_idx >= 0 && u_idx < 16 && step_skips[u_idx] > 0) {
+                            const float * lg = llama_get_logits_ith(slot.ctx_tgt, u_idx);
                             if (lg != nullptr && n_vocab >= 2) {
                                 float z1 = -1e30f, z2 = -1e30f;
                                 llama_token v1 = 0, v2 = 0;
@@ -6828,6 +6838,12 @@ private:
                     }
                     if (t_star >= 1) {
                         accepted.resize((size_t) t_star);
+                        if (smpl_save) {
+                            slot.smpl.reset(common_sampler_clone(smpl_save.get()));
+                            for (llama_token tk : accepted) {
+                                common_sampler_accept(slot.smpl.get(), tk, /* accept_grammar = */ true);
+                            }
+                        }
                         slot.n_b3_cuts++;
                     }
                 }

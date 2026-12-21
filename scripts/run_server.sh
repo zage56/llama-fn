@@ -267,6 +267,7 @@ if [[ "$PRESET" == "lossless" ]]; then
     export LLAMA_MOE_COMMIT_WEIGHT=0
     export LLAMA_DSPARK_ROUTE_BIAS=0
     export LLAMA_DSPARK_CPU_CAP=0
+    export LLAMA_QUALITY_GUARD=0
 else
     export CTK="${CTK:-f16}"
     export CTV="${CTV:-f16}"
