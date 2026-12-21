@@ -182,9 +182,9 @@ if grep -q "0x1002" /sys/class/drm/card*/device/vendor 2>/dev/null; then
 fi
 export LLAMA_MOE_RAM_QUANT="${LLAMA_MOE_RAM_QUANT:-native}"
 export LLAMA_MOE_RAM_NUMA="${LLAMA_MOE_RAM_NUMA:-$HAS_MULTI_NUMA}"
-# i269: Keep THP=0 by default to prevent synchronous compact_zone / lock_mm_and_find_vma hangs during long O_DIRECT runs; interleave balances dual-socket DDR4
+# i269 / i415: Keep THP=0 to prevent compact_zone stalls; shard_bind (MPOL_BIND) keeps each 18.8 MB expert 100% socket-local for dual-socket DDR4
 export LLAMA_MOE_RAM_HUGEPAGE="${LLAMA_MOE_RAM_HUGEPAGE:-0}"
-export LLAMA_MOE_RAM_NUMA_MODE="${LLAMA_MOE_RAM_NUMA_MODE:-interleave}"
+export LLAMA_MOE_RAM_NUMA_MODE="${LLAMA_MOE_RAM_NUMA_MODE:-shard_bind}"
 export LLAMA_MOE_IO_URING="${LLAMA_MOE_IO_URING:-1}"
 export LLAMA_MOE_CACHE_DIRECT_IO="${LLAMA_MOE_CACHE_DIRECT_IO:-1}"
 export LLAMA_DRAFT_MLOCK="${LLAMA_DRAFT_MLOCK:-0}"

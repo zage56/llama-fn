@@ -36,6 +36,7 @@
 
 #if defined(__linux__)
 #include <dirent.h>
+#include <dlfcn.h>
 #include <sched.h>
 #include <unistd.h>
 #include <sys/mman.h>
@@ -2289,6 +2290,18 @@ struct llama_moe_cache::impl {
             };
             std::vector<slot> slots;
             std::unique_ptr<copy_pool> pool;
+            // i415: Registered in-arena pinned DMA spans (0 extra RSS, bypasses staging memcpy)
+            struct pinned_dma_span { const uint8_t * lo; const uint8_t * hi; };
+            std::vector<pinned_dma_span> pinned_spans;
+
+            bool is_pinned_dma(const uint8_t * p, size_t n) const {
+                if (pinned_spans.empty() || p == nullptr || n == 0) { return false; }
+                const uint8_t * end = p + n;
+                for (const auto & sp : pinned_spans) {
+                    if (p >= sp.lo && end <= sp.hi) { return true; }
+                }
+                return false;
+            }
 
             bool ready() const { return base != nullptr && n_slots > 0 && slots.size() == n_slots; }
 
@@ -2340,17 +2353,27 @@ struct llama_moe_cache::impl {
             }
 
             bool stream_batch(ggml_backend_t dev_backend, const std::vector<h2d_op> & ops) {
-                if (!ready() || ops.empty()) { return false; }
+                if (ops.empty()) { return false; }
                 struct chunk_op { ggml_tensor * dst; size_t dst_off; const uint8_t * src; size_t len; size_t sidx; };
                 std::vector<chunk_op> chunks;
                 chunks.reserve(ops.size());
+                size_t n_direct = 0;
                 for (const auto & op : ops) {
+                    // i415: Direct zero-copy H2D DMA for slots inside registered in-arena pinned spans
+                    if (is_pinned_dma(op.src, op.nbytes)) {
+                        ggml_backend_tensor_set_async(dev_backend, op.dst, op.src, op.dst_offset, op.nbytes);
+                        n_direct++;
+                        continue;
+                    }
+                    if (!ready()) { continue; }
                     for (size_t off = 0; off < op.nbytes; ) {
                         const size_t len = std::min(slot_size, op.nbytes - off);
                         chunks.push_back({ op.dst, op.dst_offset + off, op.src + off, len, 0 });
                         off += len;
                     }
                 }
+                if (chunks.empty()) { return n_direct > 0; }
+                if (!ready()) { return false; }
                 const size_t wave_cap = std::max<size_t>(1, n_slots / 2);
                 for (size_t base_c = 0; base_c < chunks.size(); base_c += wave_cap) {
                     const size_t end_c = std::min(chunks.size(), base_c + wave_cap);
@@ -2622,6 +2645,7 @@ struct llama_moe_cache::impl {
         uint64_t batch_gen     = 0;
         size_t   n_used        = 0;
         const std::vector<uint8_t> * anchor_mask = nullptr; // i363: protect anchor experts from Tier-2 RAM eviction
+        std::vector<std::pair<void *, size_t>> pinned_dma_regs; // i415: hipHostRegister ranges to unregister before munmap
 
         bool active() const { return n_slots > 0 && arena != nullptr && !banks.empty(); }
 
@@ -2816,6 +2840,7 @@ struct llama_moe_cache::impl {
                 free_list[0] = std::move(o.free_list[0]); free_list[1] = std::move(o.free_list[1]);
                 clock_hand[0] = o.clock_hand[0]; clock_hand[1] = o.clock_hand[1];
                 batch_gen = o.batch_gen; n_used = o.n_used; anchor_mask = o.anchor_mask;
+                pinned_dma_regs = std::move(o.pinned_dma_regs);
                 o.arena = nullptr; o.arena_size = 0; o.n_slots = 0;
             }
             return *this;
@@ -2826,6 +2851,18 @@ struct llama_moe_cache::impl {
             buf.reset();
             ctx.reset();
             banks.clear();
+#if defined(__linux__)
+            if (!pinned_dma_regs.empty()) {
+                using hip_unreg_fn = int (*)(void *);
+                auto unreg = reinterpret_cast<hip_unreg_fn>(dlsym(RTLD_DEFAULT, "hipHostUnregister"));
+                if (unreg != nullptr) {
+                    for (const auto & r : pinned_dma_regs) {
+                        unreg(r.first);
+                    }
+                }
+                pinned_dma_regs.clear();
+            }
+#endif
             if (arena != nullptr) {
 #if defined(__linux__)
                 munmap(arena, arena_size);
@@ -5807,11 +5844,13 @@ struct llama_moe_cache::impl {
 #if defined(__linux__) && defined(LLAMA_HAVE_LINUX_MEMPOLICY)
                     if (numa_on) {
                         const char * numa_mode = getenv("LLAMA_MOE_RAM_NUMA_MODE");
-                        is_shard = (!numa_mode || !*numa_mode || strcmp(numa_mode, "shard") == 0) && n_half0 > 0 && n_half0 < n_rs;
+                        const bool is_bind = (numa_mode && strcmp(numa_mode, "shard_bind") == 0);
+                        is_shard = (!numa_mode || !*numa_mode || strcmp(numa_mode, "shard") == 0 || is_bind) && n_half0 > 0 && n_half0 < n_rs;
                         is_split_mbind = is_shard || (numa_mode && strcmp(numa_mode, "split") == 0 && n_half0 > 0 && n_half0 < n_rs);
                         if (is_split_mbind) {
                             unsigned long mask0 = 1UL << 0;
                             unsigned long mask1 = 1UL << 1;
+                            const int pol = is_bind ? MPOL_BIND : MPOL_PREFERRED;
                             for (size_t ip = 0; ip < g.ref.size(); ++ip) {
                                 const size_t b_off   = bank_offs[ip];
                                 const size_t split_b = GGML_PAD(rslice[ip] * (size_t) n_half0, 4096);
@@ -5821,10 +5860,14 @@ struct llama_moe_cache::impl {
                                 const size_t mid     = (b_off + split_b) & ~pmask;
                                 const size_t e1      = (b_off + full_b) & ~pmask;
                                 if (mid > s0 && mid <= total_arena) {
-                                    syscall(__NR_mbind, (uint8_t *) arena + s0, mid - s0, MPOL_PREFERRED, &mask0, 64, 0);
+                                    if (syscall(__NR_mbind, (uint8_t *) arena + s0, mid - s0, pol, &mask0, 64, 0) != 0 && is_bind) {
+                                        syscall(__NR_mbind, (uint8_t *) arena + s0, mid - s0, MPOL_PREFERRED, &mask0, 64, 0);
+                                    }
                                 }
                                 if (e1 > mid && e1 <= total_arena) {
-                                    syscall(__NR_mbind, (uint8_t *) arena + mid, e1 - mid, MPOL_PREFERRED, &mask1, 64, 0);
+                                    if (syscall(__NR_mbind, (uint8_t *) arena + mid, e1 - mid, pol, &mask1, 64, 0) != 0 && is_bind) {
+                                        syscall(__NR_mbind, (uint8_t *) arena + mid, e1 - mid, MPOL_PREFERRED, &mask1, 64, 0);
+                                    }
                                 }
                             }
                         } else {
@@ -5909,6 +5952,63 @@ struct llama_moe_cache::impl {
                         gi, total_arena / 1073741824.0, n_rs,
                         is_shard ? "NUMA Node0/Node1 intra-layer sharded" : (numa_on ? (is_split_mbind ? "NUMA layer-split" : "NUMA interleaved") : "unified"),
                         rq_mode == 1 ? "q3_k" : (rq_mode == 2 ? "q2_k_gu" : "native"));
+
+#if defined(__linux__)
+                    // i415: In-arena SoA pinned DMA registration (0 extra host RSS, bypasses staging memcpy on hot turnover frontier)
+                    {
+                        const char * pin_env = getenv("LLAMA_MOE_RAM_PIN_DMA");
+                        const bool pin_on = (pin_env == nullptr || *pin_env == '\0' || atoi(pin_env) != 0);
+                        using hip_reg_fn = int (*)(void *, size_t, unsigned int);
+                        auto hip_reg = pin_on ? reinterpret_cast<hip_reg_fn>(dlsym(RTLD_DEFAULT, "hipHostRegister")) : nullptr;
+                        if (hip_reg != nullptr) {
+                            auto read_u64 = [](const char * path, uint64_t def) -> uint64_t {
+                                FILE * f = fopen(path, "r");
+                                if (!f) return def;
+                                unsigned long long v = def;
+                                if (fscanf(f, "%llu", &v) != 1) v = def;
+                                fclose(f);
+                                return (uint64_t) v;
+                            };
+                            const uint64_t ttm_lim = read_u64("/sys/module/ttm/parameters/pages_limit", 12582912ULL);
+                            const uint64_t numa_bal = read_u64("/proc/sys/kernel/numa_balancing", 1ULL);
+                            constexpr unsigned int kHipHostRegisterMapped = 0x01u;
+                            size_t pinned_tot = 0;
+                            bool full_pinned = false;
+                            if (ttm_lim >= 18874368ULL && numa_bal == 0 && hip_reg(arena, total_arena, kHipHostRegisterMapped) == 0) {
+                                g.ram.pinned_dma_regs.push_back({ arena, total_arena });
+                                devices[g.id].ram_ring.pinned_spans.push_back({ (const uint8_t *) arena, (const uint8_t *) arena + total_arena });
+                                pinned_tot = total_arena;
+                                full_pinned = true;
+                            } else {
+                                // Fallback 4.09 GiB safe mode: register 6 page-aligned SoA spans (first 114 slots of Node 0 and Node 1 per bank)
+                                const int32_t n_pin_half = std::min<int32_t>(114, std::min(n_half0, std::max(1, n_rs - n_half0)));
+                                for (size_t ip = 0; ip < g.ref.size(); ++ip) {
+                                    const size_t span_b = (size_t) n_pin_half * rslice[ip];
+                                    if (span_b == 0 || (span_b & 4095ULL) != 0) { continue; }
+                                    uint8_t * p0 = (uint8_t *) arena + bank_offs[ip];
+                                    if (hip_reg(p0, span_b, kHipHostRegisterMapped) == 0) {
+                                        g.ram.pinned_dma_regs.push_back({ p0, span_b });
+                                        devices[g.id].ram_ring.pinned_spans.push_back({ p0, p0 + span_b });
+                                        pinned_tot += span_b;
+                                    }
+                                    if (numa_on && n_half0 > 0 && n_half0 + n_pin_half <= n_rs) {
+                                        uint8_t * p1 = (uint8_t *) arena + bank_offs[ip] + (size_t) n_half0 * rslice[ip];
+                                        if (((uintptr_t) p1 & 4095ULL) == 0 && hip_reg(p1, span_b, kHipHostRegisterMapped) == 0) {
+                                            g.ram.pinned_dma_regs.push_back({ p1, span_b });
+                                            devices[g.id].ram_ring.pinned_spans.push_back({ p1, p1 + span_b });
+                                            pinned_tot += span_b;
+                                        }
+                                    }
+                                }
+                            }
+                            if (pinned_tot > 0) {
+                                LLAMA_LOG_INFO("llama_moe_cache: i415 in-arena pinned DMA: %.2f GiB (%zu spans, full=%d, ttm_lim=%llu, numa_bal=%llu)\n",
+                                    pinned_tot / 1073741824.0, g.ram.pinned_dma_regs.size(), full_pinned ? 1 : 0,
+                                    (unsigned long long) ttm_lim, (unsigned long long) numa_bal);
+                            }
+                        }
+                    }
+#endif
                 }
             }
             for (const group & g : groups) {
