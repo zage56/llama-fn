@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ggml-backend.h"
+#include "llama-vram-governor.h"
 
 #include <map>
 #include <memory>
@@ -140,6 +141,11 @@ public:
 
     // issue the queued uploads, so that the reads of all of them are pipelined with their uploads
     void flush_uploads(ggml_backend_t backend);
+
+    // i404: Dynamic VRAM handoff — borrow top of Tier-1 MoE VRAM buffer for -ub 2048 prefill scratch,
+    // then restore full MoE VRAM capacity immediately on decode (zero hipMalloc, zero HIP graph invalidation).
+    llama_vram_slice borrow_for_prefill(ggml_backend_t backend, size_t need_bytes);
+    void             restore_after_prefill(ggml_backend_t backend);
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
 
