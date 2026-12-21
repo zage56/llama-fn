@@ -2388,6 +2388,10 @@ static bool ggml_cuda_mul_mat_id_needs_sync(const ggml_tensor * dst, const int c
         } else if (ggml_cuda_should_use_mmvf(src0, src1->type, cc, warp_size, dst->ne[2], /*mul_mat_id =*/ true)) {
             return false;
         }
+    } else if (dst->ne[2] <= 16 && dst->ne[3] == 1 && src1->ne[3] == 1 &&
+               ggml_is_quantized(src0->type) && get_mmvq_mmid_max_batch(src0->type, cc) > 0) {
+        // i451: Zero-sync Split-MMVQ handles B = 9..16 in <=2 MMVQ launches without host sync -> 100% HIP graph capture!
+        return false;
     }
 
     if (ggml_cuda_should_use_mmq_few(src0, src1, dst->src[2], dst, cc)) {
@@ -2462,6 +2466,28 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
         if (src1->type == GGML_TYPE_F32 && ggml_cuda_should_use_mmf(src0->type, cc, warp_size, src0->ne, src0->nb, src1->ne[2], /*mul_mat_id=*/true)) {
             ggml_cuda_mul_mat_f(ctx, src0, src1, ids, dst);
             return false;
+        }
+
+        // i451: Zero-sync Split-MMVQ for B = 9..16 quantized MUL_MAT_ID (e.g. RDNA4 MXFP4 2-pass/SAM steps):
+        // Splits dim-2 into <=2 MMVQ_MAX_BATCH_SIZE chunks with zero stream sync, keeping 100% HIP graph capture.
+        if (ne2 > MMVQ_MAX_BATCH_SIZE && ne2 <= 16 && ne3 == 1 && ne13 == 1 && ggml_is_quantized(src0->type)) {
+            const int mmvq_mmid_max = get_mmvq_mmid_max_batch(src0->type, cc);
+            if (mmvq_mmid_max > 0) {
+                for (int64_t off = 0; off < ne2; off += mmvq_mmid_max) {
+                    const int64_t chunk = std::min<int64_t>(mmvq_mmid_max, ne2 - off);
+                    ggml_tensor src1_sub = *src1;
+                    src1_sub.ne[2] = chunk;
+                    src1_sub.data  = (char *) src1->data + off * src1->nb[2];
+                    ggml_tensor ids_sub = *ids;
+                    ids_sub.ne[1] = chunk;
+                    ids_sub.data  = (char *) ids->data + off * ids->nb[1];
+                    ggml_tensor dst_sub = *dst;
+                    dst_sub.ne[2] = chunk;
+                    dst_sub.data  = (char *) dst->data + off * dst->nb[2];
+                    ggml_cuda_mul_mat_vec_q(ctx, src0, &src1_sub, &ids_sub, &dst_sub, nullptr);
+                }
+                return false;
+            }
         }
     }
 
