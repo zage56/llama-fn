@@ -8434,7 +8434,11 @@ struct llama_moe_cache::impl {
                         }
                         const float risk_delta = (risk == 0u) ? -0.05f : 0.0f;
                         const float think_delta = in_think_regime ? -0.12f : 0.0f;
-                        const float tau_eff = std::clamp(token_tau_mass_base + risk_delta + think_delta + depth_ramp, 0.55f, 0.88f);
+                        // i426.5 (B6): Modulate per-token CARE tau_eff by DSpark survival weight sv[t] so t==0 stays exact
+                        // while low-survival speculative tail tokens (t >= 5) shed cold CPU/SSD work.
+                        const float sv_t = (t >= 0 && t < 16 && token_commit_w[t] > 0.0f) ? token_commit_w[t] : 1.0f;
+                        const float sv_delta = -0.15f * std::clamp(1.0f - sv_t, 0.0f, 1.0f);
+                        const float tau_eff = std::clamp(token_tau_mass_base + risk_delta + think_delta + sv_delta + depth_ramp, 0.50f, 0.88f);
                         if (w_acc < tau_eff * w_tot || admit == 0) {
                             int32_t cold_ord[16], n_cold = 0;
                             for (int32_t k = 0; k < n_used; ++k) {
