@@ -238,7 +238,7 @@ struct common_speculative_impl {
 
     virtual void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) = 0;
 
-    virtual void record_verify(llama_seq_id /*seq_id*/, double /*verify_ms*/, uint16_t /*n_rows*/, uint16_t /*n_accepted*/, const float * /*slot_y*/, size_t /*n_y*/) {}
+    virtual void record_verify(llama_seq_id /*seq_id*/, double /*verify_ms*/, uint16_t /*n_rows*/, uint16_t /*n_accepted*/, const float * /*slot_y*/, size_t /*n_y*/, uint16_t /*n_acc_gate*/ = UINT16_MAX) {}
 
     virtual void clear_pending_calib(llama_seq_id /*id_seq*/) {}
 
@@ -2437,8 +2437,9 @@ public:
             uint16_t n_rows,
             uint16_t n_accepted,
             const float * slot_y,
-            size_t n_y) override {
-        // i394 (Survivor 3B): Commit Tier-2 RAM LRU touches ONLY for accepted tokens [0..n_accepted]
+            size_t n_y,
+            uint16_t n_acc_gate = UINT16_MAX) override {
+        // i394 + i427: Commit Tier-2 RAM LRU touches ONLY for actual accepted tokens [0..n_accepted]
         llama_moe_cache_commit_accepted(this->params.ctx_tgt, (int32_t) n_accepted);
         if (!dspark_gate) {
             return;
@@ -2456,10 +2457,11 @@ public:
             }
             last_k_dspark[seq_id] = 0;
         }
+        const uint16_t eff_gate = (n_acc_gate != UINT16_MAX) ? n_acc_gate : n_accepted;
         if (n_rows >= 1 && verify_ms > 0.0) {
-            gate_cost.add((int) n_rows, (int) n_accepted + 1, verify_ms);
+            gate_cost.add((int) n_rows, (int) eff_gate + 1, verify_ms);
             if (n_rows >= 4) {
-                gate_cost_fast.add((int) n_rows, (int) n_accepted + 1, verify_ms);
+                gate_cost_fast.add((int) n_rows, (int) eff_gate + 1, verify_ms);
             }
             gate_verif++;
         }
@@ -6507,16 +6509,18 @@ void common_speculative_record_verify(
         uint16_t n_rows,
         uint16_t n_accepted,
         const float * slot_y,
-        size_t n_y) {
+        size_t n_y,
+        uint16_t n_acc_gate) {
     if (spec == nullptr || id_seq < 0 || (size_t) id_seq >= spec->impl_last.size()) {
         return;
     }
 
+    const uint16_t eff_gate = (n_acc_gate != UINT16_MAX) ? n_acc_gate : n_accepted;
     if (spec->dspark_burst && (size_t) id_seq < spec->streak_acc_ema.size()) {
         if (spec->streak_accepted_this_step[id_seq]) {
             spec->streak_accepted_this_step[id_seq] = false;
         } else {
-            spec->streak_acc_ema[id_seq] = 0.75f * spec->streak_acc_ema[id_seq] + 0.25f * (float) n_accepted;
+            spec->streak_acc_ema[id_seq] = 0.75f * spec->streak_acc_ema[id_seq] + 0.25f * (float) eff_gate;
         }
     }
 
@@ -6531,7 +6535,7 @@ void common_speculative_record_verify(
     }
 
     if (impl != nullptr) {
-        impl->record_verify(id_seq, verify_ms, n_rows, n_accepted, slot_y, n_y);
+        impl->record_verify(id_seq, verify_ms, n_rows, n_accepted, slot_y, n_y, n_acc_gate);
     }
 }
 

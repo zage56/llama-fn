@@ -5823,10 +5823,10 @@ private:
         const int32_t n_pred_lim = (slot.task && slot.task->params.n_predict > 0) ? slot.task->params.n_predict : 4096;
         const bool is_comp = quality_guard_enabled && slot.regime.compositional_prompt;
         const int32_t soft_min_think = is_comp
-            ? std::min<int32_t>(1000, std::max<int32_t>(deer.min_think, n_pred_lim / 4))
+            ? std::min<int32_t>(700, std::max<int32_t>(deer.min_think, n_pred_lim / 6))
             : deer.min_think;
         const int32_t hard_budget_think = is_comp
-            ? std::min<int32_t>(1500, std::max<int32_t>(soft_min_think + 200, (n_pred_lim * 2) / 5))
+            ? std::min<int32_t>(1150, std::max<int32_t>(soft_min_think + 200, (n_pred_lim * 3) / 10))
             : std::max<int32_t>(deer.min_think * 6, 1800);
         const bool in_stage2 = (slot.deer_think_tokens >= hard_budget_think) ||
             (slot.n_remaining() != -1 && slot.n_remaining() <= std::min<int32_t>(2200, n_pred_lim / 2));
@@ -6145,7 +6145,7 @@ private:
             llama_token top1_id = LLAMA_TOKEN_NULL;
             float top1_prob = -1.0f;
             const float pre_prob = llama_get_sampled_pre_prob_ith(slot.ctx_tgt, tok_idx, &top1_id, &top1_prob);
-            if (pre_prob >= 0.0f && std::isfinite(top1_prob)) {
+            if (pre_prob >= 0.0f && top1_prob >= 0.0f && std::isfinite(top1_prob)) {
                 return top1_prob;
             }
         }
@@ -6476,10 +6476,10 @@ private:
         const int32_t n_pred_lim = (slot.task && slot.task->params.n_predict > 0) ? slot.task->params.n_predict : 4096;
         const bool is_comp = quality_guard_enabled && slot.regime.compositional_prompt;
         const int32_t soft_min_think = is_comp
-            ? std::min<int32_t>(1000, std::max<int32_t>(deer.min_think, n_pred_lim / 4))
+            ? std::min<int32_t>(700, std::max<int32_t>(deer.min_think, n_pred_lim / 6))
             : deer.min_think;
         const int32_t hard_budget_think = is_comp
-            ? std::min<int32_t>(1500, std::max<int32_t>(soft_min_think + 200, (n_pred_lim * 2) / 5))
+            ? std::min<int32_t>(1150, std::max<int32_t>(soft_min_think + 200, (n_pred_lim * 3) / 10))
             : std::max<int32_t>(deer.min_think * 6, 1800);
         const bool in_stage2 = (slot.deer_think_tokens >= hard_budget_think) ||
             (slot.n_remaining() != -1 && slot.n_remaining() <= std::min<int32_t>(2200, n_pred_lim / 2));
@@ -6514,7 +6514,7 @@ private:
             deer.total_exits++;
 
             SLT_INF(slot, "DEER early exit accepted at think_tok=%d (p_max=%.4f >= %.4f, exits=%d)\n",
-                    slot.deer_think_tokens, p_max, deer.lambda, slot.deer_exits);
+                    slot.deer_think_tokens, p_max, eff_lambda, slot.deer_exits);
 
             if (!emit_generated_token(slot, probe_tok, tok_idx_prev, !slot.task->params.post_sampling_probs, false)) {
                 return;
@@ -6536,7 +6536,7 @@ private:
         }
 
         SLT_DBG(slot, "DEER probe rejected at think_tok=%d (p_max=%.4f < %.4f, consec=%d/%d) - rolling back\n",
-                slot.deer_think_tokens, p_max, deer.lambda, slot.deer_consec_hits, deer.consec);
+                slot.deer_think_tokens, p_max, eff_lambda, slot.deer_consec_hits, req_consec);
 
         slot.mem.seq_rm(slot.id, probe_pos, -1);
         slot.prompt.tokens.keep_first(pre_n);
@@ -7006,16 +7006,18 @@ private:
                     SLT_INF(slot, "accepted %2zu/%2zu draft tokens\n", accepted.size() - 1, n_draft);
                 }
 
-                // i423.5: Feed pre-B3 acceptance into GateCost/Burst so quality cuts do not poison lambda() or burst EMA
-                const size_t n_acc_gate = (n_acc_pre_b3 > 0) ? n_acc_pre_b3 : (accepted.size() - 1);
-                common_speculative_accept(spec.get(), slot.id, n_acc_gate);
+                // i427: Pass actual accepted.size() - 1 to common_speculative_accept & LRU commit so stateful drafters
+                // (e.g. EAGLE3) stay synchronized, and pass pre-B3 n_acc_gate only to GateCost / streak_acc_ema.
+                const size_t n_acc_actual = accepted.size() - 1;
+                const uint16_t n_acc_gate = (uint16_t) ((n_acc_pre_b3 > n_acc_actual) ? n_acc_pre_b3 : n_acc_actual);
+                common_speculative_accept(spec.get(), slot.id, (uint16_t) n_acc_actual);
 
                 if (!is_tree && !slot.spec_is_replay && synth_probs.empty()) {
                     const double verify_ms = (!last_decode_has_prompt && n_active_in_view == 1) ? last_decode_ms : 0.0;
                     common_speculative_record_verify(
                             slot.spec, slot.id, verify_ms,
-                            (uint16_t) (1 + n_draft), (uint16_t) n_acc_gate,
-                            slot_y.data(), slot_y.size());
+                            (uint16_t) (1 + n_draft), (uint16_t) n_acc_actual,
+                            slot_y.data(), slot_y.size(), n_acc_gate);
                 }
 
                 slot.spec_draft = std::move(accepted);

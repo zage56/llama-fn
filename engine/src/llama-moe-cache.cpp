@@ -7891,11 +7891,23 @@ struct llama_moe_cache::impl {
             const ggml_tensor * sel_raw = sel;
             while (sel_raw != nullptr && sel_raw->src[0] != nullptr &&
                    (sel_raw->op == GGML_OP_RESHAPE || sel_raw->op == GGML_OP_CONT || sel_raw->op == GGML_OP_VIEW)) {
+                if (sel_raw->op == GGML_OP_VIEW && (sel_raw->view_offs != 0 || sel_raw->nb[0] != sizeof(int32_t))) {
+                    break;
+                }
+                if (sel_raw->op == GGML_OP_CONT && sel_raw->src[0]->nb[0] != sizeof(int32_t)) {
+                    break;
+                }
                 sel_raw = sel_raw->src[0];
             }
             const ggml_tensor * wt_raw = has_weights ? wt_t : nullptr;
             while (wt_raw != nullptr && wt_raw->src[0] != nullptr &&
                    (wt_raw->op == GGML_OP_RESHAPE || wt_raw->op == GGML_OP_CONT || wt_raw->op == GGML_OP_VIEW)) {
+                if (wt_raw->op == GGML_OP_VIEW && (wt_raw->view_offs != 0 || wt_raw->nb[0] != sizeof(float))) {
+                    break;
+                }
+                if (wt_raw->op == GGML_OP_CONT && wt_raw->src[0]->nb[0] != sizeof(float)) {
+                    break;
+                }
                 wt_raw = wt_raw->src[0];
             }
             used_mailbox = devices[g.id].read_router_mailbox_fn(
@@ -8090,9 +8102,9 @@ struct llama_moe_cache::impl {
         // via async ram_ring (zero SSD I/O) when post-borrow slots are open or layer il is below its AdapMoE target.
         const bool fast_ram_h2d = ram_active && !g.banks.empty() && !l.experts.empty() &&
                                   g.banks[0]->type == l.experts[0]->type;
-        const bool burst_refill = fast_ram_h2d && (g.lru.n_filled < g.lru.capacity() ||
-            (g.lru.adap_alloc && il >= 0 && il < (int32_t) g.lru.target_layer.size() &&
-             g.lru.n_res_layer[il] < g.lru.target_layer[il]));
+        const bool burst_refill = fast_ram_h2d &&
+            g.lru.adap_alloc && il >= 0 && il < (int32_t) g.lru.target_layer.size() &&
+            g.lru.n_res_layer[il] < g.lru.target_layer[il];
         const int32_t eff_ub_cap = burst_refill
             ? (exact_fill_max + 8)
             : (fast_ram_h2d ? (exact_fill_max + (n_tok >= 4 ? 2 : 1)) : exact_fill_max);
@@ -8434,9 +8446,9 @@ struct llama_moe_cache::impl {
                         }
                         const float risk_delta = (risk == 0u) ? -0.05f : 0.0f;
                         const float think_delta = in_think_regime ? -0.12f : 0.0f;
-                        // i426.5 (B6): Modulate per-token CARE tau_eff by DSpark survival weight sv[t] so t==0 stays exact
-                        // while low-survival speculative tail tokens (t >= 5) shed cold CPU/SSD work.
-                        const float sv_t = (t >= 0 && t < 16 && token_commit_w[t] > 0.0f) ? token_commit_w[t] : 1.0f;
+                        // i426.5 + i427 (B6): Modulate per-token CARE tau_eff by DSpark survival weight sv[t] when active
+                        const float sv_t = (commit_weight_on && !is_draft_model && t >= 0 && t < 16 && t < token_commit_n && token_commit_w[t] >= 0.0f)
+                            ? token_commit_w[t] : 1.0f;
                         const float sv_delta = -0.15f * std::clamp(1.0f - sv_t, 0.0f, 1.0f);
                         const float tau_eff = std::clamp(token_tau_mass_base + risk_delta + think_delta + sv_delta + depth_ramp, 0.50f, 0.88f);
                         if (w_acc < tau_eff * w_tot || admit == 0) {

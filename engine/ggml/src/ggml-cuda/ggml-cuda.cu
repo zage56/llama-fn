@@ -5443,6 +5443,10 @@ static bool ggml_backend_cuda_try_read_router_mailbox(
     if (wt_data != nullptr && out_wt != nullptr) {
         memcpy(out_wt, mb->weights, n_elem * sizeof(float));
     }
+    // i427: One-shot consume — clear last-published ptrs so an unfused fallback layer at the same gallocr
+    // scratch address cannot read a prior layer's mailbox entry.
+    cuda_ctx->router_mailbox_last_ids_ptr[s] = nullptr;
+    cuda_ctx->router_mailbox_last_wt_ptr[s]  = nullptr;
     return true;
 }
 
