@@ -5819,11 +5819,7 @@ private:
         if (slot.sampled == LLAMA_TOKEN_NULL || llama_vocab_is_eog(vocab, slot.sampled)) {
             return false;
         }
-        // i423.5 (B7): Structural-closure guard & 2-stage adaptive <think> budget for compositional prompts
-        if (quality_guard_enabled && (slot.regime.fence_open || slot.regime.in_xml_tag ||
-                slot.regime.brace_depth > 0 || slot.regime.paren_depth > 0)) {
-            return false;
-        }
+        // i423.5 + i423.51 (B7): Structural-closure guard & 2-stage adaptive <think> budget for compositional prompts
         const int32_t n_pred_lim = (slot.task && slot.task->params.n_predict > 0) ? slot.task->params.n_predict : 4096;
         const bool is_comp = quality_guard_enabled && slot.regime.compositional_prompt;
         const int32_t soft_min_think = is_comp
@@ -5834,6 +5830,12 @@ private:
             : std::max<int32_t>(deer.min_think * 6, 1800);
         const bool in_stage2 = (slot.deer_think_tokens >= hard_budget_think) ||
             (slot.n_remaining() != -1 && slot.n_remaining() <= std::min<int32_t>(2200, n_pred_lim / 2));
+        // Stage 1 protects all partial syntax/XML/parens; Stage 2 only blocks inside an open triple-backtick code fence
+        // so math/HTML snippets inside <think> cannot deadlock Stage 2 exit.
+        if (quality_guard_enabled && (slot.regime.fence_open ||
+                (!in_stage2 && (slot.regime.in_xml_tag || slot.regime.brace_depth > 0 || slot.regime.paren_depth > 0)))) {
+            return false;
+        }
         if (slot.deer_think_tokens < soft_min_think || (slot.deer_think_tokens - slot.deer_last_check) < deer.cooldown) {
             return false;
         }
@@ -6487,8 +6489,11 @@ private:
             const float over = (float) std::max<int32_t>(0, slot.deer_think_tokens - hard_budget_think);
             const float frac = std::min(1.0f, over / 300.0f);
             eff_lambda = std::max(0.50f, deer.lambda - frac * (deer.lambda - 0.50f));
-            if (is_comp && slot.n_remaining() != -1 && slot.n_remaining() <= 2048) {
-                eff_lambda = std::min(eff_lambda, 0.25f);
+            if (is_comp && slot.n_remaining() != -1 && slot.n_remaining() <= 2200) {
+                eff_lambda = std::min(eff_lambda, 0.05f);
+            }
+            if (is_comp && slot.deer_think_tokens >= hard_budget_think + 400) {
+                eff_lambda = 0.0f; // hard output-preservation backstop: guarantee >=2000 tokens for HTML/SVG output
             }
             req_consec = 1;
         }
