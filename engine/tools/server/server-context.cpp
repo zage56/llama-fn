@@ -6523,12 +6523,18 @@ private:
             if (sink_can_guard(slot)) {
                 sink_save_smpl_ckpt(slot);
             }
-            // i431.5: Mask </think> logit on the immediate post-DEER-exit token so P(</think>) = 0.0
+            // i431.5 + i433: Mask </think> (and EOG on compositional prompts) on the immediate post-DEER-exit token
             if (slot.deer_probe_tok != LLAMA_TOKEN_NULL) {
                 float * lg_p = llama_get_logits_ith(slot.ctx_tgt, tok_idx_probe);
                 const int32_t nv_p = llama_vocab_n_tokens(vocab);
                 if (lg_p != nullptr && slot.deer_probe_tok >= 0 && slot.deer_probe_tok < nv_p) {
                     lg_p[slot.deer_probe_tok] = -INFINITY;
+                }
+                if (lg_p != nullptr && quality_guard_enabled && slot.regime.compositional_prompt) {
+                    const llama_token eos_tok = llama_vocab_eos(vocab);
+                    if (eos_tok >= 0 && eos_tok < nv_p) {
+                        lg_p[eos_tok] = -INFINITY;
+                    }
                 }
             }
             llama_token id;
@@ -6723,13 +6729,21 @@ private:
                 sink_save_smpl_ckpt(slot);
             }
 
-            // i431.5: Guarantee zero stray </think> after DEER early exit (P(</think>) = 0.0)
+            // i431.5 + i433: Guarantee zero stray </think> after DEER exit, and block immediate EOG for 64 tokens on compositional prompts
             const bool ban_deer_close_1 = slot.deer_exits > 0 && !slot.deer_in_think && slot.deer_probe_tok != LLAMA_TOKEN_NULL;
+            const bool ban_deer_eos_1   = ban_deer_close_1 && quality_guard_enabled && slot.regime.compositional_prompt &&
+                slot.stats.n_gen < (int32_t) (slot.deer_think_tokens + 64);
             if (ban_deer_close_1) {
                 float * lg_1 = llama_get_logits_ith(slot.ctx_tgt, tok_idx);
                 const int32_t nv_1 = llama_vocab_n_tokens(vocab);
                 if (lg_1 != nullptr && slot.deer_probe_tok >= 0 && slot.deer_probe_tok < nv_1) {
                     lg_1[slot.deer_probe_tok] = -INFINITY;
+                }
+                if (ban_deer_eos_1 && lg_1 != nullptr) {
+                    const llama_token eos_tok = llama_vocab_eos(vocab);
+                    if (eos_tok >= 0 && eos_tok < nv_1) {
+                        lg_1[eos_tok] = -INFINITY;
+                    }
                 }
             }
 
@@ -6849,14 +6863,20 @@ private:
                 GGML_ASSERT(slot.spec_draft_q.empty() || (slot.spec_draft_q.size() == slot.spec_draft.size()));
                 const auto & synth_probs = common_speculative_get_synth_probs(spec.get());
 
-                // i431.5: Mask </think> across all speculative verification rows once DEER has exited <think>
+                // i431.5 + i433: Mask </think> (and early EOG on compositional prompts) across all speculative rows after DEER exit
+                const bool ban_deer_eos_s = ban_deer_close_s && quality_guard_enabled && slot.regime.compositional_prompt &&
+                    slot.stats.n_gen < (int32_t) (slot.deer_think_tokens + 64);
                 if (ban_deer_close_s) {
                     const int32_t nv_s = llama_vocab_n_tokens(vocab);
+                    const llama_token eos_tok = ban_deer_eos_s ? llama_vocab_eos(vocab) : LLAMA_TOKEN_NULL;
                     if (slot.deer_probe_tok >= 0 && slot.deer_probe_tok < nv_s) {
                         for (int idx_s : spec_i_batch) {
                             float * lg_s = llama_get_logits_ith(slot.ctx_tgt, idx_s - off);
                             if (lg_s != nullptr) {
                                 lg_s[slot.deer_probe_tok] = -INFINITY;
+                                if (eos_tok >= 0 && eos_tok < nv_s) {
+                                    lg_s[eos_tok] = -INFINITY;
+                                }
                             }
                         }
                     }
