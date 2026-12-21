@@ -1287,6 +1287,18 @@ struct linux_uring_ctx {
             ring_fd = (int) syscall(__NR_io_uring_setup, 128u, &p);
         }
         if (ring_fd < 0) {
+            const int err = errno;
+            static std::atomic<bool> warned_uring{false};
+            if (!warned_uring.exchange(true, std::memory_order_relaxed)) {
+                if (err == EPERM || err == ENOSYS) {
+                    LLAMA_LOG_WARN("moe_cache: io_uring_setup blocked (errno=%d: %s) — likely Docker/seccomp policy; falling back to pread (may slow SSD/Engram I/O)\n",
+                                   err, strerror(err));
+                } else if (err == ENOMEM) {
+                    LLAMA_LOG_WARN("moe_cache: io_uring_setup failed with ENOMEM (check RLIMIT_MEMLOCK); falling back to pread\n");
+                } else {
+                    LLAMA_LOG_WARN("moe_cache: io_uring_setup failed (errno=%d: %s); falling back to pread\n", err, strerror(err));
+                }
+            }
             return false;
         }
         sq_entries = p.sq_entries;

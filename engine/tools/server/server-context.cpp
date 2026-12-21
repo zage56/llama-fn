@@ -848,6 +848,22 @@ struct server_slot {
                 add_ok &= batch.add(this->id, spec_tree.tokens[k], pos0 + spec_tree.depth[k], true, false);
                 batch.set_tree_parent(idx, spec_tree.parent[k]);
             }
+
+            // i447: Fixed-bucket B in {6, 12} lossless tree quantization for 100% HIP graph replay.
+            // Append exact clones of node 1 (spec_tree.tokens[0], parent=0) ONLY to batch (never to spec_i_batch/spec_tree/prompt).
+            // Identical token + pos + visible KV ({0, u} == {0, 1}) => identical router Top-K => 0 extra unique CPU/SSD experts,
+            // 0 impact on real nodes' KV/logits/acceptance, and compact_tree_cells / seq_compact_tree frees all tail cells.
+            const int32_t B_real = batch.size();
+            const int32_t B_pad  = (B_real <= 6) ? 6 : (B_real <= 12 ? 12 : 16);
+            if (!spec_tree.tokens.empty() && B_real < B_pad) {
+                const llama_token pad_tok = spec_tree.tokens[0];
+                const llama_pos   pad_pos = pos0 + spec_tree.depth[0];
+                for (int32_t u = B_real; u < B_pad; ++u) {
+                    const int32_t idx = batch.size();
+                    add_ok &= batch.add(this->id, pad_tok, pad_pos, true, false);
+                    batch.set_tree_parent(idx, 0);
+                }
+            }
         } else {
             SLT_DBG(*this, "generate_draft: id=%d, #tokens=%zu, #draft=%zu, pos_next=%d\n",
                     sampled, prompt.tokens.size(), spec_draft.size(), prompt.tokens.pos_next());

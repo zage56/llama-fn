@@ -2925,8 +2925,12 @@ public:
                         }
                     }
 
-                    // i318/i354/i422/i430/i436/i437: Calibrated marginal-EV best-first B <= 16 speculative tree (up to 15 draft nodes + 1 anchor)
-                    const int32_t max_nodes = std::min<int32_t>(15, n_draft_req_vec[seq_id]);
+                    // i318/i354/i422/i430/i436/i437/i447: Fixed-bucket B in {6, 12} depth-first expert-coherent speculative tree
+                    // Cap to <= 11 draft nodes (B_real <= 12 -> only 2 HIP graph buckets: B=6 and B=12, 164 graphs << 480 LRU cap).
+                    // Stay in B=6 bucket on low-confidence steps (nodes[4].weight < 0.15 and no SAM) to avoid CPU MoE inflation.
+                    const bool pass2_active = is_valid_tok(nodes[27].tok) && std::isfinite(nodes[27].weight) && nodes[27].weight >= 0.10f;
+                    const bool low_conf_b6  = (!pass2_active && sam_root_nid < 0 && (!std::isfinite(nodes[4].weight) || nodes[4].weight < 0.15f));
+                    const int32_t max_nodes = std::min<int32_t>(low_conf_b6 ? 5 : 11, n_draft_req_vec[seq_id]);
                     const float tree_min_w = dspark_gate ? std::clamp((float) g_thr * 0.60f, 0.08f, 0.15f) : 0.10f;
                     std::priority_queue<heap_item> pq;
                     std::vector<int8_t> selected;
@@ -2934,6 +2938,14 @@ public:
 
                     const auto push_node = [&](int8_t nid) {
                         if (nid < 0 || nid >= 32) {
+                            return;
+                        }
+                        // i447: Suppress shallow wide forks (fork1: 10..13, fork2: 14..16) that inflate unique CPU MoE experts;
+                        // gate fork0 (5..9) to high-EV steps when Pass-2 didn't fire.
+                        if (nid >= 10 && nid <= 16) {
+                            return;
+                        }
+                        if (nid >= 5 && nid <= 9 && (pass2_active || nodes[5].weight < 0.28f)) {
                             return;
                         }
                         const auto & nd = nodes[nid];
@@ -2947,12 +2959,6 @@ public:
                             return;
                         }
                         if (nid == 5 && nd.tok == nodes[0].tok && is_valid_tok(nodes[0].tok)) {
-                            return;
-                        }
-                        if (nid == 10 && nd.tok == nodes[1].tok && is_valid_tok(nodes[1].tok)) {
-                            return;
-                        }
-                        if (nid == 14 && nd.tok == nodes[2].tok && is_valid_tok(nodes[2].tok)) {
                             return;
                         }
                         pq.push({ nd.weight, nd.depth, nd.branch, nid });
