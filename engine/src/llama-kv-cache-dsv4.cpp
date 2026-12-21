@@ -734,7 +734,7 @@ static llama_kv_cache_dsv4_context::comp_plan dsv4_build_comp_plan(
                 max_seq_tokens = std::max(max_seq_tokens, (uint32_t) stream_token_idxs[stream].size());
             }
         }
-        const uint32_t max_snap_d = max_seq_tokens > 1 ? std::min(max_seq_tokens - 1, n_rs_seq) : 0;
+        const uint32_t max_snap_d = max_seq_tokens >= 1 ? std::min(max_seq_tokens, n_rs_seq) : 0;
         // Single-stream active ubatch reuses already-built source_kv/score (base + state) instead of concatenating all 1+n_rs_seq planes.
         const int64_t scratch_off = (n_stream == 1) ? (int64_t) state_rows : (int64_t) state_rows*(1 + n_rs_seq);
         // sched_small[1]/[9] has 2 buckets for n_tokens==1 (rollback==0 vs >0), while sched_small[2..8] has 1 bucket per n_tokens.
@@ -1517,9 +1517,11 @@ llama_kv_cache_dsv4::llama_kv_cache_dsv4(
 
     dsv4_make_k_only(hparams_raw);
 
+    // i406: Force swa_full = false inside llama_kv_cache_dsv4 (seq_pos_min already forbids raw-window rollback
+    // without a checkpoint; capping kv_raw to SWA window prevents 5.65 GiB C-API bloat).
     kv_raw = std::make_unique<llama_kv_cache_iswa>(
             model, no_alloc, hparams_raw, type_k, type_v,
-            v_trans, offload, swa_full, unified_raw, kv_size, n_seq_max, n_ubatch,
+            v_trans, offload, /*swa_full=*/ false, unified_raw, kv_size, n_seq_max, n_ubatch,
             nullptr, filter_raw, reuse, nullptr);
 
     // V4.1: CSA slot = ratio 2, HCA slot = ratio 1, no overlap and no indexer compressor; the index K is stored
@@ -2303,7 +2305,7 @@ void llama_kv_cache_dsv4::update_rs_for_ubatches(const std::vector<llama_ubatch>
                 if (ubatch.tree_parent != nullptr) {
                     rs_max[seq_id] = 0;
                 } else {
-                    rs_max[seq_id] = n_seq_tokens[seq_id] > 1 ? std::min(n_seq_tokens[seq_id] - 1, n_rs_seq) : 0;
+                    rs_max[seq_id] = n_seq_tokens[seq_id] >= 1 ? std::min(n_seq_tokens[seq_id], n_rs_seq) : 0;
                 }
             }
         }
