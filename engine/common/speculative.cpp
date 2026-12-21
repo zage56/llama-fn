@@ -2795,10 +2795,9 @@ public:
                         }
                     };
 
-                    // i318/i354: GateCost-pruned single-fork B <= 8 speculative tree (up to 7 draft nodes + 1 anchor)
-                    const int32_t max_nodes = std::min<int32_t>(7, n_draft_req_vec[seq_id]);
-                    const float tree_min_w = dspark_gate ? std::max(0.24f, (float) g_thr) : 0.24f;
-                    int8_t active_fork_branch = -1;
+                    // i318/i354/i422: GateCost-pruned multi-fork B <= 12 speculative tree (up to 11 draft nodes + 1 anchor)
+                    const int32_t max_nodes = std::min<int32_t>(11, n_draft_req_vec[seq_id]);
+                    const float tree_min_w = dspark_gate ? std::max(0.18f, (float) g_thr) : 0.20f;
                     std::priority_queue<heap_item> pq;
                     std::vector<int8_t> selected;
                     selected.reserve((size_t) std::max<int32_t>(0, max_nodes));
@@ -2820,9 +2819,6 @@ public:
                         if (nid != 0 && nd.weight < tree_min_w) {
                             return;
                         }
-                        if (nd.branch > 0 && active_fork_branch > 0 && nd.branch != active_fork_branch) {
-                            return;
-                        }
                         if (nid == 5 && nd.tok == nodes[0].tok && is_valid_tok(nodes[0].tok)) {
                             return;
                         }
@@ -2842,12 +2838,6 @@ public:
                     while (!pq.empty() && (int32_t) selected.size() < max_nodes) {
                         const auto top = pq.top();
                         pq.pop();
-                        if (top.branch > 0) {
-                            if (active_fork_branch > 0 && top.branch != active_fork_branch) {
-                                continue;
-                            }
-                            active_fork_branch = top.branch;
-                        }
                         selected.push_back(top.id);
                         for (int8_t ch : nodes[top.id].children) {
                             if (ch >= 0) {
