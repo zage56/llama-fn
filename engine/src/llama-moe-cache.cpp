@@ -8395,7 +8395,7 @@ struct llama_moe_cache::impl {
         // plus opt-in draft-model (DSpark) CPU cap (100% lossless to target accuracy!) and mid-layer cap (L10..33 !is_anchor).
         const int32_t eff_batch_cpu_cap = is_draft_model
             ? dspark_cpu_cap
-            : ((!is_anchor && mid_cpu_cap > 0 && il >= 6 && il <= 35) ? mid_cpu_cap : batch_cpu_cap);
+            : ((!is_anchor && mid_cpu_cap > 0 && il >= 10 && il <= 33) ? mid_cpu_cap : batch_cpu_cap);
         const bool do_batch_cap = !exact_recovery_mode && !do_dyn_sg && eff_batch_cpu_cap > 0 && has_weights && has_cpu &&
                                   (int32_t) cpu.size() > eff_batch_cpu_cap && n_tok >= 2 && n_tok <= 16 &&
                                   (is_draft_model || !is_anchor || anchor_draft_ok);
@@ -8485,13 +8485,10 @@ struct llama_moe_cache::impl {
                                 ? token_commit_w[t]
                                 : (t <= 1 ? 1.0f : 0.25f);
                             batch_mass[e] += weights_buf[t*n_used + k] * (is_draft_model ? 1.0f : expert_contrib_scale(e)) * depth_w;
-                            // i442.5: Sublinear B<=16 CPU MoE scaling — only unconditionally bypass eff_batch_cpu_cap for
-                            // committed anchor t==0 (top-2 on middle layers, all on anchor layers) and t==1 k==0!
-                            // Draft tokens t>=2 and multi-token hits compete cleanly by batch_mass inside eff_batch_cpu_cap
-                            // so cpu_moe stays flat across B=4..16 instead of exploding to 15-25 CPU experts/layer.
-                            if (is_draft_model) {
-                                if (k == 0) { batch_dom_r0[e] = 1; }
-                            } else if ((t == 0 && (is_anchor || k <= 1)) || (t == 1 && k == 0)) {
+                            // i345 + i353.7 + i355: Target unconditionally protects t==0, k==0, multi-token hits, and is_anchor k<=1.
+                            // i371: Draft model (DSpark) protects k==0 (100% lossless to target output!).
+                            const bool multi_tok_protect = (!is_draft_model && draft_only_ptr != nullptr && draft_only_ptr[e] == 0);
+                            if (k == 0 || (!is_draft_model && (t == 0 || multi_tok_protect || (is_anchor && k <= 1)))) {
                                 batch_dom_r0[e] = 1;
                             }
                         }
