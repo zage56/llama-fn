@@ -892,9 +892,9 @@ ggml_backend_cuda_context::ggml_backend_cuda_context(int device) :
 ggml_cuda_graph * ggml_backend_cuda_context::cuda_graph(const void * first_node_ptr, int64_t time_now) {
     last_graph_use_time = time_now;
 
-    // i334/i360: True LRU eviction at MAX_CACHED_GRAPHS = 480 (DeepSeek-V4.1 has 82 GPU splits/step,
-    // so 160 held <2 batch sizes and thrashed on every DSpark n_tok flip; 480 holds ~6 batch sizes cleanly).
-    static constexpr size_t MAX_CACHED_GRAPHS = 480;
+    // i334/i360/i451.1: True LRU eviction at MAX_CACHED_GRAPHS = 1600 (DeepSeek-V4.1 has 82 GPU splits/step;
+    // with i451 Split-MMVQ enabling HIP graphs for all B = 1..16, 16 * 82 = 1312 graphs fit with zero LRU thrash).
+    static constexpr size_t MAX_CACHED_GRAPHS = 1600;
     auto it = cuda_graphs.find(first_node_ptr);
     if (it == cuda_graphs.end()) {
         if (cuda_graphs.size() >= MAX_CACHED_GRAPHS) {
