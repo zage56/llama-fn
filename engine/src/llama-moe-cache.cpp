@@ -5400,7 +5400,8 @@ struct llama_moe_cache::impl {
             }
             const bool need_renorm_g = skip_wt_ratio > 0.0f || ssd_async_tail || adap_k_enable || phase_routing_enable || dyn_sg_enable || batch_cpu_cap > 0;
             const size_t extra_dev = n_rb + n_edge_g + n_slot_map_dev + sg_log_t + (need_renorm_g ? g.layers.size() : 0);
-            n_tensors[g.id] += (g.ref.size() + n_scales)*(1 + g.layers.size()) + g.n_scalar + extra_dev;
+            // i418.2: +1 per group for the fused 4D g.gud_bank tensor (i405.1) allocated alongside the 3 bank views in devices[g.id].ctx
+            n_tensors[g.id] += (g.ref.size() + n_scales)*(1 + g.layers.size()) + g.n_scalar + extra_dev + 1;
             n_tensors_host  += g.layers.size()*(n_zero > 0 ? 3 : 1); // slot maps and CPU map
         }
         if (n_tensors_host == 0) {
