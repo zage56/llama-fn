@@ -1648,6 +1648,12 @@ private:
             {
                 common_params params_dft = common_base_params_to_speculative(params_base);
 
+                // i407: Cap draft context n_ubatch to 256 so DSpark does not allocate a ~1.7 GiB -ub 2048 PP compute buffer
+                // (common_speculative already chunks ctx_dft prompt feature injection by llama_n_ubatch(ctx_dft)).
+                if (params_dft.n_ubatch > 256) {
+                    params_dft.n_ubatch = 256;
+                }
+
                 // progress callback
                 params_dft.load_progress_callback           = load_progress_callback;
                 params_dft.load_progress_callback_user_data = &load_progress_spec;

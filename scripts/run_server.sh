@@ -71,6 +71,11 @@ BATCH_SIZE="${BATCH_SIZE:-256}"
 UBATCH_SIZE="${UBATCH_SIZE:-32}"
 VRAM_RESERVE_MIB="${VRAM_RESERVE_MIB:-2600}"
 RAM_RESERVE_MIB="${RAM_RESERVE_MIB:-16384}"
+export LLAMA_VRAM_DYNAMIC="${LLAMA_VRAM_DYNAMIC:-1}"
+if (( VRAM_RESERVE_MIB < 2400 )); then
+    echo "Error: VRAM_RESERVE_MIB ($VRAM_RESERVE_MIB) violates hard 2400 MiB safety floor" >&2
+    exit 1
+fi
 
 # --- Auto-detect free GPU VRAM (ROCm sysfs -> rocm-smi -> nvidia-smi) ---
 detect_free_vram_mib() {
@@ -125,6 +130,15 @@ if [[ -z "${MOE_CACHE_MIB:-}" ]]; then
     # Dense weights + KV + DSpark + LoRA/mmproj + prefill compute overhead (overridable via MOE_OVERHEAD_MIB)
     if [[ -n "${MOE_OVERHEAD_MIB:-}" ]]; then
         OVERHEAD_MIB="$MOE_OVERHEAD_MIB"
+    elif [[ "${LLAMA_VRAM_DYNAMIC}" == "1" ]]; then
+        # i407: Under LLAMA_VRAM_DYNAMIC=1, -ub 2048 PP scratch aliases inside d.buf and DSpark n_ubatch is capped to 256
+        OVERHEAD_MIB=9500
+        if (( CTX <= 32768 )); then OVERHEAD_MIB=9000; fi
+        if [[ -n "${DSPARK_PATH:-}" ]]; then
+            OVERHEAD_MIB=$((OVERHEAD_MIB + ${LLAMA_DSPARK_MOE_CACHE_MIB:-1200} + 1600))
+        fi
+        if [[ -n "${LORA_PATH:-}" ]]; then OVERHEAD_MIB=$((OVERHEAD_MIB + 512)); fi
+        if [[ -n "${MMPROJ_PATH:-}" ]]; then OVERHEAD_MIB=$((OVERHEAD_MIB + 1024)); fi
     else
         OVERHEAD_MIB=10500
         if (( CTX <= 32768 )); then OVERHEAD_MIB=9500; fi
@@ -203,9 +217,13 @@ export LLAMA_MOE_ADAP_ALLOC="${LLAMA_MOE_ADAP_ALLOC:-1}"
 export GGML_CUDA_ENABLE_UNIFIED_MEMORY=0
 export GGML_CUDA_GRAPH_CHUNK_SIZE=0
 export GGML_CUDA_GRAPH_OPT="${GGML_CUDA_GRAPH_OPT:-1}"
-# i346 / i384: Keep ub<=32 prompt eval on Tier-2 RAM (min_batch=64), use K=64 chunked GPU prefill for ub>=64 (min_batch=32)
+# i346 / i384 / i407: Under LLAMA_VRAM_DYNAMIC=1, lower offload threshold to 8 so 17..63-tok CED 2:1 pooled prompts
+# stay on GPU i384 instead of falling back to CPU mmap.
 if [[ -z "${GGML_OP_OFFLOAD_MIN_BATCH:-}" ]]; then
-    if (( UBATCH_SIZE >= 64 )); then
+    if [[ "${LLAMA_VRAM_DYNAMIC}" == "1" ]] && (( UBATCH_SIZE >= 64 )); then
+        export GGML_OP_OFFLOAD_MIN_BATCH=8
+        export LLAMA_MOE_PREFILL_MIN_TOK="${LLAMA_MOE_PREFILL_MIN_TOK:-8}"
+    elif (( UBATCH_SIZE >= 64 )); then
         export GGML_OP_OFFLOAD_MIN_BATCH=32
     else
         export GGML_OP_OFFLOAD_MIN_BATCH=64
@@ -290,6 +308,7 @@ ARGS=(
     -ctk "${CTK:-f16}" -ctv "${CTV:-f16}"
     -t "$THREADS"
     --cache-ram "${CACHE_RAM:-1024}"
+    --ctx-checkpoints "${CTX_CHECKPOINTS:-0}"
     --host "$HOST"
     --port "$PORT"
 )
