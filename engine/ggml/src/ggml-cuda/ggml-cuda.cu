@@ -1003,9 +1003,13 @@ static std::mutex ggml_cuda_lock;
 static std::condition_variable ggml_cuda_lock_cv;
 static std::atomic<int> ggml_cuda_lock_counter;
 
+// i431: File-local deferred H2D pending state per CUDA context (avoids common.cuh rebuild)
+static std::unordered_map<const ggml_backend_cuda_context *, bool> s_h2d_deferred_pending;
+
 ggml_backend_cuda_context::~ggml_backend_cuda_context() {
     std::unique_lock<std::mutex> lock(ggml_cuda_lock);
     ggml_cuda_lock_cv.wait(lock, []{ return ggml_cuda_lock_counter.load(std::memory_order_relaxed) == 0; });
+    s_h2d_deferred_pending.erase(this);
 
     ggml_cuda_set_device(device);
     if (copy_event != nullptr) {
@@ -5506,6 +5510,51 @@ static void ggml_backend_cuda_h2d_wait_on_compute(ggml_backend_t backend) {
     }
 }
 
+// i431: Deferred-commit async H2D helpers (do NOT set h2d_pending, so graph_compute / synchronize never stall per layer)
+static void ggml_backend_cuda_h2d_copy_deferred_async(ggml_backend_t backend, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
+    if (backend == nullptr || !ggml_backend_is_cuda(backend)) { return; }
+    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+    ggml_cuda_set_device(cuda_ctx->device);
+    cudaStream_t hs = cuda_ctx->ensure_h2d_stream();
+    CUDA_CHECK(cudaMemcpyAsync((char *) tensor->data + offset, data, size, cudaMemcpyHostToDevice, hs));
+    s_h2d_deferred_pending[cuda_ctx] = true;
+}
+
+static void ggml_backend_cuda_h2d_wait_deferred_on_compute(ggml_backend_t backend) {
+    if (backend == nullptr || !ggml_backend_is_cuda(backend)) { return; }
+    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+    auto it = s_h2d_deferred_pending.find(cuda_ctx);
+    if (it != s_h2d_deferred_pending.end() && it->second &&
+        cuda_ctx->h2d_stream != nullptr && cuda_ctx->h2d_done_event != nullptr) {
+        ggml_cuda_set_device(cuda_ctx->device);
+        CUDA_CHECK(cudaEventRecord(cuda_ctx->h2d_done_event, cuda_ctx->h2d_stream));
+        CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx->stream(), cuda_ctx->h2d_done_event, 0));
+        it->second = false;
+    }
+}
+
+static void ggml_backend_cuda_h2d_sync_deferred_host(ggml_backend_t backend) {
+    if (backend == nullptr || !ggml_backend_is_cuda(backend)) { return; }
+    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+    if (cuda_ctx->h2d_stream != nullptr) {
+        ggml_cuda_set_device(cuda_ctx->device);
+        CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->h2d_stream));
+    }
+    s_h2d_deferred_pending[cuda_ctx] = false;
+}
+
+static bool ggml_backend_cuda_h2d_query_deferred(ggml_backend_t backend) {
+    if (backend == nullptr || !ggml_backend_is_cuda(backend)) { return true; }
+    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+    if (cuda_ctx->h2d_stream == nullptr) { return true; }
+    ggml_cuda_set_device(cuda_ctx->device);
+#if defined(GGML_USE_HIP)
+    return hipStreamQuery(cuda_ctx->h2d_stream) == hipSuccess;
+#else
+    return cudaStreamQuery(cuda_ctx->h2d_stream) == cudaSuccess;
+#endif
+}
+
 static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
     if (strcmp(name, "ggml_backend_cuda_h2d_begin") == 0) {
@@ -5516,6 +5565,18 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_cuda_h2d_wait_on_compute") == 0) {
         return (void *) ggml_backend_cuda_h2d_wait_on_compute;
+    }
+    if (strcmp(name, "ggml_backend_cuda_h2d_copy_deferred_async") == 0) {
+        return (void *) ggml_backend_cuda_h2d_copy_deferred_async;
+    }
+    if (strcmp(name, "ggml_backend_cuda_h2d_wait_deferred_on_compute") == 0) {
+        return (void *) ggml_backend_cuda_h2d_wait_deferred_on_compute;
+    }
+    if (strcmp(name, "ggml_backend_cuda_h2d_sync_deferred_host") == 0) {
+        return (void *) ggml_backend_cuda_h2d_sync_deferred_host;
+    }
+    if (strcmp(name, "ggml_backend_cuda_h2d_query_deferred") == 0) {
+        return (void *) ggml_backend_cuda_h2d_query_deferred;
     }
     if (strcmp(name, "ggml_backend_cuda_try_read_router_mailbox") == 0) {
         return (void *) ggml_backend_cuda_try_read_router_mailbox;

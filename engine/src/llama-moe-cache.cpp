@@ -363,6 +363,32 @@ struct moe_cache_lru {
         n_reserved += n;
     }
 
+    // i431: Pin a VRAM slot while deferred async H2D DMA is in flight (prevents re-eviction in layers il+1..39)
+    void pin_deferred(int32_t s) {
+        if (s < 0 || s >= n_slots) { return; }
+        const int c = list_of[s];
+        if (c < 0) { return; }
+        if (prev[s] >= 0) { next[prev[s]] = next[s]; } else { head[c] = next[s]; }
+        if (next[s] >= 0) { prev[next[s]] = prev[s]; } else { tail[c] = prev[s]; }
+        prev[s] = -1;
+        next[s] = -1;
+        list_of[s] = -3;
+    }
+
+    // i431: Commit a deferred-H2D VRAM slot back into LRU and expose it in slot_map[il][e]
+    void unpin_deferred(int32_t s, int32_t il, int32_t e) {
+        if (s < 0 || s >= n_slots || list_of[s] != -3) { return; }
+        const int c = (key_of[s] >= 0) ? class_of(key_of[s]) : 0;
+        prev[s] = tail[c];
+        next[s] = -1;
+        if (tail[c] >= 0) { next[tail[c]] = s; } else { head[c] = s; }
+        tail[c] = s;
+        list_of[s] = c;
+        if (il >= 0 && il < (int32_t) slot_map.size() && slot_map[il] != nullptr && e >= 0 && e < n_expert) {
+            slot_map[il][e] = s;
+        }
+    }
+
     // i405.1: Evict ONLY slots [lo .. hi) for tiered partial prefill borrow, keeping [0 .. lo) 100% warm in VRAM!
     void evict_slot_range(int32_t lo, int32_t hi) {
         lo = std::max<int32_t>(0, lo);
@@ -2176,15 +2202,20 @@ struct llama_moe_cache::impl {
     using h2d_begin_fn_t = void (*)(ggml_backend_t);
     using h2d_copy_fn_t  = void (*)(ggml_backend_t, ggml_tensor *, const void *, size_t, size_t);
     using h2d_wait_fn_t  = void (*)(ggml_backend_t);
+    using h2d_query_fn_t = bool (*)(ggml_backend_t);
 
     struct device {
         ggml_backend_t backend;
         ggml_backend_buffer_type_t buft;
         requant_set_fn requant_fn = nullptr;
         read_router_mailbox_fn_t read_router_mailbox_fn = nullptr;
-        h2d_begin_fn_t h2d_begin_fn = nullptr;
-        h2d_copy_fn_t  h2d_copy_fn  = nullptr;
-        h2d_wait_fn_t  h2d_wait_fn  = nullptr;
+        h2d_begin_fn_t h2d_begin_fn         = nullptr;
+        h2d_copy_fn_t  h2d_copy_fn          = nullptr;
+        h2d_wait_fn_t  h2d_wait_fn          = nullptr;
+        h2d_copy_fn_t  h2d_copy_deferred_fn = nullptr;
+        h2d_wait_fn_t  h2d_wait_deferred_fn = nullptr;
+        h2d_wait_fn_t  h2d_sync_deferred_fn = nullptr;
+        h2d_query_fn_t h2d_query_deferred_fn = nullptr;
         size_t host_bytes = 0; // host experts of the layers it caches
         double split = 0.0;    // share of the budget
         int numa_node = -1;
@@ -2672,6 +2703,7 @@ struct llama_moe_cache::impl {
         std::vector<int32_t> key_of;      // [n_slots] il * n_expert + e, -1 if free
         std::vector<uint8_t> ref_bit;     // [n_slots] clock second-chance bit
         std::vector<uint64_t> pinned_gen; // [n_slots] protected during current copy() call
+        std::vector<uint8_t>  dma_pin_cnt; // [n_slots] i431: >0 while deferred async h2d_stream DMA is reading slot
         std::unique_ptr<std::atomic<uint8_t>[]> inflight; // [n_slots] 1 while background uring_bg populates slot
         std::vector<std::vector<int32_t>> slot_of; // [n_layer][n_expert] -> slot or -1
         std::vector<int32_t> free_list[2];
@@ -2730,6 +2762,7 @@ struct llama_moe_cache::impl {
         void release(int32_t il, int32_t e) {
             const int32_t s = lookup(il, e);
             if (s < 0) { return; }
+            if (!dma_pin_cnt.empty() && dma_pin_cnt[s] != 0) { return; } // i431: never release while h2d_stream reads slot
             wait_inflight(s);
             slot_of[il][e] = -1;
             key_of[s] = -1;
@@ -2780,6 +2813,7 @@ struct llama_moe_cache::impl {
                     const int32_t cand = hand;
                     hand = (hand + 1 < hi) ? (hand + 1) : lo;
                     if (pinned_gen[cand] == batch_gen) { continue; }
+                    if (!dma_pin_cnt.empty() && dma_pin_cnt[cand] != 0) { continue; } // i431: protect deferred H2D source
                     if (inflight && inflight[cand].load(std::memory_order_acquire) != 0) { continue; }
                     if (ref_bit[cand] != 0) {
                         if (best_s < 0) {
@@ -2855,6 +2889,7 @@ struct llama_moe_cache::impl {
               numa(o.numa), numa_shard(o.numa_shard), arena(o.arena), arena_size(o.arena_size), ctx(std::move(o.ctx)),
               buf(std::move(o.buf)), banks(std::move(o.banks)), types(std::move(o.types)),
               key_of(std::move(o.key_of)), ref_bit(std::move(o.ref_bit)), pinned_gen(std::move(o.pinned_gen)),
+              dma_pin_cnt(std::move(o.dma_pin_cnt)),
               inflight(std::move(o.inflight)),
               slot_of(std::move(o.slot_of)), free_list{std::move(o.free_list[0]), std::move(o.free_list[1])},
               clock_hand{o.clock_hand[0], o.clock_hand[1]}, batch_gen(o.batch_gen), n_used(o.n_used), anchor_mask(o.anchor_mask),
@@ -2870,6 +2905,7 @@ struct llama_moe_cache::impl {
                 numa = o.numa; numa_shard = o.numa_shard; arena = o.arena; arena_size = o.arena_size; ctx = std::move(o.ctx);
                 buf = std::move(o.buf); banks = std::move(o.banks); types = std::move(o.types);
                 key_of = std::move(o.key_of); ref_bit = std::move(o.ref_bit); pinned_gen = std::move(o.pinned_gen);
+                dma_pin_cnt = std::move(o.dma_pin_cnt);
                 inflight = std::move(o.inflight);
                 slot_of = std::move(o.slot_of);
                 free_list[0] = std::move(o.free_list[0]); free_list[1] = std::move(o.free_list[1]);
@@ -2942,6 +2978,11 @@ struct llama_moe_cache::impl {
         float * sg_logits_ptr = nullptr; // points into pinned sg_ctrl_pinned when available, else sg_logits_host.data()
         std::vector<int32_t> sg_layers;
         std::vector<int32_t> free_slots; // spare VRAM slots unlinked from lru for zero-hole concurrent H2D
+        // i431: Deferred-commit async RAM->VRAM promotion state (zero stream 0 H2D stall per layer)
+        struct deferred_h2d_item { int32_t il, e, s, ram_slot, evict_il; };
+        std::vector<deferred_h2d_item> deferred_h2d;
+        int64_t deferred_h2d_tok = -1;
+        std::vector<int32_t> pending_ram_unpins;
     };
 
     struct layer {
@@ -4641,6 +4682,10 @@ struct llama_moe_cache::impl {
                     d.h2d_begin_fn = (h2d_begin_fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_h2d_begin");
                     d.h2d_copy_fn  = (h2d_copy_fn_t)  ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_h2d_copy_async");
                     d.h2d_wait_fn  = (h2d_wait_fn_t)  ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_h2d_wait_on_compute");
+                    d.h2d_copy_deferred_fn  = (h2d_copy_fn_t)  ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_h2d_copy_deferred_async");
+                    d.h2d_wait_deferred_fn  = (h2d_wait_fn_t)  ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_h2d_wait_deferred_on_compute");
+                    d.h2d_sync_deferred_fn  = (h2d_wait_fn_t)  ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_h2d_sync_deferred_host");
+                    d.h2d_query_deferred_fn = (h2d_query_fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_h2d_query_deferred");
                 }
             }
         }
@@ -6042,6 +6087,7 @@ struct llama_moe_cache::impl {
                     g.ram.key_of.assign(n_rs, -1);
                     g.ram.ref_bit.assign(n_rs, 0);
                     g.ram.pinned_gen.assign(n_rs, 0);
+                    g.ram.dma_pin_cnt.assign(n_rs, 0);
                     g.ram.inflight = std::make_unique<std::atomic<uint8_t>[]>(n_rs);
                     for (int32_t s = 0; s < n_rs; ++s) {
                         g.ram.inflight[s].store(0, std::memory_order_relaxed);
@@ -7026,7 +7072,50 @@ struct llama_moe_cache::impl {
             n_up, bytes_up/1048576.0, bytes_ram/1048576.0, path, (ggml_time_us() - t_start)/1e6);
     }
 
+    // i431: Zero-stall deferred-commit async RAM->VRAM promotion on h2d_stream (default ON)
+    const bool h2d_defer_on = [] { const char * v = getenv("LLAMA_MOE_H2D_DEFER"); return v == nullptr || atoi(v) != 0; }();
+
+    void commit_deferred_h2d_group(group & g, bool host_sync) {
+        device & d = devices[g.id];
+        if (!g.deferred_h2d.empty()) {
+            if (host_sync && d.h2d_sync_deferred_fn != nullptr) {
+                d.h2d_sync_deferred_fn(d.backend);
+            } else if (!host_sync && d.h2d_wait_deferred_fn != nullptr) {
+                d.h2d_wait_deferred_fn(d.backend);
+            }
+            for (const auto & it : g.deferred_h2d) {
+                g.lru.unpin_deferred(it.s, it.il, it.e);
+                if (it.ram_slot >= 0) {
+                    g.pending_ram_unpins.push_back(it.ram_slot);
+                }
+                if (it.il >= 0 && it.il < (int32_t) layers.size() && layers[it.il].slot_map_dev != nullptr) {
+                    sync_route_bias(it.il);
+                }
+            }
+            g.deferred_h2d.clear();
+        }
+        if (!g.pending_ram_unpins.empty() &&
+            (host_sync || d.h2d_query_deferred_fn == nullptr || d.h2d_query_deferred_fn(d.backend))) {
+            for (int32_t rs : g.pending_ram_unpins) {
+                if (rs >= 0 && (size_t) rs < g.ram.dma_pin_cnt.size() && g.ram.dma_pin_cnt[rs] > 0) {
+                    g.ram.dma_pin_cnt[rs]--;
+                }
+            }
+            g.pending_ram_unpins.clear();
+        }
+    }
+
+    // i431: Flush & host-sync all deferred H2D promotions for a backend (used before prefill borrow / destruction)
+    void flush_deferred_h2d(ggml_backend_t backend) {
+        for (group & g : groups) {
+            if (backend == nullptr || devices[g.id].backend == backend) {
+                commit_deferred_h2d_group(g, /*host_sync=*/ true);
+            }
+        }
+    }
+
     ~impl() {
+        flush_deferred_h2d(nullptr);
         if (ram_hook_registered && mmid_set_ram_hook) {
             mmid_set_ram_hook(nullptr, nullptr, nullptr);
             ram_hook_registered = false;
@@ -7429,6 +7518,7 @@ struct llama_moe_cache::impl {
                 continue;
             }
             ggml_backend_synchronize(backend);
+            flush_deferred_h2d(backend);
             if (d.d2h_ring.ready()) {
                 d.d2h_ring.drain();
             }
@@ -8702,6 +8792,85 @@ struct llama_moe_cache::impl {
         n_skipped_total += n_skip_layer;
         n_cpu_total     += cpu.size();
         auto skipped = [&](int32_t e) { return n_skip_layer > 0 && skip_mark[e] != 0; };
+        // i431: Safety fallback if copy() runs without a preceding begin_decode_step()
+        if (!g.deferred_h2d.empty() && g.deferred_h2d_tok != tok_gen) {
+            commit_deferred_h2d_group(g, /*host_sync=*/ false);
+        }
+        // i431: Defer zero-copy pinned RAM->VRAM promotions by 1 ubatch (zero stream 0 H2D stall on layer il!)
+        struct defer_fill_entry { moe_cache_lru::fill f; int32_t rs; };
+        std::vector<defer_fill_entry> layer_defer_fills;
+        if (h2d_defer_on && !is_draft_model && n_tok <= 16 && has_cpu && g_zero > 0 && ram_active &&
+            !needs_requant && !direct && !is_supergraph_layer(il) && !is_full_resident_layer(il) &&
+            !g.tid_preresolve && !fills.empty() &&
+            devices[g.id].h2d_begin_fn != nullptr &&
+            devices[g.id].h2d_copy_deferred_fn != nullptr &&
+            devices[g.id].h2d_wait_deferred_fn != nullptr) {
+            if (cpu.empty()) {
+                g.lru.token_zero.assign(n_tok, 0);
+            }
+            std::vector<moe_cache_lru::fill> keep_fills;
+            keep_fills.reserve(fills.size());
+            int32_t * slot_map_l = (int32_t *) l.slot_map->data;
+            for (const auto & f : fills) {
+                const int32_t rs = g.ram.lookup(il, f.expert);
+                bool can_defer = (rs >= 0) &&
+                    (!g.ram.inflight || g.ram.inflight[rs].load(std::memory_order_acquire) == 0);
+                if (can_defer && pop_st.active) {
+                    for (const auto & pi : pop_st.items) {
+                        if (pi.il == il && pi.e == f.expert) { can_defer = false; break; }
+                    }
+                }
+                if (can_defer) {
+                    for (size_t ip = 0; ip < l.experts.size(); ++ip) {
+                        if (ip >= g.ram.banks.size() || g.ram.banks[ip]->type != g.banks[ip]->type ||
+                            (g.banks[ip]->flags & GGML_TENSOR_FLAG_WHT32)) {
+                            can_defer = false; break;
+                        }
+                        const size_t mat_sz = bank_matrix_bytes(g.banks[ip]);
+                        const uint8_t * rsrc = (const uint8_t *) g.ram.banks[ip]->data + (size_t) rs * g.ram.banks[ip]->nb[2];
+                        if (!devices[g.id].ram_ring.is_pinned_dma(rsrc, mat_sz)) {
+                            can_defer = false; break;
+                        }
+                    }
+                }
+                int32_t z_pick = -1;
+                if (can_defer) {
+                    uint32_t used_mask = 0;
+                    for (int32_t tt = 0; tt < (int32_t) n_tok; ++tt) {
+                        for (int32_t kk = 0; kk < n_used; ++kk) {
+                            if (ids[tt * n_used + kk] == f.expert) {
+                                used_mask |= g.lru.token_zero[tt];
+                                break;
+                            }
+                        }
+                    }
+                    for (int32_t z = 0; z < g_zero && z < 32; ++z) {
+                        if ((used_mask & (1u << z)) == 0) { z_pick = z; break; }
+                    }
+                }
+                if (can_defer && z_pick >= 0 && (size_t) rs < g.ram.dma_pin_cnt.size() && g.ram.dma_pin_cnt[rs] < 250) {
+                    for (int32_t tt = 0; tt < (int32_t) n_tok; ++tt) {
+                        for (int32_t kk = 0; kk < n_used; ++kk) {
+                            if (ids[tt * n_used + kk] == f.expert) {
+                                g.lru.token_zero[tt] |= (1u << z_pick);
+                                break;
+                            }
+                        }
+                    }
+                    const int32_t z_slot = g.lru.n_slots + z_pick;
+                    slot_map_l[f.expert] = z_slot;
+                    g.lru.pin_deferred(f.slot);
+                    g.ram.dma_pin_cnt[rs]++;
+                    cpu.push_back({ f.expert, z_slot });
+                    layer_defer_fills.push_back({ f, rs });
+                } else {
+                    keep_fills.push_back(f);
+                }
+            }
+            if (!layer_defer_fills.empty()) {
+                fills = std::move(keep_fills);
+            }
+        }
         std::vector<ram_load_item> ram_loads;
         if (has_cpu) {
             int32_t * cpu_map = (int32_t *) l.cpu_map->data;
@@ -9037,19 +9206,18 @@ struct llama_moe_cache::impl {
                     total_wb_bytes += bank_mb;
                 }
                 if (d2h_compat && total_wb_bytes > 0) {
-                    for (size_t fi = 0; fi < fills.size(); ++fi) {
-                        const auto & f = fills[fi];
-                        if (f.evict_il < 0 || f.evict_e < 0) { continue; }
-                        if (g.ram.lookup(f.evict_il, f.evict_e) >= 0) { continue; } // already in RAM
+                    auto submit_d2h_victim = [&](const moe_cache_lru::fill & f) {
+                        if (f.evict_il < 0 || f.evict_e < 0) { return; }
+                        if (g.ram.lookup(f.evict_il, f.evict_e) >= 0) { return; } // already in RAM
                         const int dslot = devices[g.id].d2h_ring.try_pick_slot(total_wb_bytes);
                         if (dslot < 0) {
                             tideway_d2h_skip++;
-                            continue;
+                            return;
                         }
                         const int32_t vrs = g.ram.alloc_slot(f.evict_il, f.evict_e, /*speculative=*/false, &g.lru);
                         if (vrs < 0) {
                             tideway_d2h_skip++;
-                            continue;
+                            return;
                         }
                         if (g.ram.inflight) {
                             g.ram.inflight[vrs].store(1, std::memory_order_release);
@@ -9067,6 +9235,12 @@ struct llama_moe_cache::impl {
                             g.ram.inflight ? &g.ram.inflight[vrs] : nullptr,
                             &devices[g.id].ram_ring);
                         tideway_d2h_wb++;
+                    };
+                    for (size_t fi = 0; fi < fills.size(); ++fi) {
+                        submit_d2h_victim(fills[fi]);
+                    }
+                    for (const auto & df : layer_defer_fills) {
+                        submit_d2h_victim(df.f);
                     }
                 }
             }
@@ -9214,6 +9388,31 @@ struct llama_moe_cache::impl {
         }
         if (!ram_h2d_ops.empty()) {
             devices[g.id].ram_ring.stream_batch(backend, ram_h2d_ops, devices[g.id].h2d_begin_fn, devices[g.id].h2d_copy_fn);
+        }
+        // i431: Launch deferred-commit async H2D copies onto h2d_stream (zero stream 0 wait on layer il!)
+        if (!layer_defer_fills.empty()) {
+            devices[g.id].h2d_begin_fn(backend);
+            for (const auto & df : layer_defer_fills) {
+                for (size_t ip = 0; ip < l.experts.size(); ++ip) {
+                    ggml_tensor * bank = g.banks[ip];
+                    const size_t dst_sz = bank->nb[2];
+                    const size_t mat_sz = bank_matrix_bytes(bank);
+                    const uint8_t * rsrc = (const uint8_t *) g.ram.banks[ip]->data + (size_t) df.rs * g.ram.banks[ip]->nb[2];
+                    devices[g.id].h2d_copy_deferred_fn(backend, bank, rsrc, (size_t) df.f.slot * dst_sz, mat_sz);
+                    bytes += mat_sz;
+                    if (ip == 0) { ram_hits_promo++; }
+                    for (int k = 0; k < LLAMA_MOE_CACHE_SCALE_COUNT; ++k) {
+                        if (ggml_tensor * scale_bank = g.scale_banks[ip][k]) {
+                            const int64_t rows = g.scale_rows[ip][k];
+                            const size_t scale_size = rows * sizeof(float);
+                            ggml_backend_tensor_set_async(backend, scale_bank, l.scales[ip][k].data() + df.f.expert * rows, df.f.slot * scale_size, scale_size);
+                            bytes += scale_size;
+                        }
+                    }
+                }
+                g.deferred_h2d.push_back({ il, df.f.expert, df.f.slot, df.rs, df.f.evict_il });
+            }
+            g.deferred_h2d_tok = tok_gen;
         }
         // i398 (Tideway): When exclusive mode is enabled and ram_ring already copied rsrc into pinned H2D staging,
         // lazily release promoted experts from Tier-2 RAM so VRAM + RAM form an exclusive ~73.9 GiB pool (+~1,000 unique experts).
@@ -9832,6 +10031,7 @@ bool llama_moe_cache::begin_decode_step(int64_t n_tokens, int64_t n_outputs, con
         pimpl->demote_all_dyn_sg();
     }
     for (auto & g : pimpl->groups) {
+        pimpl->commit_deferred_h2d_group(g, /*host_sync=*/ false);
         g.lru.begin_batch();
     }
     if (pimpl->draft_mode) {
