@@ -921,6 +921,7 @@ struct llm_graph_params {
 
     llm_graph_result * res;
     bool draft_mode = false;
+    bool dspark_tree_pass = true;
 
     // return true if the "other" params would result in a graph with the same topology as with the current params
     //   having the same topology allows us to reuse the graph in some cases
@@ -1002,7 +1003,8 @@ struct llm_graph_params {
             cvec  == other.cvec  &&
             loras == other.loras &&
             cross == other.cross &&
-            draft_mode == other.draft_mode;
+            draft_mode == other.draft_mode &&
+            dspark_tree_pass == other.dspark_tree_pass;
     }
 };
 

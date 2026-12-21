@@ -13,6 +13,10 @@ void llama_dspark_set_tree_pass(bool enable) {
     g_dspark_tree_pass = enable;
 }
 
+bool llama_dspark_get_tree_pass() {
+    return g_dspark_tree_pass;
+}
+
 static bool dspark_tree_enabled() {
     static const bool enabled = [] {
         const char * v = getenv("LLAMA_DSPARK_TREE");

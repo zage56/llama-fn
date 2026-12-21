@@ -3694,6 +3694,7 @@ llm_graph_params llama_context::graph_params(
         /*.cb          =*/ graph_get_cb(target),
         /*.res         =*/ res,
         /*.draft_mode  =*/ draft_mode,
+        /*.dspark_tree_pass =*/ llama_dspark_get_tree_pass(),
     };
 }
 
