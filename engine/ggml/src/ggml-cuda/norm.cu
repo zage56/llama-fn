@@ -1794,8 +1794,8 @@ int32_t * ggml_cuda_get_ffn_skip_flag(ggml_backend_cuda_context & ctx) {
         return nullptr;
     }
     ggml_cuda_set_device(dev);
-    CUDA_CHECK(cudaMalloc(&s_flags[dev][st], 2 * sizeof(int32_t)));
-    CUDA_CHECK(cudaMemsetAsync(s_flags[dev][st], 0, 2 * sizeof(int32_t), stream));
+    CUDA_CHECK(cudaMalloc(&s_flags[dev][st], 16 * 2 * sizeof(int32_t)));
+    CUDA_CHECK(cudaMemsetAsync(s_flags[dev][st], 0, 16 * 2 * sizeof(int32_t), stream));
     return s_flags[dev][st];
 }
 

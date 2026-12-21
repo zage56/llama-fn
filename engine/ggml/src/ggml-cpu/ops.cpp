@@ -5421,6 +5421,16 @@ static void ggml_compute_forward_get_rows_q(
         const int64_t i10 = (i - i12*ne11*ne10 - i11*ne10);
         const int64_t i01 = *(int32_t *) ((char *) src1->data + i10*nb10 + i11*nb11 + i12*nb12);
 
+        if (i01 < 0) {
+            if (dst->type == GGML_TYPE_I32) {
+                int32_t * d = (int32_t *) ((char *) dst->data + i10*nb1 + i11*nb2 + i12*nb3);
+                for (int64_t k = 0; k < nc; ++k) { d[k] = -1; }
+            } else {
+                memset((char *) dst->data + i10*nb1 + i11*nb2 + i12*nb3, 0, nc * sizeof(float));
+            }
+            continue;
+        }
+
         GGML_ASSERT(i01 >= 0 && i01 < ne01);
 
         dequantize_row_q(
@@ -5461,6 +5471,16 @@ static void ggml_compute_forward_get_rows_f16(
         const int64_t i11 = (i - i12*ne11*ne10)/ne10;
         const int64_t i10 = (i - i12*ne11*ne10 - i11*ne10);
         const int64_t i01 = *(int32_t *) ((char *) src1->data + i10*nb10 + i11*nb11 + i12*nb12);
+
+        if (i01 < 0) {
+            if (dst->type == GGML_TYPE_I32) {
+                int32_t * d = (int32_t *) ((char *) dst->data + i10*nb1 + i11*nb2 + i12*nb3);
+                for (int64_t k = 0; k < nc; ++k) { d[k] = -1; }
+            } else {
+                memset((char *) dst->data + i10*nb1 + i11*nb2 + i12*nb3, 0, nc * sizeof(float));
+            }
+            continue;
+        }
 
         GGML_ASSERT(i01 >= 0 && i01 < ne01);
 
@@ -5503,6 +5523,16 @@ static void ggml_compute_forward_get_rows_bf16(
         const int64_t i10 = (i - i12*ne11*ne10 - i11*ne10);
         const int64_t i01 = *(int32_t *) ((char *) src1->data + i10*nb10 + i11*nb11 + i12*nb12);
 
+        if (i01 < 0) {
+            if (dst->type == GGML_TYPE_I32) {
+                int32_t * d = (int32_t *) ((char *) dst->data + i10*nb1 + i11*nb2 + i12*nb3);
+                for (int64_t k = 0; k < nc; ++k) { d[k] = -1; }
+            } else {
+                memset((char *) dst->data + i10*nb1 + i11*nb2 + i12*nb3, 0, nc * sizeof(float));
+            }
+            continue;
+        }
+
         GGML_ASSERT(i01 >= 0 && i01 < ne01);
 
         ggml_cpu_bf16_to_fp32(
@@ -5543,6 +5573,16 @@ static void ggml_compute_forward_get_rows_f32(
         const int64_t i11 = (i - i12*ne11*ne10)/ne10;
         const int64_t i10 = (i - i12*ne11*ne10 - i11*ne10);
         const int64_t i01 = *(int32_t *) ((char *) src1->data + i10*nb10 + i11*nb11 + i12*nb12);
+
+        if (i01 < 0) {
+            if (dst->type == GGML_TYPE_I32) {
+                int32_t * d = (int32_t *) ((char *) dst->data + i10*nb1 + i11*nb2 + i12*nb3);
+                for (int64_t k = 0; k < nc; ++k) { d[k] = -1; }
+            } else {
+                memset((char *) dst->data + i10*nb1 + i11*nb2 + i12*nb3, 0, nc * sizeof(float));
+            }
+            continue;
+        }
 
         GGML_ASSERT(i01 >= 0 && i01 < ne01);
 

@@ -1103,7 +1103,7 @@ static __global__ void fused_router_f32_topk_r1(const void * __restrict__    W_p
     done_cnt   += tok;
     if (cpy_dst != nullptr && tok > 0) { cpy_dst = nullptr; }
 
-    if (skip_flag != nullptr && ggml_ldcg(skip_flag) != 0) {
+    if (skip_flag != nullptr && tok < 16 && ggml_ldcg(skip_flag + tok * 2) != 0) {
         if (blockIdx.x == 0 && tid < n_expert_used) {
             ids[tid] = -1;
             if (slots_out != nullptr) { slots_out[tid] = -1; }
@@ -1243,7 +1243,7 @@ static __global__ void fused_router_q8_0_topk_r1(const block_q8_0 * __restrict__
     done_cnt   += tok;
     if (cpy_dst != nullptr && tok > 0) { cpy_dst = nullptr; }
 
-    if (skip_flag != nullptr && ggml_ldcg(skip_flag) != 0) {
+    if (skip_flag != nullptr && tok < 16 && ggml_ldcg(skip_flag + tok * 2) != 0) {
         if (blockIdx.x == 0 && tid < n_expert_used) {
             ids[tid] = -1;
             if (slots_out != nullptr) { slots_out[tid] = -1; }
@@ -1425,7 +1425,7 @@ static __global__ void fused_router_q4_k_topk_r1(const block_q4_K * __restrict__
     done_cnt   += tok;
     if (cpy_dst != nullptr && tok > 0) { cpy_dst = nullptr; }
 
-    if (skip_flag != nullptr && ggml_ldcg(skip_flag) != 0) {
+    if (skip_flag != nullptr && tok < 16 && ggml_ldcg(skip_flag + tok * 2) != 0) {
         if (blockIdx.x == 0 && tid < n_expert_used) {
             ids[tid] = -1;
             if (slots_out != nullptr) { slots_out[tid] = -1; }
@@ -2208,7 +2208,7 @@ void ggml_cuda_op_router_q8_0_topk_moe(ggml_backend_cuda_context &     ctx,
     int skip_mode = 0;
     float skip_tau = 0.0f;
     const int32_t * skip_flag = nullptr;
-    if (n_rows == 1 && slots_out != nullptr && ggml_cuda_ffn_skip_layer_in_range(w_router->name, skip_mode, skip_tau) && skip_mode == 3) {
+    if (n_rows <= 16 && ggml_cuda_ffn_skip_layer_in_range(w_router->name, skip_mode, skip_tau) && skip_mode == 3) {
         skip_flag = ggml_cuda_get_ffn_skip_flag(ctx);
     }
 
