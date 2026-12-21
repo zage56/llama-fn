@@ -1498,6 +1498,21 @@ struct ggml_backend_cuda_context {
     int device;
     std::string name;
     cudaEvent_t copy_event = nullptr;
+    // i428: Dedicated non-blocking async H2D copy stream for MoE RAM->VRAM promotions
+    cudaStream_t h2d_stream     = nullptr;
+    cudaEvent_t  h2d_dep_event  = nullptr;
+    cudaEvent_t  h2d_done_event = nullptr;
+    bool         h2d_pending    = false;
+
+    cudaStream_t ensure_h2d_stream() {
+        if (h2d_stream == nullptr) {
+            ggml_cuda_set_device(device);
+            CUDA_CHECK(cudaStreamCreateWithFlags(&h2d_stream, cudaStreamNonBlocking));
+            CUDA_CHECK(cudaEventCreateWithFlags(&h2d_dep_event, cudaEventDisableTiming));
+            CUDA_CHECK(cudaEventCreateWithFlags(&h2d_done_event, cudaEventDisableTiming));
+        }
+        return h2d_stream;
+    }
 
     cudaStream_t streams[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = {};
     cublasHandle_t cublas_handles[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = {};

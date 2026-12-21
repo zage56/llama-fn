@@ -1011,6 +1011,18 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
     if (copy_event != nullptr) {
         CUDA_CHECK(cudaEventDestroy(copy_event));
     }
+    if (h2d_done_event != nullptr) {
+        CUDA_CHECK(cudaEventDestroy(h2d_done_event));
+        h2d_done_event = nullptr;
+    }
+    if (h2d_dep_event != nullptr) {
+        CUDA_CHECK(cudaEventDestroy(h2d_dep_event));
+        h2d_dep_event = nullptr;
+    }
+    if (h2d_stream != nullptr) {
+        CUDA_CHECK(cudaStreamDestroy(h2d_stream));
+        h2d_stream = nullptr;
+    }
     for (int i = 0; i < GGML_CUDA_MAX_DEVICES; ++i) {
         for (int j = 0; j < GGML_CUDA_MAX_STREAMS; ++j) {
             if (streams[i][j] != nullptr) {
@@ -3791,6 +3803,13 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
 
     ggml_cuda_set_device(cuda_ctx->device);
 
+    // i428: Ensure any pending async H2D promotions on h2d_stream complete before stream 0 reads VRAM expert banks.
+    if (cuda_ctx->h2d_pending && cuda_ctx->h2d_stream != nullptr && cuda_ctx->h2d_done_event != nullptr) {
+        CUDA_CHECK(cudaEventRecord(cuda_ctx->h2d_done_event, cuda_ctx->h2d_stream));
+        CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx->stream(), cuda_ctx->h2d_done_event, 0));
+        cuda_ctx->h2d_pending = false;
+    }
+
     bool use_cuda_graph             = false;
     bool cuda_graph_update_required = false;
     const void * graph_key = nullptr;
@@ -5450,8 +5469,44 @@ static bool ggml_backend_cuda_try_read_router_mailbox(
     return true;
 }
 
+// i428: Dedicated async H2D stream helpers for MoE RAM->VRAM promotion overlap
+static void ggml_backend_cuda_h2d_begin(ggml_backend_t backend) {
+    if (backend == nullptr || !ggml_backend_is_cuda(backend)) { return; }
+    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+    cudaStream_t hs = cuda_ctx->ensure_h2d_stream();
+    CUDA_CHECK(cudaEventRecord(cuda_ctx->h2d_dep_event, cuda_ctx->stream()));
+    CUDA_CHECK(cudaStreamWaitEvent(hs, cuda_ctx->h2d_dep_event, 0));
+}
+
+static void ggml_backend_cuda_h2d_copy_async(ggml_backend_t backend, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
+    if (backend == nullptr || !ggml_backend_is_cuda(backend)) { return; }
+    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+    cudaStream_t hs = cuda_ctx->ensure_h2d_stream();
+    CUDA_CHECK(cudaMemcpyAsync((char *) tensor->data + offset, data, size, cudaMemcpyHostToDevice, hs));
+    cuda_ctx->h2d_pending = true;
+}
+
+static void ggml_backend_cuda_h2d_wait_on_compute(ggml_backend_t backend) {
+    if (backend == nullptr || !ggml_backend_is_cuda(backend)) { return; }
+    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+    if (cuda_ctx->h2d_pending && cuda_ctx->h2d_stream != nullptr && cuda_ctx->h2d_done_event != nullptr) {
+        CUDA_CHECK(cudaEventRecord(cuda_ctx->h2d_done_event, cuda_ctx->h2d_stream));
+        CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx->stream(), cuda_ctx->h2d_done_event, 0));
+        cuda_ctx->h2d_pending = false;
+    }
+}
+
 static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
+    if (strcmp(name, "ggml_backend_cuda_h2d_begin") == 0) {
+        return (void *) ggml_backend_cuda_h2d_begin;
+    }
+    if (strcmp(name, "ggml_backend_cuda_h2d_copy_async") == 0) {
+        return (void *) ggml_backend_cuda_h2d_copy_async;
+    }
+    if (strcmp(name, "ggml_backend_cuda_h2d_wait_on_compute") == 0) {
+        return (void *) ggml_backend_cuda_h2d_wait_on_compute;
+    }
     if (strcmp(name, "ggml_backend_cuda_try_read_router_mailbox") == 0) {
         return (void *) ggml_backend_cuda_try_read_router_mailbox;
     }

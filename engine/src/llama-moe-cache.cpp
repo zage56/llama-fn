@@ -2173,12 +2173,18 @@ struct llama_moe_cache::impl {
     // a GPU with its own budget and banks, it caches the layers assigned to it
     using requant_set_fn = bool (*)(ggml_backend_t, ggml_tensor *, const void *, size_t, int, size_t, int64_t);
     using read_router_mailbox_fn_t = bool (*)(ggml_backend_t, const void *, const void *, int32_t *, size_t, float *);
+    using h2d_begin_fn_t = void (*)(ggml_backend_t);
+    using h2d_copy_fn_t  = void (*)(ggml_backend_t, ggml_tensor *, const void *, size_t, size_t);
+    using h2d_wait_fn_t  = void (*)(ggml_backend_t);
 
     struct device {
         ggml_backend_t backend;
         ggml_backend_buffer_type_t buft;
         requant_set_fn requant_fn = nullptr;
         read_router_mailbox_fn_t read_router_mailbox_fn = nullptr;
+        h2d_begin_fn_t h2d_begin_fn = nullptr;
+        h2d_copy_fn_t  h2d_copy_fn  = nullptr;
+        h2d_wait_fn_t  h2d_wait_fn  = nullptr;
         size_t host_bytes = 0; // host experts of the layers it caches
         double split = 0.0;    // share of the budget
         int numa_node = -1;
@@ -2356,16 +2362,30 @@ struct llama_moe_cache::impl {
                 s.busy = false;
             }
 
-            bool stream_batch(ggml_backend_t dev_backend, const std::vector<h2d_op> & ops) {
+            bool stream_batch(ggml_backend_t dev_backend, const std::vector<h2d_op> & ops,
+                              h2d_begin_fn_t h2d_begin = nullptr, h2d_copy_fn_t h2d_copy = nullptr) {
                 if (ops.empty()) { return false; }
+                const bool use_async_stream = (h2d_begin != nullptr && h2d_copy != nullptr);
+                bool h2d_started = false;
+                auto ensure_h2d = [&]() {
+                    if (use_async_stream && !h2d_started) {
+                        h2d_begin(dev_backend);
+                        h2d_started = true;
+                    }
+                };
                 struct chunk_op { ggml_tensor * dst; size_t dst_off; const uint8_t * src; size_t len; size_t sidx; };
                 std::vector<chunk_op> chunks;
                 chunks.reserve(ops.size());
                 size_t n_direct = 0;
                 for (const auto & op : ops) {
-                    // i415: Direct zero-copy H2D DMA for slots inside registered in-arena pinned spans
+                    // i415 + i428: Direct zero-copy H2D DMA on dedicated async h2d_stream for registered pinned spans
                     if (is_pinned_dma(op.src, op.nbytes)) {
-                        ggml_backend_tensor_set_async(dev_backend, op.dst, op.src, op.dst_offset, op.nbytes);
+                        if (use_async_stream) {
+                            ensure_h2d();
+                            h2d_copy(dev_backend, op.dst, op.src, op.dst_offset, op.nbytes);
+                        } else {
+                            ggml_backend_tensor_set_async(dev_backend, op.dst, op.src, op.dst_offset, op.nbytes);
+                        }
                         n_direct++;
                         continue;
                     }
@@ -4618,6 +4638,9 @@ struct llama_moe_cache::impl {
                 if (ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backends[i]))) {
                     d.requant_fn = (requant_set_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_set_tensor_requant_async");
                     d.read_router_mailbox_fn = (read_router_mailbox_fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_try_read_router_mailbox");
+                    d.h2d_begin_fn = (h2d_begin_fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_h2d_begin");
+                    d.h2d_copy_fn  = (h2d_copy_fn_t)  ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_h2d_copy_async");
+                    d.h2d_wait_fn  = (h2d_wait_fn_t)  ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_h2d_wait_on_compute");
                 }
             }
         }
@@ -9190,7 +9213,7 @@ struct llama_moe_cache::impl {
             }
         }
         if (!ram_h2d_ops.empty()) {
-            devices[g.id].ram_ring.stream_batch(backend, ram_h2d_ops);
+            devices[g.id].ram_ring.stream_batch(backend, ram_h2d_ops, devices[g.id].h2d_begin_fn, devices[g.id].h2d_copy_fn);
         }
         // i398 (Tideway): When exclusive mode is enabled and ram_ring already copied rsrc into pinned H2D staging,
         // lazily release promoted experts from Tier-2 RAM so VRAM + RAM form an exclusive ~73.9 GiB pool (+~1,000 unique experts).
