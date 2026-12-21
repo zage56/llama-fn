@@ -283,10 +283,10 @@ struct moe_cache_lru {
             if (tot == 0) {
                 continue;
             }
-            const double hit_rate     = (double) hit_cnt[il] / (double) tot;
-            const double marginal_hit = (double) weak_hit_cnt[il] / (double) std::max<int32_t>(1, n_res_layer[il]);
-            const double split_bonus  = (hit_rate > 0.70) ? (1.0 + 2.0 * std::pow(hit_rate, 5.0)) : 1.0;
-            const double u            = (marginal_hit + 0.02 * hit_rate) * split_bonus * (double) layer_rate_w[il];
+            // i424: Miss-cost pressure utility — pull VRAM slots toward thrashing high-miss layers instead of rich-get-richer hit_rate^5
+            const double miss_pressure = ((double) miss_cnt[il] + 0.5 * (double) weak_hit_cnt[il]) / (double) tot;
+            const double marginal_hit  = (double) weak_hit_cnt[il] / (double) std::max<int32_t>(1, n_res_layer[il]);
+            const double u             = (miss_pressure + 0.02 * marginal_hit) * (double) layer_rate_w[il];
             util[il] = u;
             util_sum += u;
             active.push_back(il);
@@ -311,7 +311,7 @@ struct moe_cache_lru {
                 std::sort(lo_cands.begin(), lo_cands.end(), [&](int32_t a, int32_t b) {
                     return util[a] != util[b] ? util[a] < util[b] : a < b;
                 });
-                const size_t k_mig   = std::max<size_t>(1, std::min<size_t>(4, n_grp / 4));
+                const size_t k_mig   = std::max<size_t>(1, std::min<size_t>(12, n_grp / 3));
                 const size_t n_pairs = std::min({ k_mig, hi_cands.size(), lo_cands.size() });
                 for (size_t p = 0; p < n_pairs; ++p) {
                     const int32_t hi = hi_cands[p];
@@ -319,7 +319,7 @@ struct moe_cache_lru {
                     if (hi == lo || util[hi] <= util[lo] * 1.02) {
                         break;
                     }
-                    const int32_t delta = std::min<int32_t>(2, std::min(max_layer[hi] - target_layer[hi], target_layer[lo] - adap_min_slots));
+                    const int32_t delta = std::min<int32_t>(4, std::min(max_layer[hi] - target_layer[hi], target_layer[lo] - adap_min_slots));
                     if (delta > 0) {
                         target_layer[hi] += delta;
                         target_layer[lo] -= delta;
@@ -3055,7 +3055,7 @@ struct llama_moe_cache::impl {
     bool          adap_alloc_enable    = [] { const char * v = getenv("LLAMA_MOE_ADAP_ALLOC"); return v != nullptr && atoi(v) != 0; }();
     const int32_t adap_alloc_min_slots = [] { const char * v = getenv("LLAMA_MOE_ADAP_ALLOC_MIN_SLOTS"); return v && *v ? std::max(1, atoi(v)) : 8; }();
     const int32_t adap_alloc_max_slots = [] { const char * v = getenv("LLAMA_MOE_ADAP_ALLOC_MAX_SLOTS"); return v && *v ? std::max(1, atoi(v)) : 96; }();
-    const int32_t adap_alloc_window    = [] { const char * v = getenv("LLAMA_MOE_ADAP_ALLOC_WINDOW"); return v && *v ? std::max(1, atoi(v)) : 64; }();
+    const int32_t adap_alloc_window    = [] { const char * v = getenv("LLAMA_MOE_ADAP_ALLOC_WINDOW"); return v && *v ? std::max(1, atoi(v)) : 16; }();
 
     // i307 / i316: Dynamic Phase Routing / DSpark-Confidence-Gated Dynamic ROUTE_BIAS + SSD_SKIP_MIN_RANK
     bool          phase_routing_enable = [] {
@@ -8086,12 +8086,16 @@ struct llama_moe_cache::impl {
             !is_supergraph_layer(il) && !is_full_resident_layer(il) && n_tok <= 32;
         const bool exact_gating = !is_draft_model && exact_fill_max >= 0 && has_cpu && g_zero > 0 &&
             !is_supergraph_layer(il) && n_tok <= 16 && g.lru.n_filled == g.lru.capacity();
-        // i333 + i372: Spread RAM->VRAM promotion across heavy layers, capped at exact_fill_max+2 (4) to trim upload ms
+        // i333 + i372 + i424: Spread RAM->VRAM promotion across heavy layers; burst-refill up to exact_fill_max+8 (10)
+        // via async ram_ring (zero SSD I/O) when post-borrow slots are open or layer il is below its AdapMoE target.
         const bool fast_ram_h2d = ram_active && !g.banks.empty() && !l.experts.empty() &&
                                   g.banks[0]->type == l.experts[0]->type;
-        const int32_t eff_ub_cap = fast_ram_h2d
-            ? (exact_fill_max + (n_tok >= 4 ? 2 : 1))
-            : exact_fill_max;
+        const bool burst_refill = fast_ram_h2d && (g.lru.n_filled < g.lru.capacity() ||
+            (g.lru.adap_alloc && il >= 0 && il < (int32_t) g.lru.target_layer.size() &&
+             g.lru.n_res_layer[il] < g.lru.target_layer[il]));
+        const int32_t eff_ub_cap = burst_refill
+            ? (exact_fill_max + 8)
+            : (fast_ram_h2d ? (exact_fill_max + (n_tok >= 4 ? 2 : 1)) : exact_fill_max);
         const int32_t rem_fills = std::max<int32_t>(0, eff_ub_cap - ubatch_exact_fills);
         const int32_t layer_max_fills = !exact_gating ? 0 :
             (ubatch_exact_fills >= exact_fill_max ? std::min<int32_t>(1, rem_fills) : rem_fills);
