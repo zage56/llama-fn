@@ -805,20 +805,56 @@ static llama_kv_cache_dsv4_context::comp_plan dsv4_build_comp_plan(
     return plan;
 }
 
-static void dsv4_copy_tensor_row(
-        ggml_tensor * tensor,
-        size_t src_row,
-        size_t dst_row,
-        std::vector<uint8_t> & scratch) {
-    if (src_row == dst_row || !tensor || !tensor->data) {
-        return;
+// i434: Batched GPU-to-GPU (D2D) row copy via ggml_backend_tensor_copy_n (eliminates synchronous D2H+H2D PCIe stalls)
+struct dsv4_row_copy_batch {
+    std::vector<ggml_tensor> srcs;
+    std::vector<ggml_tensor> dsts;
+
+    void add(ggml_tensor * tensor, size_t src_row, size_t dst_row) {
+        if (src_row == dst_row || !tensor || !tensor->data) {
+            return;
+        }
+        const size_t row_bytes = (size_t) tensor->nb[1];
+        if (row_bytes == 0) {
+            return;
+        }
+        ggml_tensor s{};
+        s.type     = GGML_TYPE_I8;
+        s.buffer   = tensor->buffer;
+        s.view_src = tensor->view_src;
+        s.ne[0]    = (int64_t) row_bytes;
+        s.ne[1]    = 1;
+        s.ne[2]    = 1;
+        s.ne[3]    = 1;
+        s.nb[0]    = 1;
+        s.nb[1]    = row_bytes;
+        s.nb[2]    = row_bytes;
+        s.nb[3]    = row_bytes;
+        s.data     = (char *) tensor->data + src_row * row_bytes;
+
+        ggml_tensor d = s;
+        d.data        = (char *) tensor->data + dst_row * row_bytes;
+
+        srcs.push_back(s);
+        dsts.push_back(d);
     }
 
-    const size_t row_bytes = (size_t) tensor->nb[1];
-    scratch.resize(row_bytes);
-    ggml_backend_tensor_get(tensor, scratch.data(), src_row * row_bytes, row_bytes);
-    ggml_backend_tensor_set(tensor, scratch.data(), dst_row * row_bytes, row_bytes);
-}
+    void flush() {
+        const size_t n = srcs.size();
+        if (n == 0) {
+            return;
+        }
+        std::vector<const ggml_tensor *> s_ptrs(n);
+        std::vector<ggml_tensor *>       d_ptrs(n);
+        for (size_t i = 0; i < n; ++i) {
+            s_ptrs[i] = &srcs[i];
+            d_ptrs[i] = &dsts[i];
+        }
+        ggml_backend_tensor_copy_n(s_ptrs.data(), d_ptrs.data(), n);
+        srcs.clear();
+        dsts.clear();
+    }
+};
 
 static llama_kv_cache_dsv4_context::comp_plan dsv4_build_tree_comp_plan(
         const llama_ubatch & ubatch,
@@ -1291,25 +1327,26 @@ void llama_dsv4_comp_state::compact_tree_state(
     const size_t state_rows = (size_t) state_size * n_stream;
     const size_t stream_off = (size_t) strm * state_size;
 
-    const auto copy_winner = [&](ggml_tensor * t, uint32_t w, llama_pos pos, std::vector<uint8_t> & scratch) {
+    dsv4_row_copy_batch batch;
+    const auto copy_winner = [&](ggml_tensor * t, uint32_t w, llama_pos pos) {
         const size_t src_plane = 1u + w / state_size;
         const size_t src_row   = w % state_size;
         const size_t src_idx   = src_plane * state_rows + stream_off + src_row;
         const size_t dst_row   = (size_t) (pos % state_size);
         const size_t dst_idx   = stream_off + dst_row;
-        dsv4_copy_tensor_row(t, src_idx, dst_idx, scratch);
+        batch.add(t, src_idx, dst_idx);
     };
 
-    std::vector<uint8_t> scratch;
     for (const auto & layer : layers) {
         if (w_prev >= 0) {
             GGML_ASSERT(end_pos >= 1);
-            copy_winner(layer.kv,    (uint32_t) w_prev, end_pos - 1, scratch);
-            copy_winner(layer.score, (uint32_t) w_prev, end_pos - 1, scratch);
+            copy_winner(layer.kv,    (uint32_t) w_prev, end_pos - 1);
+            copy_winner(layer.score, (uint32_t) w_prev, end_pos - 1);
         }
-        copy_winner(layer.kv,    w_last, end_pos, scratch);
-        copy_winner(layer.score, w_last, end_pos, scratch);
+        copy_winner(layer.kv,    w_last, end_pos);
+        copy_winner(layer.score, w_last, end_pos);
     }
+    batch.flush();
 }
 
 uint32_t llama_dsv4_comp_state::get_ratio() const {
@@ -1936,7 +1973,7 @@ bool llama_kv_cache_dsv4::seq_compact_tree(llama_seq_id seq_id, const int32_t * 
         return false;
     }
 
-    std::vector<uint8_t> scratch;
+    dsv4_row_copy_batch copy_batch;
 
     // 2. Compact kv_hca scratch rows across owner & mirror layers and zero rejected tail rows
     {
@@ -1952,9 +1989,16 @@ bool llama_kv_cache_dsv4::seq_compact_tree(llama_seq_id seq_id, const int32_t * 
                 continue;
             }
             for (uint32_t m = 0; m < n_keep; ++m) {
-                dsv4_copy_tensor_row(tk, stream_off + n_hist_hca + (uint32_t) keep_rel_idxs[m], stream_off + n_hist_hca + m, scratch);
+                copy_batch.add(tk, stream_off + n_hist_hca + (uint32_t) keep_rel_idxs[m], stream_off + n_hist_hca + m);
             }
-            if (tv.B > n_keep) {
+        }
+        copy_batch.flush();
+        if (tv.B > n_keep) {
+            for (uint32_t il : kv_hca->get_layer_ids()) {
+                ggml_tensor * tk = kv_hca->get_k_storage(il);
+                if (!tk || !tk->data) {
+                    continue;
+                }
                 const size_t row_bytes = (size_t) tk->nb[1];
                 ggml_backend_tensor_memset(tk, 0, (stream_off + n_hist_hca + n_keep) * row_bytes, (size_t) (tv.B - n_keep) * row_bytes);
             }
@@ -1989,9 +2033,16 @@ bool llama_kv_cache_dsv4::seq_compact_tree(llama_seq_id seq_id, const int32_t * 
                 continue;
             }
             for (uint32_t r = 0; r < n_win_odd; ++r) {
-                dsv4_copy_tensor_row(tk, stream_off + n_hist_csa + win_odd_src_k[r], stream_off + n_hist_csa + r, scratch);
+                copy_batch.add(tk, stream_off + n_hist_csa + win_odd_src_k[r], stream_off + n_hist_csa + r);
             }
-            if (n_all_odd > n_win_odd) {
+        }
+        copy_batch.flush();
+        if (n_all_odd > n_win_odd) {
+            for (uint32_t il : kv_csa->get_layer_ids()) {
+                ggml_tensor * tk = kv_csa->get_k_storage(il);
+                if (!tk || !tk->data) {
+                    continue;
+                }
                 const size_t row_bytes = (size_t) tk->nb[1];
                 ggml_backend_tensor_memset(tk, 0, (stream_off + n_hist_csa + n_win_odd) * row_bytes, (size_t) (n_all_odd - n_win_odd) * row_bytes);
             }

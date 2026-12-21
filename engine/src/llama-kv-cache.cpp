@@ -1261,66 +1261,23 @@ bool llama_kv_cache::compact_tree_cells(
     auto &         cells = v_cells[strm];
     auto &         head  = v_heads[strm];
 
-    std::vector<uint8_t> tmp;
-
+    // i434: Zero-copy sparse tree compaction — llama_kv_cache uses sparse v_cells indexed by pos/seq,
+    // and winning cells already hold their exact K/V data and pos/seq metadata from the tree forward pass.
+    std::vector<uint8_t> keep_mask(B, 0);
     for (uint32_t k = 0; k < n_keep; ++k) {
         const int32_t rel = keep_rel_idxs[k];
         if (rel < (int32_t) k || rel >= (int32_t) B) {
             return false;
         }
-
-        const uint32_t src = cells_all[rel];
-        const uint32_t dst = cells_all[k];
-        if (src == dst) {
-            continue;
-        }
-
-        for (const auto & layer : layers) {
-            auto * tk = layer.k_stream[strm];
-            if (tk && tk->data) {
-                const size_t row_bytes = (size_t) tk->nb[1];
-                tmp.resize(row_bytes);
-                ggml_backend_tensor_get(tk, tmp.data(), (size_t) src * row_bytes, row_bytes);
-                ggml_backend_tensor_set(tk, tmp.data(), (size_t) dst * row_bytes, row_bytes);
-            }
-
-            auto * tv = layer.v_stream[strm];
-            if (tv && tv->data) {
-                if (!v_trans) {
-                    const size_t row_bytes = (size_t) tv->nb[1];
-                    tmp.resize(row_bytes);
-                    ggml_backend_tensor_get(tv, tmp.data(), (size_t) src * row_bytes, row_bytes);
-                    ggml_backend_tensor_set(tv, tmp.data(), (size_t) dst * row_bytes, row_bytes);
-                } else {
-                    const size_t v_size_el    = ggml_type_size(tv->type);
-                    const size_t n_embd_v_gqa = (size_t) tv->ne[0];
-                    const size_t kv_size      = (size_t) cells.size();
-                    tmp.resize(v_size_el);
-                    for (size_t j = 0; j < n_embd_v_gqa; ++j) {
-                        ggml_backend_tensor_get(tv, tmp.data(), (src + j * kv_size) * v_size_el, v_size_el);
-                        ggml_backend_tensor_set(tv, tmp.data(), (dst + j * kv_size) * v_size_el, v_size_el);
-                    }
-                }
-            }
-        }
-
-        const llama_pos         src_pos = cells.pos_get(src);
-        const llama_kv_cell_ext src_ext = cells.ext_get(src);
-        const auto              src_seq = cells.seq_get_all(src);
-
-        cells.rm(dst);
-        cells.pos_set(dst, src_pos);
-        cells.ext_set(dst, src_ext);
-        for (llama_seq_id s = 0; s < LLAMA_MAX_SEQ; ++s) {
-            if (src_seq.test(s)) {
-                cells.seq_add(dst, s);
-            }
-        }
+        keep_mask[rel] = 1;
     }
 
     uint32_t new_head = cells.size();
-    for (uint32_t k = n_keep; k < B; ++k) {
-        const uint32_t idx = cells_all[k];
+    for (uint32_t j = 0; j < B; ++j) {
+        if (keep_mask[j]) {
+            continue;
+        }
+        const uint32_t idx = cells_all[j];
         if (!cells.is_empty(idx)) {
             cells.rm(idx);
         }

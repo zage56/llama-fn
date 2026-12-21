@@ -7,12 +7,18 @@
 #include <cstdlib>
 #include <vector>
 
+static thread_local bool g_dspark_tree_pass = true;
+
+void llama_dspark_set_tree_pass(bool enable) {
+    g_dspark_tree_pass = enable;
+}
+
 static bool dspark_tree_enabled() {
     static const bool enabled = [] {
         const char * v = getenv("LLAMA_DSPARK_TREE");
         return v != nullptr && std::atoi(v) != 0;
     }();
-    return enabled;
+    return enabled && g_dspark_tree_pass;
 }
 
 // DeepSeek-V4 DSpark backbone: stages are full DSV4 blocks, uniform sliding window (the draft KV ring)

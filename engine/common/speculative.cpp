@@ -3120,7 +3120,10 @@ public:
                 }
             }
 
+            // i434: Disable width-4 tree rollout during Pass-2 linear chaining
+            llama_dspark_set_tree_pass(false);
             const int ret2 = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+            llama_dspark_set_tree_pass(true);
             std::vector<bool> need_pass3(n_seq, false);
             bool any_pass3 = false;
             if (ret2 != 0) {
@@ -3271,7 +3274,10 @@ public:
                     }
                 }
 
+                // i434: Disable width-4 tree rollout during Pass-3 linear chaining
+                llama_dspark_set_tree_pass(false);
                 const int ret3 = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+                llama_dspark_set_tree_pass(true);
                 const float * conf3 = (ret3 == 0 && (params.p_min > 0.0f || dspark_gate))
                     ? llama_get_embeddings_nextn(ctx_dft)
                     : nullptr;
