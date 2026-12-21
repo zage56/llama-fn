@@ -3129,10 +3129,51 @@ static bool ggml_backend_cuda_cpy_tensor_async(ggml_backend_t backend_src, ggml_
     return true;
 }
 
+static int64_t ggml_cuda_spin_us() {
+    static const int64_t val = []() -> int64_t {
+        const char * v = getenv("GGML_HIP_SPIN_US");
+        if (v != nullptr && *v != '\0') {
+            return std::max<int64_t>(0, atoll(v));
+        }
+#if defined(GGML_USE_HIP)
+        return 2000; // i416: Eliminate 80+ KFD ioctl sleep/wakeup round-trips per decode step
+#else
+        return 0;
+#endif
+    }();
+    return val;
+}
+
 static void ggml_backend_cuda_synchronize(ggml_backend_t backend) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *)backend->context;
-
-    CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
+    cudaStream_t st = cuda_ctx->stream();
+    const int64_t spin_us = ggml_cuda_spin_us();
+#if defined(GGML_USE_HIP)
+    if (spin_us > 0) {
+        hipError_t q = hipStreamQuery(st);
+        if (q == hipSuccess) {
+            GGML_UNUSED(backend);
+            return;
+        }
+        if (q == hipErrorNotReady) {
+            const int64_t t0 = ggml_time_us();
+            while (ggml_time_us() - t0 < spin_us) {
+#if defined(__x86_64__) || defined(_M_X64)
+                __builtin_ia32_pause();
+#endif
+                q = hipStreamQuery(st);
+                if (q == hipSuccess) {
+                    GGML_UNUSED(backend);
+                    return;
+                }
+                if (q != hipErrorNotReady) {
+                    break;
+                }
+            }
+        }
+    }
+#endif
+    CUDA_CHECK(cudaStreamSynchronize(st));
 
     GGML_UNUSED(backend);
 }
@@ -5030,7 +5071,32 @@ static void ggml_backend_cuda_device_event_free(ggml_backend_dev_t dev, ggml_bac
 
 static void ggml_backend_cuda_device_event_synchronize(ggml_backend_dev_t dev, ggml_backend_event_t event) {
     GGML_UNUSED(dev);
-    CUDA_CHECK(cudaEventSynchronize((cudaEvent_t)event->context));
+    cudaEvent_t ev = (cudaEvent_t)event->context;
+    const int64_t spin_us = ggml_cuda_spin_us();
+#if defined(GGML_USE_HIP)
+    if (spin_us > 0) {
+        hipError_t q = hipEventQuery(ev);
+        if (q == hipSuccess) {
+            return;
+        }
+        if (q == hipErrorNotReady) {
+            const int64_t t0 = ggml_time_us();
+            while (ggml_time_us() - t0 < spin_us) {
+#if defined(__x86_64__) || defined(_M_X64)
+                __builtin_ia32_pause();
+#endif
+                q = hipEventQuery(ev);
+                if (q == hipSuccess) {
+                    return;
+                }
+                if (q != hipErrorNotReady) {
+                    break;
+                }
+            }
+        }
+    }
+#endif
+    CUDA_CHECK(cudaEventSynchronize(ev));
 }
 
 static const ggml_backend_device_i ggml_backend_cuda_device_interface = {
