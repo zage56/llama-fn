@@ -8544,74 +8544,20 @@ struct llama_moe_cache::impl {
                 for (int64_t t = 0; t < n_tok; ++t) {
                     const uint8_t risk = (t < token_risk_n) ? token_risk_mask[t] : (t == 0 ? 2u : 1u);
                     if (t == 0) {
-                        // i450 (Thalamic Reticular Surprise Gate): On low-surprise, non-syntax (risk==0) middle layers
-                        // where VRAM+RAM already cover >=78% of router mass (VRAM>=45%) and router entropy is low,
-                        // protect only warm experts covering 78% mass (0 cold SSD stalls!) instead of uncapped 6-expert fan-out.
-                        // Anchor layers, syntax/critical tokens (risk>=1), or high-entropy layers keep 100% exact Top-K.
-                        bool thalamic_gate_t0 = false;
-                        if (risk == 0u && !is_anchor && il >= 2 && il < n_layers_tot - 2 && has_weights && n_used <= 16) {
-                            float w_reg[16], w_tot = 0.0f, w_vram = 0.0f, w_warm = 0.0f;
-                            for (int32_t k = 0; k < n_used; ++k) {
-                                const int32_t e = ids[t * n_used + k];
-                                w_reg[k] = (e >= 0 && e < n_expert_model) ? (weights_buf[t * n_used + k] * expert_contrib_scale(e)) : 0.0f;
-                                w_tot += w_reg[k];
-                                if (e >= 0 && e < n_expert_model) {
-                                    if (slots[e] < g.n_slots) {
-                                        w_vram += w_reg[k];
-                                        w_warm += w_reg[k];
-                                    } else if (g.ram.active() && g.ram.lookup(il, e) >= 0) {
-                                        w_warm += w_reg[k];
-                                    }
-                                }
-                            }
-                            if (w_tot > 0.0f && w_vram >= 0.45f * w_tot && w_warm >= 0.78f * w_tot) {
-                                float H = 0.0f;
-                                for (int32_t k = 0; k < n_used; ++k) {
-                                    const float p = w_reg[k] / w_tot;
-                                    if (p > 1e-6f) { H -= p * std::log(p); }
-                                }
-                                const float H_max = std::log((float) std::max<int32_t>(2, n_used));
-                                if (H <= 0.88f * H_max) {
-                                    thalamic_gate_t0 = true;
-                                    // Protect only the minimum warm RAM experts needed to reach 78% mass (<=2 RAM, 0 cold SSD)
-                                    float acc = w_vram;
-                                    int32_t ram_ord[16], n_ram_ord = 0;
-                                    for (int32_t k = 0; k < n_used; ++k) {
-                                        const int32_t e = ids[t * n_used + k];
-                                        if (e >= 0 && e < n_expert_model && slots[e] >= g.n_slots && g.ram.active() && g.ram.lookup(il, e) >= 0) {
-                                            ram_ord[n_ram_ord++] = k;
-                                        }
-                                    }
-                                    std::sort(ram_ord, ram_ord + n_ram_ord, [&](int32_t a, int32_t b) { return w_reg[a] > w_reg[b]; });
-                                    int32_t kept = 0;
-                                    for (int32_t r = 0; r < n_ram_ord && acc < 0.78f * w_tot && kept < 2; ++r) {
-                                        const int32_t e = ids[t * n_used + ram_ord[r]];
-                                        b1_protected[e] = 1;
-                                        if (do_batch_cap) { batch_dom_r0[e] = 1; }
-                                        acc += w_reg[ram_ord[r]];
-                                        kept++;
-                                    }
-                                }
-                            }
-                        }
-                        if (!thalamic_gate_t0) {
-                            for (int32_t k = 0; k < n_used; ++k) {
-                                const int32_t e = ids[t * n_used + k];
-                                if (e >= 0 && e < n_expert_model) {
-                                    b1_protected[e] = 1;
-                                    if (do_batch_cap) {
-                                        batch_dom_r0[e] = 1;
-                                    }
+                        for (int32_t k = 0; k < n_used; ++k) {
+                            const int32_t e = ids[t * n_used + k];
+                            if (e >= 0 && e < n_expert_model) {
+                                b1_protected[e] = 1;
+                                if (do_batch_cap) {
+                                    batch_dom_r0[e] = 1;
                                 }
                             }
                         }
                         continue;
                     }
                     if (risk >= 2u) {
-                        // i450: Full syntax/XML/JS protection in answer/code regime (!in_think_regime):
-                        // protect all n_used RAM experts so quotes/tags/braces never lose experts under batch_cpu_cap.
-                        const int32_t k_prot = in_think_regime ? 2 : n_used;
-                        const int32_t k_dom  = in_think_regime ? 1 : n_used;
+                        const int32_t k_prot = in_think_regime ? 2 : 3;
+                        const int32_t k_dom  = in_think_regime ? 1 : 2;
                         for (int32_t k = 0; k < std::min(n_used, k_prot); ++k) {
                             const int32_t e = ids[t * n_used + k];
                             if (e >= 0 && e < n_expert_model) {
@@ -8619,6 +8565,7 @@ struct llama_moe_cache::impl {
                                 if (in_ram_e || !in_think_regime) {
                                     b1_protected[e] = 1;
                                 }
+                                // i419.4: Never let t>=1 cold SSD misses bypass batch_ssd_cap (avoids synchronous NVMe reap in moe_io_cb)
                                 if (do_batch_cap && k < k_dom && in_ram_e) {
                                     batch_dom_r0[e] = 1;
                                 }
