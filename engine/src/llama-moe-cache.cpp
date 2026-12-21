@@ -395,22 +395,24 @@ struct moe_cache_lru {
         }
     }
 
-    // i405.1: Return borrowed slots [lo .. hi) back to free list 0 after prefill completes.
+    // i405.1 / i419.4: Return borrowed empty slots [lo .. hi) to HEAD of list 0 (eviction front)
+    // so victim() consumes empty slots immediately and n_filled returns to capacity() within ~2 steps
+    // (restoring share_q and exact_gating instead of stranding empty slots behind occupied ones at tail[0]).
     void restore_slot_range(int32_t lo, int32_t hi) {
         lo = std::max<int32_t>(0, lo);
         hi = std::min<int32_t>(n_slots, hi);
-        for (int32_t s = lo; s < hi; ++s) {
+        for (int32_t s = hi - 1; s >= lo; --s) {
             if (list_of[s] != -2) {
                 continue;
             }
-            prev[s] = tail[0];
-            next[s] = -1;
-            if (tail[0] >= 0) {
-                next[tail[0]] = s;
+            prev[s] = -1;
+            next[s] = head[0];
+            if (head[0] >= 0) {
+                prev[head[0]] = s;
             } else {
-                head[0] = s;
+                tail[0] = s;
             }
-            tail[0] = s;
+            head[0] = s;
             list_of[s] = 0;
         }
     }
@@ -5982,7 +5984,8 @@ struct llama_moe_cache::impl {
                             };
                             const uint64_t ttm_lim = read_u64("/sys/module/ttm/parameters/pages_limit", 12582912ULL);
                             const uint64_t numa_bal = read_u64("/proc/sys/kernel/numa_balancing", 1ULL);
-                            constexpr unsigned int kHipHostRegisterMapped = 0x01u;
+                            constexpr unsigned int kHipHostRegisterMapped = 0x03u; // hipHostRegisterPortable | hipHostRegisterMapped
+                            const int gpu_node = devices[g.id].numa_node;
                             size_t pinned_tot = 0;
                             bool full_pinned = false;
                             if (ttm_lim >= 18874368ULL && numa_bal == 0 && hip_reg(arena, total_arena, kHipHostRegisterMapped) == 0) {
@@ -5991,18 +5994,22 @@ struct llama_moe_cache::impl {
                                 pinned_tot = total_arena;
                                 full_pinned = true;
                             } else {
-                                // Fallback 4.09 GiB safe mode: register 6 page-aligned SoA spans (first 114 slots of Node 0 and Node 1 per bank)
+                                // Fallback safe mode: register GPU-local NUMA node spans (avoids remote-QPI direct DMA stalls)
                                 const int32_t n_pin_half = std::min<int32_t>(114, std::min(n_half0, std::max(1, n_rs - n_half0)));
+                                const bool pin_n0 = (gpu_node <= 0 || !numa_on);
+                                const bool pin_n1 = (gpu_node == 1 && numa_on && n_half0 > 0 && n_half0 + n_pin_half <= n_rs);
                                 for (size_t ip = 0; ip < g.ref.size(); ++ip) {
                                     const size_t span_b = (size_t) n_pin_half * rslice[ip];
                                     if (span_b == 0 || (span_b & 4095ULL) != 0) { continue; }
-                                    uint8_t * p0 = (uint8_t *) arena + bank_offs[ip];
-                                    if (hip_reg(p0, span_b, kHipHostRegisterMapped) == 0) {
-                                        g.ram.pinned_dma_regs.push_back({ p0, span_b });
-                                        devices[g.id].ram_ring.pinned_spans.push_back({ p0, p0 + span_b });
-                                        pinned_tot += span_b;
+                                    if (pin_n0) {
+                                        uint8_t * p0 = (uint8_t *) arena + bank_offs[ip];
+                                        if (hip_reg(p0, span_b, kHipHostRegisterMapped) == 0) {
+                                            g.ram.pinned_dma_regs.push_back({ p0, span_b });
+                                            devices[g.id].ram_ring.pinned_spans.push_back({ p0, p0 + span_b });
+                                            pinned_tot += span_b;
+                                        }
                                     }
-                                    if (numa_on && n_half0 > 0 && n_half0 + n_pin_half <= n_rs) {
+                                    if (pin_n1) {
                                         uint8_t * p1 = (uint8_t *) arena + bank_offs[ip] + (size_t) n_half0 * rslice[ip];
                                         if (((uintptr_t) p1 & 4095ULL) == 0 && hip_reg(p1, span_b, kHipHostRegisterMapped) == 0) {
                                             g.ram.pinned_dma_regs.push_back({ p1, span_b });
@@ -8278,8 +8285,12 @@ struct llama_moe_cache::impl {
                         for (int32_t k = 0; k < std::min(n_used, k_prot); ++k) {
                             const int32_t e = ids[t * n_used + k];
                             if (e >= 0 && e < n_expert_model) {
-                                b1_protected[e] = 1;
-                                if (do_batch_cap && k < k_dom) {
+                                const bool in_ram_e = g.ram.active() && g.ram.lookup(il, e) >= 0;
+                                if (in_ram_e || !in_think_regime) {
+                                    b1_protected[e] = 1;
+                                }
+                                // i419.4: Never let t>=1 cold SSD misses bypass batch_ssd_cap (avoids synchronous NVMe reap in moe_io_cb)
+                                if (do_batch_cap && k < k_dom && in_ram_e) {
                                     batch_dom_r0[e] = 1;
                                 }
                             }
@@ -9051,7 +9062,12 @@ struct llama_moe_cache::impl {
             const bool can_release = tideway_exclusive && !needs_requant && devices[g.id].ram_ring.ready();
             for (size_t fi = 0; fi < fills.size(); ++fi) {
                 if (fill_ram_slots[fi] >= 0) {
-                    if (can_release) {
+                    const uint8_t * r0 = (!g.ram.banks.empty() && g.ram.banks[0] != nullptr)
+                        ? ((const uint8_t *) g.ram.banks[0]->data + (size_t) fill_ram_slots[fi] * g.ram.banks[0]->nb[2])
+                        : nullptr;
+                    const bool is_direct_dma = (r0 != nullptr && devices[g.id].ram_ring.is_pinned_dma(r0, g.ram.banks[0]->nb[2]));
+                    // i419.4: Never release a pinned direct-DMA slot from g.ram while GPU H2D is still reading it!
+                    if (can_release && !is_direct_dma) {
                         g.ram.release(il, fills[fi].expert);
                         tideway_ram_releases++;
                     } else {

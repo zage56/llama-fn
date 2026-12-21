@@ -217,12 +217,13 @@ export LLAMA_MOE_ADAP_ALLOC="${LLAMA_MOE_ADAP_ALLOC:-1}"
 export GGML_CUDA_ENABLE_UNIFIED_MEMORY=0
 export GGML_CUDA_GRAPH_CHUNK_SIZE=0
 export GGML_CUDA_GRAPH_OPT="${GGML_CUDA_GRAPH_OPT:-1}"
-# i346 / i384 / i407: Under LLAMA_VRAM_DYNAMIC=1, lower offload threshold to 8 so 17..63-tok CED 2:1 pooled prompts
-# stay on GPU i384 instead of falling back to CPU mmap.
+# i346 / i384 / i407 / i419.4: Under LLAMA_VRAM_DYNAMIC=1, set offload threshold to 17 (STRICTLY > 16!)
+# so B=1..16 decode/speculative verify batches ALWAYS keep CPU MoE split (share_q, exact_gating, ssd_tail, batch_cap),
+# while >=17-tok prefill batches run on GPU i384.
 if [[ -z "${GGML_OP_OFFLOAD_MIN_BATCH:-}" ]]; then
     if [[ "${LLAMA_VRAM_DYNAMIC}" == "1" ]] && (( UBATCH_SIZE >= 64 )); then
-        export GGML_OP_OFFLOAD_MIN_BATCH=8
-        export LLAMA_MOE_PREFILL_MIN_TOK="${LLAMA_MOE_PREFILL_MIN_TOK:-8}"
+        export GGML_OP_OFFLOAD_MIN_BATCH=17
+        export LLAMA_MOE_PREFILL_MIN_TOK="${LLAMA_MOE_PREFILL_MIN_TOK:-17}"
     elif (( UBATCH_SIZE >= 64 )); then
         export GGML_OP_OFFLOAD_MIN_BATCH=32
     else
