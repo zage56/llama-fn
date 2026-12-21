@@ -849,12 +849,12 @@ struct server_slot {
                 batch.set_tree_parent(idx, spec_tree.parent[k]);
             }
 
-            // i447: Fixed-bucket B in {6, 12} lossless tree quantization for 100% HIP graph replay.
+            // i447 / i447.1: Fixed-bucket B in {6, 8} lossless tree quantization for 100% HIP graph replay.
+            // Keep B <= 8 (MMVQ_MAX_BATCH_SIZE on RDNA4 MXFP4) so ggml_cuda_mul_mat_id_needs_sync() stays false
+            // and HIP graph capture fires on 100% of GPU MoE splits (gpu launch ~3.5ms instead of 31.6ms at B=12).
             // Append exact clones of node 1 (spec_tree.tokens[0], parent=0) ONLY to batch (never to spec_i_batch/spec_tree/prompt).
-            // Identical token + pos + visible KV ({0, u} == {0, 1}) => identical router Top-K => 0 extra unique CPU/SSD experts,
-            // 0 impact on real nodes' KV/logits/acceptance, and compact_tree_cells / seq_compact_tree frees all tail cells.
             const int32_t B_real = batch.size();
-            const int32_t B_pad  = (B_real <= 6) ? 6 : (B_real <= 12 ? 12 : 16);
+            const int32_t B_pad  = (B_real <= 6) ? 6 : (B_real <= 8 ? 8 : (B_real <= 12 ? 12 : 16));
             if (!spec_tree.tokens.empty() && B_real < B_pad) {
                 const llama_token pad_tok = spec_tree.tokens[0];
                 const llama_pos   pad_pos = pos0 + spec_tree.depth[0];

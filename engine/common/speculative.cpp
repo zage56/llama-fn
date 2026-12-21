@@ -2925,12 +2925,12 @@ public:
                         }
                     }
 
-                    // i318/i354/i422/i430/i436/i437/i447: Fixed-bucket B in {6, 12} depth-first expert-coherent speculative tree
-                    // Cap to <= 11 draft nodes (B_real <= 12 -> only 2 HIP graph buckets: B=6 and B=12, 164 graphs << 480 LRU cap).
+                    // i318/i354/i422/i430/i436/i437/i447.1: Fixed-bucket B in {6, 8} depth-first expert-coherent speculative tree
+                    // Cap to <= 7 draft nodes (B_real <= 8 == MMVQ_MAX_BATCH_SIZE on RDNA4 MXFP4 -> 100% HIP graph capture, 2 buckets = 164 graphs).
                     // Stay in B=6 bucket on low-confidence steps (nodes[4].weight < 0.15 and no SAM) to avoid CPU MoE inflation.
                     const bool pass2_active = is_valid_tok(nodes[27].tok) && std::isfinite(nodes[27].weight) && nodes[27].weight >= 0.10f;
                     const bool low_conf_b6  = (!pass2_active && sam_root_nid < 0 && (!std::isfinite(nodes[4].weight) || nodes[4].weight < 0.15f));
-                    const int32_t max_nodes = std::min<int32_t>(low_conf_b6 ? 5 : 11, n_draft_req_vec[seq_id]);
+                    const int32_t max_nodes = std::min<int32_t>(low_conf_b6 ? 5 : 7, n_draft_req_vec[seq_id]);
                     const float tree_min_w = dspark_gate ? std::clamp((float) g_thr * 0.60f, 0.08f, 0.15f) : 0.10f;
                     std::priority_queue<heap_item> pq;
                     std::vector<int8_t> selected;
