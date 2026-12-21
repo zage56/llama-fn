@@ -87,8 +87,10 @@
 
 - **[`ggml-org/llama.cpp`](https://github.com/ggml-org/llama.cpp):** Base inference engine, GGUF format, HIP/CUDA/CPU backends, and mainline PR `#29887` (`deepseek41` / `dspark` architecture support).
 - **[`Niko1221/Strata`](https://github.com/Niko1221/Strata) & [`musicurgy/delta-inference-engine`](https://github.com/musicurgy/delta-inference-engine):** Exact AVX2 MXFP4 dot-product kernel (`i288`/`i290`, `ds4_mx_kern.inc` unsigned `+12` offset), `i304` (`LLAMA_DSPARK_GATE`), and `i305.5` (`LLAMA_SINK_REJECT`).
+- **[`Afterglow231/Tideway`](https://github.com/Afterglow231/Tideway):** Exclusive Tier-1 VRAM + Tier-2 Wired RAM pool and async D2H victim writeback architecture (`i398` / `i398.1` / `i398.2`).
 - **DeepSeek-AI & Unsloth:** `DeepSeek-V4.1-Flash-1214`, `DSpark-1214`, and `AD-MXFP4` / `UD-Q4_K_XL` GGUF ecosystem.
 - **SAM-Decoding:** Suffix-automaton draft acceleration (`i299` / `i311`).
 - **AdapMoE:** Non-uniform layer-wise VRAM expert cache allocation (`i303`).
 - **DEER:** Dynamic Early Exit in Reasoning (`i301.5`).
 - **AdaMoE:** Margin-gated adaptive-K (`i317.5`).
+- **EVICT & Apex:** Shifted-PAVA isotonic truncator (`i397`) and token-load CPU‖GPU partitioner (`i399`).

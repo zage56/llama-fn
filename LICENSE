@@ -32,7 +32,11 @@ This project builds directly upon the following open-source projects and researc
 - **`Niko1221/Strata` & `musicurgy/delta-inference-engine`** (MIT License):
   - `i288` / `i290` `ds4_mx_kern.inc` unsigned-offset (`+12`) 8-block AVX2 MXFP4 dot-product kernel (`engine/ggml/src/ggml-cpu/arch/x86/quants.c`).
   - Delta/Strata-derived ports in `i304` (`LLAMA_DSPARK_GATE`, live `E[tok]/ms` draft-width gating) and `i305.5` (`LLAMA_SINK_REJECT`, attention-sink / noise-cascade token rejection guard).
+- **`Afterglow231/Tideway`** ([Afterglow231/Tideway](https://github.com/Afterglow231/Tideway)):
+  - Unified exclusive Tier-1 VRAM + Tier-2 Wired RAM pool and async D2H victim writeback design (`i398` / `i398.1` / `i398.2`, `LLAMA_MOE_TIDEWAY`).
 - **Research Literature:**
   - **SAM-Decoding** — Incremental suffix automaton speculative decoding (`i299`, `LLAMA_SPEC_SAM`).
   - **DEER (Dynamic Early Exit in Reasoning)** — Confidence-gated early exit from reasoning blocks (`i301.5`, `LLAMA_DEER_ENABLE`).
   - **AdapMoE** — Online utility-skewed non-uniform VRAM slot allocation across MoE layers (`i303`, `LLAMA_MOE_ADAP_ALLOC`).
+  - **AdaMoE** — Margin-gated adaptive-K expert pruning (`i317.5`, `LLAMA_MOE_ADAP_K_ENABLE`).
+  - **EVICT** & **Apex** — Shifted-PAVA isotonic draft truncation (`i397`) and token-load CPU‖GPU partitioning (`i399`).
