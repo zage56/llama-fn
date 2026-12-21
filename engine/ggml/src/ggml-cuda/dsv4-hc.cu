@@ -590,8 +590,7 @@ static __global__ void dsv4_hc_post_rms_norm_flat_f32(
     const int64_t hc_dim = hc * n_embd;
 
     if (skip_flag != nullptr && it == 0 && tid == 0 && (skip_mode == 1 || skip_mode == 3)) {
-        skip_flag[0] = 0;
-        skip_flag[1] = 0;
+        for (int s = 0; s < 32; ++s) { skip_flag[s] = 0; }
     }
 
     __shared__ float sh_p[DSV4_HC];
@@ -919,8 +918,9 @@ static __global__ void dsv4_hc_post_rms_norm_flat_split_f32(
         dsv4_hc_barrier_sum_pair(sq, sq_x * p_sq, n_splits, tid, sync_buf + it, total_sq, total_sq_delta);
         if (sk == 0 && tid == 0 && it < 16) {
             if (skip_mode == 1) {
-                skip_flag[it * 2 + 0] = 0;
-                skip_flag[it * 2 + 1] = 0;
+                if (it == 0) {
+                    for (int s = 0; s < 32; ++s) { skip_flag[s] = 0; }
+                }
             } else if (skip_mode == 3) {
                 const int32_t prev = skip_flag[it * 2 + 1];
                 // i435.53: ALWAYS keep anchor token t==0 100% exact (both B==1 and B>1); only draft tokens t>=1 skip low-delta FFN blocks
@@ -1040,7 +1040,7 @@ void ggml_cuda_op_dsv4_hc_post_rms_norm(ggml_backend_cuda_context & ctx,
     if (is_attn_post) {
         const char * lname = (post_dst->name[0] && strrchr(post_dst->name, '-')) ? post_dst->name : x->name;
         if (ggml_cuda_ffn_skip_layer_in_range(lname, skip_mode, skip_tau) && (skip_mode == 1 || skip_mode == 3)) {
-            if (n_tokens <= 16 || skip_mode == 1) {
+            if ((n_splits > 0 && n_tokens <= 8) || skip_mode == 1) {
                 skip_flag = ggml_cuda_get_ffn_skip_flag(ctx);
                 if (skip_flag == nullptr) { skip_mode = 0; }
             }

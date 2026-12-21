@@ -7131,11 +7131,25 @@ private:
                     const double verify_ms = (!last_decode_has_prompt && n_active_in_view == 1) ? last_decode_ms : 0.0;
                     std::vector<float> tree_y;
                     if (is_tree) {
-                        // Record main-branch acceptance outcomes (1.0f for each accepted depth, 0.0f at first miss, up to 5)
-                        const size_t n_obs = std::min<size_t>(5, n_acc_actual + 1);
-                        tree_y.assign(n_obs, 0.0f);
-                        for (size_t k = 0; k < n_acc_actual && k < n_obs; ++k) {
-                            tree_y[k] = 1.0f;
+                        // i441.1: Walk won_nodes against the main spine (first child at each depth, since tree is sorted by depth, branch)
+                        // so non-main fork/SAM wins don't misattribute y=1.0f to rejected main[0..4] confidences in DraftCalib.
+                        int32_t main_parent = 0;
+                        for (size_t k = 0; k < 5; ++k) {
+                            int32_t main_child = -1;
+                            for (size_t idx = 0; idx < slot.spec_tree.parent.size(); ++idx) {
+                                if (slot.spec_tree.parent[idx] == main_parent) {
+                                    main_child = (int32_t) (idx + 1);
+                                    break;
+                                }
+                            }
+                            if (main_child < 0) { break; }
+                            if (k + 1 < won_nodes.size() && won_nodes[k + 1] == main_child) {
+                                tree_y.push_back(1.0f);
+                                main_parent = main_child;
+                            } else {
+                                tree_y.push_back(0.0f);
+                                break;
+                            }
                         }
                     }
                     common_speculative_record_verify(

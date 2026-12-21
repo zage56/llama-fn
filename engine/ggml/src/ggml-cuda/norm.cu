@@ -1613,8 +1613,7 @@ static __global__ void scalar_mm_sigmoid_add_rms_norm_mul_f32(
     const int row = blockIdx.x;
     const int tid = threadIdx.x;
     if (skip_flag != nullptr && skip_mode == 1 && row == 0 && tid == 0) {
-        skip_flag[0] = 0;
-        skip_flag[1] = 0;
+        for (int s = 0; s < 32; ++s) { skip_flag[s] = 0; }
     }
     __shared__ float s_sum[block_size / WARP_SIZE];
     __shared__ float s_sum2[block_size / WARP_SIZE];

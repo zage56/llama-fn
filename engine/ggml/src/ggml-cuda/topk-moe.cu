@@ -2208,7 +2208,7 @@ void ggml_cuda_op_router_q8_0_topk_moe(ggml_backend_cuda_context &     ctx,
     int skip_mode = 0;
     float skip_tau = 0.0f;
     const int32_t * skip_flag = nullptr;
-    if (n_rows <= 16 && ggml_cuda_ffn_skip_layer_in_range(w_router->name, skip_mode, skip_tau) && skip_mode == 3) {
+    if (n_rows <= 8 && slots_out != nullptr && ggml_cuda_ffn_skip_layer_in_range(w_router->name, skip_mode, skip_tau) && skip_mode == 3) {
         skip_flag = ggml_cuda_get_ffn_skip_flag(ctx);
     }
 
