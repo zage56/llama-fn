@@ -6841,8 +6841,8 @@ private:
 
                 const bool guard_slot = sink_can_guard(slot);
                 const bool ban_deer_close_s = slot.deer_exits > 0 && !slot.deer_in_think && slot.deer_probe_tok != LLAMA_TOKEN_NULL;
-                // i429: Skip per-step common_sampler_clone inside <think> when B3 logit scan is inactive
-                const bool need_b3_clone = quality_guard_enabled && !slot.regime.in_think && !is_tree && !slot.spec_is_replay;
+                // i429 + i430.1: Keep smpl_save whenever B3 can cut (including xml_defect/bad_close inside <think>)
+                const bool need_b3_clone = quality_guard_enabled && vocab_risk.built() && !is_tree && !slot.spec_is_replay;
                 smpl_save.reset((use_ckpt_tgt || guard_slot || need_b3_clone || ban_deer_close_s) ? common_sampler_clone(slot.smpl.get()) : nullptr);
 
                 GGML_ASSERT(spec_i_batch.size() == n_draft + 1);
@@ -6890,25 +6890,26 @@ private:
                     accepted = common_sampler_sample_and_accept_n(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft, false, want_slot_y ? &slot_y : nullptr);
                 }
 
-                // i431.5: Backend-sampling fallback — if any accepted token is a stray </think>, cut & resample without it
+                // i431.5 + i430.1: Backend-sampling fallback — if any accepted token is a stray </think>, cut & resample without it
                 if (ban_deer_close_s) {
                     for (size_t t = 0; t < accepted.size(); ++t) {
                         if (accepted[t] == slot.deer_probe_tok) {
-                            const int32_t row_s = spec_i_batch[t] - off;
+                            const int32_t row_s = spec_i_batch[is_tree ? won_nodes[t] : t] - off;
                             const float * lg_s = llama_get_logits_ith(slot.ctx_tgt, row_s);
                             const int32_t nv_s = llama_vocab_n_tokens(vocab);
-                            accepted.resize(t);
-                            if (is_tree && won_nodes.size() > t) { won_nodes.resize(t); }
-                            if (smpl_save) {
-                                slot.smpl.reset(common_sampler_clone(smpl_save.get()));
-                                for (llama_token tk : accepted) {
-                                    common_sampler_accept(slot.smpl.get(), tk, /* accept_grammar = */ true);
+                            if (lg_s != nullptr && nv_s > 0 && smpl_save) {
+                                common_sampler_ptr smpl_try(common_sampler_clone(smpl_save.get()));
+                                for (size_t j = 0; j < t; ++j) {
+                                    common_sampler_accept(smpl_try.get(), accepted[j], /* accept_grammar = */ true);
                                 }
-                            }
-                            if (lg_s != nullptr && nv_s > 0) {
-                                const llama_token repl = common_sampler_sample_alt(slot.smpl.get(), lg_s, (size_t) nv_s, { slot.deer_probe_tok }, {});
-                                accepted.push_back(repl);
-                                common_sampler_accept(slot.smpl.get(), repl, /* accept_grammar = */ true);
+                                const llama_token repl = common_sampler_sample_alt(smpl_try.get(), lg_s, (size_t) nv_s, { slot.deer_probe_tok }, {});
+                                if (repl != LLAMA_TOKEN_NULL) {
+                                    accepted.resize(t);
+                                    accepted.push_back(repl);
+                                    if (is_tree && won_nodes.size() > t + 1) { won_nodes.resize(t + 1); }
+                                    common_sampler_accept(smpl_try.get(), repl, /* accept_grammar = */ true);
+                                    slot.smpl = std::move(smpl_try);
+                                }
                             }
                             break;
                         }

@@ -3167,7 +3167,14 @@ static int64_t ggml_cuda_spin_us() {
 
 static void ggml_backend_cuda_synchronize(ggml_backend_t backend) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *)backend->context;
+    ggml_cuda_set_device(cuda_ctx->device);
     cudaStream_t st = cuda_ctx->stream();
+    // i430.1: Ensure any pending async H2D promotions on h2d_stream complete before synchronize returns
+    if (cuda_ctx->h2d_pending && cuda_ctx->h2d_stream != nullptr && cuda_ctx->h2d_done_event != nullptr) {
+        CUDA_CHECK(cudaEventRecord(cuda_ctx->h2d_done_event, cuda_ctx->h2d_stream));
+        CUDA_CHECK(cudaStreamWaitEvent(st, cuda_ctx->h2d_done_event, 0));
+        cuda_ctx->h2d_pending = false;
+    }
     const int64_t spin_us = ggml_cuda_spin_us();
 #if defined(GGML_USE_HIP)
     if (spin_us > 0) {
@@ -5469,10 +5476,11 @@ static bool ggml_backend_cuda_try_read_router_mailbox(
     return true;
 }
 
-// i428: Dedicated async H2D stream helpers for MoE RAM->VRAM promotion overlap
+// i428 + i430.1: Dedicated async H2D stream helpers for MoE RAM->VRAM promotion overlap
 static void ggml_backend_cuda_h2d_begin(ggml_backend_t backend) {
     if (backend == nullptr || !ggml_backend_is_cuda(backend)) { return; }
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+    ggml_cuda_set_device(cuda_ctx->device);
     cudaStream_t hs = cuda_ctx->ensure_h2d_stream();
     CUDA_CHECK(cudaEventRecord(cuda_ctx->h2d_dep_event, cuda_ctx->stream()));
     CUDA_CHECK(cudaStreamWaitEvent(hs, cuda_ctx->h2d_dep_event, 0));
@@ -5481,6 +5489,7 @@ static void ggml_backend_cuda_h2d_begin(ggml_backend_t backend) {
 static void ggml_backend_cuda_h2d_copy_async(ggml_backend_t backend, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
     if (backend == nullptr || !ggml_backend_is_cuda(backend)) { return; }
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+    ggml_cuda_set_device(cuda_ctx->device);
     cudaStream_t hs = cuda_ctx->ensure_h2d_stream();
     CUDA_CHECK(cudaMemcpyAsync((char *) tensor->data + offset, data, size, cudaMemcpyHostToDevice, hs));
     cuda_ctx->h2d_pending = true;
@@ -5490,6 +5499,7 @@ static void ggml_backend_cuda_h2d_wait_on_compute(ggml_backend_t backend) {
     if (backend == nullptr || !ggml_backend_is_cuda(backend)) { return; }
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
     if (cuda_ctx->h2d_pending && cuda_ctx->h2d_stream != nullptr && cuda_ctx->h2d_done_event != nullptr) {
+        ggml_cuda_set_device(cuda_ctx->device);
         CUDA_CHECK(cudaEventRecord(cuda_ctx->h2d_done_event, cuda_ctx->h2d_stream));
         CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx->stream(), cuda_ctx->h2d_done_event, 0));
         cuda_ctx->h2d_pending = false;

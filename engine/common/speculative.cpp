@@ -193,6 +193,15 @@ using common_speculative_draft_params_vec = std::vector<common_speculative_draft
 // each implementation has a unique type and a state that is implementation-specific
 // in a subclass of common_speculative_impl
 struct dsv41_sam;
+static bool dsv41_sam_query_branch(
+        dsv41_sam * sam,
+        const llama_token * tail,
+        size_t tail_len,
+        int32_t max_draft,
+        int32_t min_match,
+        const llama_vocab * vocab,
+        int32_t & match_len_out,
+        std::vector<llama_token> & out);
 static bool common_speculative_dspark_suffix_extend(
         common_speculative_draft_params & dp,
         const llama_vocab * vocab,
@@ -2802,14 +2811,19 @@ public:
                         }
                     };
 
-                    // i430: Graft SAM (min_match >= 3) as free branch 4 (ids 17..21) into Regime B tree (0.0 ms extra DSpark compute)
+                    // i430 + i430.1: Graft SAM (min_match >= 3) as free branch 4 (ids 17..21) into Regime B tree (0.0 ms extra DSpark compute)
                     int8_t sam_root_nid = -1;
-                    if (ext_sams != nullptr && (size_t) seq_id < ext_sams->size() && dp.prompt.size() >= 3) {
-                        const size_t tail_n = std::min<size_t>(dp.prompt.size(), 64);
+                    if (ext_sams != nullptr && (size_t) seq_id < ext_sams->size() &&
+                        dp.prompt != nullptr && dp.id_last != LLAMA_TOKEN_NULL && dp.prompt->size() + 1 >= 3) {
+                        std::array<llama_token, 64> sam_tail;
+                        const size_t p_take = std::min<size_t>(dp.prompt->size(), 63);
+                        std::memcpy(sam_tail.data(), dp.prompt->data() + (dp.prompt->size() - p_take), p_take * sizeof(llama_token));
+                        sam_tail[p_take] = dp.id_last;
+                        const size_t tail_n = p_take + 1;
                         std::vector<llama_token> sam_branch;
-                        int sam_match_len = 0;
-                        if ((*ext_sams)[seq_id].query(dp.prompt.data() + (dp.prompt.size() - tail_n), tail_n,
-                                /*max_draft=*/ 5, sam_match_len, sam_branch, /*min_match=*/ 3, ext_vocab_tgt) &&
+                        int32_t sam_match_len = 0;
+                        if (dsv41_sam_query_branch(&(*ext_sams)[seq_id], sam_tail.data(), tail_n,
+                                /*max_draft=*/ 5, /*min_match=*/ 3, ext_vocab_tgt, sam_match_len, sam_branch) &&
                             !sam_branch.empty()) {
                             // Walk against main[0..4] to find first divergence (ensuring unique sibling tokens)
                             int32_t m = 0;
@@ -5260,6 +5274,21 @@ struct dsv41_sam {
         return false;
     }
 };
+
+static bool dsv41_sam_query_branch(
+        dsv41_sam * sam,
+        const llama_token * tail,
+        size_t tail_len,
+        int32_t max_draft,
+        int32_t min_match,
+        const llama_vocab * vocab,
+        int32_t & match_len_out,
+        std::vector<llama_token> & out) {
+    if (sam == nullptr) {
+        return false;
+    }
+    return sam->query(tail, tail_len, max_draft, match_len_out, out, min_match, vocab);
+}
 
 struct common_speculative {
     common_speculative_draft_params_vec dparams;
