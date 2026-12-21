@@ -2143,12 +2143,14 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     if (vram_gov.is_enabled() && moe_cache != nullptr && !model.no_alloc() &&
         vram_gov.prefill_bytes() > 0 && !backend_ptrs.empty()) {
         if (!use_small) {
-            // Regime 1 (17..512 tok): borrow ~2.75 GiB (~157 slots) so ~84% (~14.2+ GiB) warm Tier-1 VRAM stays intact
-            // while fitting all <=512-tok PP graphs without falling back to an owned allocation!
+            // Regime 0 (17..128 tok, i453): borrow only 640 MiB (~35 slots) so ~96.5% of warm Tier-1 VRAM stays intact on normal prompts!
+            // Regime 1 (129..512 tok): borrow ~2.75 GiB (~157 slots) so ~84% warm Tier-1 VRAM stays intact.
             // Regime 2 (>512 tok): borrow full measured -ub 2048 PP compute slice.
-            const size_t tier_bytes = (ubatch.n_tokens <= 512)
-                ? std::min<size_t>(vram_gov.prefill_bytes(), 2816ULL << 20)
-                : vram_gov.prefill_bytes();
+            const size_t tier_bytes = (ubatch.n_tokens <= 128)
+                ? std::min<size_t>(vram_gov.prefill_bytes(), 640ULL << 20)
+                : ((ubatch.n_tokens <= 512)
+                    ? std::min<size_t>(vram_gov.prefill_bytes(), 2816ULL << 20)
+                    : vram_gov.prefill_bytes());
             if (!vram_gov.has_active_slice() || vram_gov.active_slice().size < tier_bytes) {
                 const llama_vram_slice slice = moe_cache->borrow_for_prefill(backend_ptrs[0], tier_bytes);
                 if (slice.valid()) {
