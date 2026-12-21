@@ -7126,13 +7126,23 @@ private:
                 const uint16_t n_acc_gate = (uint16_t) ((n_acc_pre_b3 > n_acc_actual) ? n_acc_pre_b3 : n_acc_actual);
                 common_speculative_accept(spec.get(), slot.id, (uint16_t) n_acc_actual);
 
-                // i430: Enable tree-aware record_verify (GateCost + streak_acc_ema + moe_cache_commit_accepted)
+                // i430 + i436: Enable tree-aware record_verify + DraftCalib feedback on tree steps
                 if (!slot.spec_is_replay && synth_probs.empty()) {
                     const double verify_ms = (!last_decode_has_prompt && n_active_in_view == 1) ? last_decode_ms : 0.0;
+                    std::vector<float> tree_y;
+                    if (is_tree) {
+                        // Record main-branch acceptance outcomes (1.0f for each accepted depth, 0.0f at first miss, up to 5)
+                        const size_t n_obs = std::min<size_t>(5, n_acc_actual + 1);
+                        tree_y.assign(n_obs, 0.0f);
+                        for (size_t k = 0; k < n_acc_actual && k < n_obs; ++k) {
+                            tree_y[k] = 1.0f;
+                        }
+                    }
                     common_speculative_record_verify(
                             slot.spec, slot.id, verify_ms,
                             (uint16_t) (1 + n_draft), (uint16_t) n_acc_actual,
-                            is_tree ? nullptr : slot_y.data(), is_tree ? 0 : slot_y.size(), n_acc_gate);
+                            is_tree ? tree_y.data() : slot_y.data(),
+                            is_tree ? tree_y.size() : slot_y.size(), n_acc_gate);
                 }
 
                 slot.spec_draft = std::move(accepted);

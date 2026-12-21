@@ -2721,10 +2721,17 @@ public:
                     rows[i].fork_conf[2] = std::clamp(r[10], 0.0f, 1.0f);
                 }
 
-                const float min_conf_02  = std::min({ rows[0].conf_main, rows[1].conf_main, rows[2].conf_main });
-                const float prod_conf_04 = rows[0].conf_main * rows[1].conf_main * rows[2].conf_main *
-                                           rows[3].conf_main * rows[4].conf_main;
-                const bool regime_a = min_conf_02 >= 0.75f && prod_conf_04 >= 0.35f;
+                // i436: Calibrate main branch confidences via online DraftCalib (when warmed up) for accurate tree EV ranking
+                std::array<float, 5> cal_main{};
+                for (int32_t d = 0; d < 5; ++d) {
+                    cal_main[d] = (dspark_gate && calib.obs >= 32)
+                        ? (float) calib.prob(d, rows[d].conf_main)
+                        : rows[d].conf_main;
+                }
+                const float min_conf_02  = std::min({ cal_main[0], cal_main[1], cal_main[2] });
+                const float prod_conf_04 = cal_main[0] * cal_main[1] * cal_main[2] *
+                                           cal_main[3] * cal_main[4];
+                const bool regime_a = min_conf_02 >= 0.80f && prod_conf_04 >= 0.42f;
 
                 if (regime_a) {
                     force_pass2_regime_a = true;
@@ -2751,7 +2758,7 @@ public:
                         return std::clamp(rows[d].p2 / std::max(1.0f - rows[d].p1, 1e-5f), 0.0f, 1.0f);
                     };
 
-                    // main[0..4] -> ids 0..4
+                    // main[0..4] -> ids 0..4 (i436: calibrated survival weights)
                     for (int32_t d = 0; d < 5; ++d) {
                         const int8_t nid = (int8_t) d;
                         const int8_t pid = (d == 0) ? -1 : (int8_t) (d - 1);
@@ -2762,37 +2769,40 @@ public:
                             /* .depth    = */ (int8_t) (d + 1),
                             /* .branch   = */ 0,
                             /* .tok      = */ rows[d].tok1,
-                            /* .conf     = */ rows[d].conf_main,
-                            /* .weight   = */ pw * rows[d].conf_main,
+                            /* .conf     = */ cal_main[d],
+                            /* .weight   = */ pw * cal_main[d],
                             /* .children = */ { (d < 4) ? (int8_t) (d + 1) : (int8_t) -1, (d == 0) ? (int8_t) 10 : (d == 1 ? (int8_t) 14 : (int8_t) -1), (int8_t) -1 },
                         };
                     }
                     // fork0[0..4] -> ids 5..9
-                    nodes[5] = { 5, -1, 1, 1, rows[0].tok2, 1.0f - rows[0].conf_main,
-                        (1.0f - rows[0].conf_main) * fork_ratio(0), { 6, -1, -1 } };
+                    nodes[5] = { 5, -1, 1, 1, rows[0].tok2, 1.0f - cal_main[0],
+                        (1.0f - cal_main[0]) * fork_ratio(0), { 6, -1, -1 } };
                     for (int32_t d = 1; d < 5; ++d) {
                         const int8_t nid = (int8_t) (5 + d);
                         const int8_t pid = (int8_t) (nid - 1);
-                        nodes[nid] = { nid, pid, (int8_t) (d + 1), 1, rows[d].fork_tok[0], rows[d].fork_conf[0],
-                            nodes[pid].weight * rows[d].fork_conf[0], { (d < 4) ? (int8_t) (nid + 1) : (int8_t) -1, -1, -1 } };
+                        const float  fc  = (dspark_gate && calib.obs >= 32) ? (float) calib.prob(d, rows[d].fork_conf[0]) : rows[d].fork_conf[0];
+                        nodes[nid] = { nid, pid, (int8_t) (d + 1), 1, rows[d].fork_tok[0], fc,
+                            nodes[pid].weight * fc, { (d < 4) ? (int8_t) (nid + 1) : (int8_t) -1, -1, -1 } };
                     }
                     // fork1[1..4] -> ids 10..13
-                    nodes[10] = { 10, 0, 2, 2, rows[1].tok2, 1.0f - rows[1].conf_main,
-                        nodes[0].weight * (1.0f - rows[1].conf_main) * fork_ratio(1), { 11, -1, -1 } };
+                    nodes[10] = { 10, 0, 2, 2, rows[1].tok2, 1.0f - cal_main[1],
+                        nodes[0].weight * (1.0f - cal_main[1]) * fork_ratio(1), { 11, -1, -1 } };
                     for (int32_t d = 2; d < 5; ++d) {
                         const int8_t nid = (int8_t) (9 + d);
                         const int8_t pid = (int8_t) (nid - 1);
-                        nodes[nid] = { nid, pid, (int8_t) (d + 1), 2, rows[d].fork_tok[1], rows[d].fork_conf[1],
-                            nodes[pid].weight * rows[d].fork_conf[1], { (d < 4) ? (int8_t) (nid + 1) : (int8_t) -1, -1, -1 } };
+                        const float  fc  = (dspark_gate && calib.obs >= 32) ? (float) calib.prob(d, rows[d].fork_conf[1]) : rows[d].fork_conf[1];
+                        nodes[nid] = { nid, pid, (int8_t) (d + 1), 2, rows[d].fork_tok[1], fc,
+                            nodes[pid].weight * fc, { (d < 4) ? (int8_t) (nid + 1) : (int8_t) -1, -1, -1 } };
                     }
                     // fork2[2..4] -> ids 14..16
-                    nodes[14] = { 14, 1, 3, 3, rows[2].tok2, 1.0f - rows[2].conf_main,
-                        nodes[1].weight * (1.0f - rows[2].conf_main) * fork_ratio(2), { 15, -1, -1 } };
+                    nodes[14] = { 14, 1, 3, 3, rows[2].tok2, 1.0f - cal_main[2],
+                        nodes[1].weight * (1.0f - cal_main[2]) * fork_ratio(2), { 15, -1, -1 } };
                     for (int32_t d = 3; d < 5; ++d) {
                         const int8_t nid = (int8_t) (12 + d);
                         const int8_t pid = (int8_t) (nid - 1);
-                        nodes[nid] = { nid, pid, (int8_t) (d + 1), 3, rows[d].fork_tok[2], rows[d].fork_conf[2],
-                            nodes[pid].weight * rows[d].fork_conf[2], { (d < 4) ? (int8_t) (nid + 1) : (int8_t) -1, -1, -1 } };
+                        const float  fc  = (dspark_gate && calib.obs >= 32) ? (float) calib.prob(d, rows[d].fork_conf[2]) : rows[d].fork_conf[2];
+                        nodes[nid] = { nid, pid, (int8_t) (d + 1), 3, rows[d].fork_tok[2], fc,
+                            nodes[pid].weight * fc, { (d < 4) ? (int8_t) (nid + 1) : (int8_t) -1, -1, -1 } };
                     }
 
                     struct heap_item {
@@ -2866,9 +2876,9 @@ public:
                         }
                     }
 
-                    // i318/i354/i422/i430: GateCost-pruned multi-fork B <= 16 speculative tree (up to 15 draft nodes + 1 anchor)
+                    // i318/i354/i422/i430/i436: Calibrated marginal-EV best-first B <= 16 speculative tree (up to 15 draft nodes + 1 anchor)
                     const int32_t max_nodes = std::min<int32_t>(15, n_draft_req_vec[seq_id]);
-                    const float tree_min_w = dspark_gate ? std::max(0.18f, (float) g_thr) : 0.20f;
+                    const float tree_min_w = dspark_gate ? std::clamp((float) g_thr * 0.60f, 0.08f, 0.15f) : 0.10f;
                     std::priority_queue<heap_item> pq;
                     std::vector<int8_t> selected;
                     selected.reserve((size_t) std::max<int32_t>(0, max_nodes));
@@ -2950,6 +2960,13 @@ public:
                         tree.depth.push_back(nd.depth);
                     }
 
+                    // i436: Record main-chain raw confidences so DraftCalib updates online on tree steps too
+                    if (dspark_gate && (size_t) seq_id < last_conf.size()) {
+                        for (int32_t d = 0; d < 5 && d < DraftCalib::kPos; ++d) {
+                            last_conf[seq_id][d] = rows[d].conf_main;
+                        }
+                        last_k_dspark[seq_id] = 5;
+                    }
                     if (tree.tokens.size() < (size_t) params.n_min) {
                         tree.clear();
                     }
