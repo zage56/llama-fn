@@ -8,6 +8,7 @@
 #include "llama-impl.h"
 #include "llama-memory.h"
 #include "llama-moe-cache.h"
+#include "llama-vram-governor.h"
 
 #include "ggml-cpp.h"
 #include "ggml-opt.h"
@@ -430,12 +431,13 @@ private:
 
     ggml_backend_sched_ptr sched;
 
-    // Lazy per-bucket schedulers for small decode/verify batches (n_tokens = 1..9) + 2 draft_mode buckets (10, 11)
-    // so 1 <-> verify <-> self-draft transitions never trigger sched_reset / build_graph / CUDA graph recapture.
-    static constexpr size_t N_SCHED_SMALL = 12;
+    // Lazy per-bucket schedulers for small decode/verify batches (n_tokens = 1..16) + alt-1 (17) + 2 draft_mode buckets (18, 19)
+    // so 1 <-> B<=16 chained DSpark verify <-> self-draft transitions never touch the -ub 2048 PP scheduler (i405).
+    static constexpr size_t N_SCHED_SMALL = 20;
     std::array<ggml_backend_sched_ptr, N_SCHED_SMALL> sched_small;
     std::array<bool, N_SCHED_SMALL> sched_small_active = {};
     ggml_backend_sched_t sched_cur = nullptr;
+    llama_vram_governor vram_gov;
     bool draft_mode = false;
     int32_t draft_step = 0;
 
@@ -491,8 +493,8 @@ private:
     std::vector<ggml_backend_buffer_type_t> backend_buft;
     std::vector<size_t>                     backend_buf_exp_size; // expected buffer sizes
 
-    // Separate arenas give n_outputs==0, small n_tokens=1..9, and self-draft buckets 10..11 distinct CUDA graph cache keys.
-    std::array<llm_graph_result_ptr, 12> gf_res_prev;
+    // Separate arenas give n_outputs==0, small n_tokens=1..16, alt-1 (17), and self-draft buckets 18..19 distinct CUDA graph cache keys.
+    std::array<llm_graph_result_ptr, N_SCHED_SMALL> gf_res_prev;
     llm_graph_result_ptr gf_res_reserve;
 
     llm_graph_result * gf_res_prev_active = nullptr;

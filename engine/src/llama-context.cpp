@@ -699,7 +699,17 @@ llama_context::~llama_context() {
 
     // when training, ggml_opt allocates extra buffers through the scheduler, so the sizes no longer match the expectation
     if (!model.no_alloc() && !opt_ctx) {
-        for (size_t i = 0; i < backend_ptrs.size(); ++i) {
+        if (vram_gov.has_active_slice() && moe_cache != nullptr && !backend_ptrs.empty()) {
+        moe_cache->restore_after_prefill(backend_ptrs[0]);
+        vram_gov.clear_active_slice();
+        int64_t free_mib = -1, tot_mib = -1;
+        if (vram_gov.query_vram_mib(backend_ptrs[0], free_mib, tot_mib)) {
+            LLAMA_LOG_INFO("llama_vram_governor (i405): restored full MoE VRAM cache after boot reserve (free_vram=%lld / %lld MiB)\n",
+                    (long long) free_mib, (long long) tot_mib);
+        }
+    }
+
+    for (size_t i = 0; i < backend_ptrs.size(); ++i) {
             ggml_backend_t             backend = backend_ptrs[i];
             ggml_backend_buffer_type_t buft    = backend_buft[i];
 
@@ -916,6 +926,31 @@ void llama_context::sched_reserve() {
 
     const uint32_t n_outputs_pp = std::min(n_tokens, cparams.n_outputs_max);
 
+    // i405: Dynamic Prefill <-> Decode VRAM Handoff (opt-in via LLAMA_VRAM_DYNAMIC=1)
+    // Measure worst-case PP compute size first (0 bytes allocated), then bind sched's GPU buffer
+    // to the top of llama_moe_cache's VRAM arena so PP scratch doesn't permanently consume ~5.3 GiB.
+    if (vram_gov.is_enabled() && moe_cache != nullptr && !model.no_alloc() && !backend_ptrs.empty()) {
+        std::vector<size_t> measure_sizes(backend_ptrs.size(), 0);
+        if (graph_reserve(n_tokens, n_seqs, n_outputs_pp, mctx.get(), /*no_alloc=*/true, measure_sizes.data()) != nullptr &&
+            measure_sizes[0] > 0) {
+            const size_t pp_bytes = GGML_PAD(measure_sizes[0] + (16ULL << 20), 1ULL << 20);
+            const llama_vram_slice slice = moe_cache->borrow_for_prefill(backend_ptrs[0], pp_bytes);
+            if (slice.valid() &&
+                ggml_backend_sched_set_external_buffer(sched.get(), backend_ptrs[0], slice.buf, slice.base_ptr, slice.size)) {
+                vram_gov.set_prefill_bytes(slice.size);
+                vram_gov.set_active_slice(slice);
+                LLAMA_LOG_INFO("llama_vram_governor (i405): bound PP compute (%.1f MiB) to top of MoE VRAM cache (0 extra VRAM allocated)\n",
+                        (double) slice.size / (1024.0 * 1024.0));
+            } else {
+                if (slice.valid()) {
+                    moe_cache->restore_after_prefill(backend_ptrs[0]);
+                }
+                LLAMA_LOG_WARN("llama_vram_governor (i405): MoE VRAM cache smaller than PP compute (%.1f MiB); falling back to owned PP buffer\n",
+                        (double) pp_bytes / (1024.0 * 1024.0));
+            }
+        }
+    }
+
     // reserve pp (prompt processing) graph first so that buffers are only allocated once
     {
         auto * gf = graph_reserve(n_tokens, n_seqs, n_outputs_pp, mctx.get(),
@@ -980,6 +1015,16 @@ void llama_context::sched_reserve() {
 
         if (!gf) {
             throw std::runtime_error("failed to allocate compute pp buffers");
+        }
+    }
+
+    if (vram_gov.has_active_slice() && moe_cache != nullptr && !backend_ptrs.empty()) {
+        moe_cache->restore_after_prefill(backend_ptrs[0]);
+        vram_gov.clear_active_slice();
+        int64_t free_mib = -1, tot_mib = -1;
+        if (vram_gov.query_vram_mib(backend_ptrs[0], free_mib, tot_mib)) {
+            LLAMA_LOG_INFO("llama_vram_governor (i405): restored full MoE VRAM cache after boot reserve (free_vram=%lld / %lld MiB)\n",
+                    (long long) free_mib, (long long) tot_mib);
         }
     }
 
@@ -2040,10 +2085,11 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         return nullptr;
     }
 
-    uint32_t small_idx = ubatch.n_tokens <= 8 ? ubatch.n_tokens : 0u;
+    const uint32_t max_small = vram_gov.is_enabled() ? 16u : 8u;
+    uint32_t small_idx = ubatch.n_tokens <= max_small ? ubatch.n_tokens : 0u;
     if (ubatch.n_tokens == 1 && n_outputs == 1 && !cparams.training && !model.no_alloc()) {
-        const uint32_t b0 = draft_mode ? 10u : 1u;
-        const uint32_t b1 = draft_mode ? 11u : 9u;
+        const uint32_t b0 = draft_mode ? 18u : 1u;
+        const uint32_t b1 = draft_mode ? 19u : 17u;
         const auto probe = graph_params(gf_res_prev[b0].get(), ubatch, mctx, gtype, sched_small[b0].get());
         if (sched_small_active[b0] && gf_res_prev[b0]->can_reuse(probe)) {
             small_idx = b0;
@@ -2058,7 +2104,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     auto * gf  = res->get_gf();
 
     const bool use_small = (n_outputs > 0 &&
-                            (n_outputs == ubatch.n_tokens || (draft_mode && n_outputs == 1)) &&
+                            (n_outputs == ubatch.n_tokens || (draft_mode && n_outputs == 1) || vram_gov.is_enabled()) &&
                             small_idx > 0 &&
                             small_idx < N_SCHED_SMALL &&
                             !cparams.training &&
@@ -2074,6 +2120,24 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             ggml_backend_sched_set_realloc_callback(ss.get(), sched_graph_realloc, this);
         }
         active_sched = ss.get();
+    }
+
+    // i405: Dynamic Prefill <-> Decode VRAM Handoff between sched (-ub 2048 PP) and sched_small (B<=16 decode)
+    if (vram_gov.is_enabled() && moe_cache != nullptr && !model.no_alloc() &&
+        vram_gov.prefill_bytes() > 0 && !backend_ptrs.empty()) {
+        if (!use_small) {
+            if (!vram_gov.has_active_slice()) {
+                const llama_vram_slice slice = moe_cache->borrow_for_prefill(backend_ptrs[0], vram_gov.prefill_bytes());
+                if (slice.valid()) {
+                    vram_gov.set_active_slice(slice);
+                }
+            }
+        } else {
+            if (vram_gov.has_active_slice()) {
+                moe_cache->restore_after_prefill(backend_ptrs[0]);
+                vram_gov.clear_active_slice();
+            }
+        }
     }
 
     // the new graph parameters
