@@ -6973,17 +6973,18 @@ private:
                     for (size_t t = 0; t < accepted.size(); ++t) {
                         const llama_token v_acc = accepted[t];
                         const int32_t u_idx = spec_i_batch[t] - off;
-                        if (t >= 1 && u_idx >= 0 && u_idx < 16 && step_skips[u_idx] > 0) {
-                            if (sim.in_think) {
-                                const uint16_t fa = (v_acc >= 0 && (size_t) v_acc < vocab_risk.flags.size()) ? vocab_risk.flags[v_acc] : (uint16_t) VF_NONE;
-                                const bool xml_defect = is_malformed_xml_attr_transition(sim, vocab_risk, v_acc);
-                                const bool bad_close = ((fa & VF_THINK_CLOSE) && sim.active_mod.mask_think_close) ||
-                                    ((fa & VF_ARTIFACT_END) != 0);
-                                if (xml_defect || bad_close) {
-                                    t_star = (int32_t) t;
-                                    break;
-                                }
-                            } else {
+                        if (t >= 1 && u_idx >= 0 && u_idx < 16) {
+                            // i452: Always check structural XML/stray-</think> defects even when step_skips == 0
+                            // (catches ROUTE_BIAS-induced missing quotes / stray </think> at 0.00ms O(1) cost).
+                            const uint16_t fa = (v_acc >= 0 && (size_t) v_acc < vocab_risk.flags.size()) ? vocab_risk.flags[v_acc] : (uint16_t) VF_NONE;
+                            const bool xml_defect_acc = is_malformed_xml_attr_transition(sim, vocab_risk, v_acc);
+                            const bool bad_close_acc = ((fa & VF_THINK_CLOSE) && sim.active_mod.mask_think_close) ||
+                                ((fa & VF_ARTIFACT_END) != 0);
+                            if (xml_defect_acc || bad_close_acc) {
+                                t_star = (int32_t) t;
+                                break;
+                            }
+                            if (step_skips[u_idx] > 0 && !sim.in_think) {
                                 const float * lg = llama_get_logits_ith(slot.ctx_tgt, u_idx);
                                 if (lg != nullptr && n_vocab >= 2) {
                                     float z1 = -1e30f, z2 = -1e30f;
