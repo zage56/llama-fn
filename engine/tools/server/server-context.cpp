@@ -17,6 +17,7 @@
 #include "common.h"
 #include "fit.h"
 #include "llama.h"
+#include "llama-regime.h"
 #include "../../src/llama-ext.h" // staging API: llama_get_embeddings_pool_span
 #include "log.h"
 #include "sampling.h"
@@ -548,6 +549,10 @@ struct server_slot {
     int32_t     cur_route_profile = -1;
     std::string phase_recent_text;
 
+    // Phase 2 (i409.5-i414.6): Per-slot structural regime automaton & B3 re-verify telemetry
+    SlotRegimeState regime;
+    int32_t         n_b3_cuts = 0;
+
     void reset() {
         SLT_DBG(*this, "%s", "\n");
 
@@ -597,6 +602,8 @@ struct server_slot {
         phase_boxed_depth = 0;
         cur_route_profile = -1;
         phase_recent_text.clear();
+        regime.reset();
+        n_b3_cuts = 0;
 
         last_nl_pos    = 0;
         generated      = {};
@@ -1398,6 +1405,10 @@ private:
         llama_token think_end_tok   = LLAMA_TOKEN_NULL;
     } phase_routing;
 
+    // Phase 2 (i409.5-i414.6): Vocab structural-risk table & quality guard (active in --preset fast)
+    VocabRiskTable vocab_risk;
+    bool           quality_guard_enabled = false;
+
     int n_empty_consecutive = 0;
 
     std::unique_ptr<server_prompt_cache> prompt_cache;
@@ -1628,6 +1639,17 @@ private:
         }
 
         vocab = llama_model_get_vocab(model_tgt);
+
+        // Phase 2 (i409.5-i414.6): Build O(1) vocab risk table & enable quality guard when lossy SSD tail is active
+        {
+            const char * qg_env = getenv("LLAMA_QUALITY_GUARD");
+            const char * ssd_env = getenv("LLAMA_MOE_SSD_ASYNC_TAIL");
+            quality_guard_enabled = qg_env ? (atoi(qg_env) != 0) : (ssd_env && atoi(ssd_env) != 0);
+            if (quality_guard_enabled) {
+                vocab_risk.build(vocab);
+                SRV_INF("Phase 2 quality guard ON (vocab_risk=%zu tokens)\n", vocab_risk.flags.size());
+            }
+        }
 
         try {
             decision.init(model_tgt);
@@ -5573,6 +5595,27 @@ private:
         }
         llama_set_ced_tail_tokens(ctx_tgt, ced_tail);
 
+        // Phase 2 (i409.5/i411.5): Push per-token structural risk mask & CARE tau_mass_base for decode/verify ubatches
+        if (quality_guard_enabled && vocab_risk.built() && !has_prompt && batch.view.size() >= 1 && batch.view.size() <= 16) {
+            uint8_t risk_buf[16];
+            float tau_base = 0.85f;
+            const int32_t n_v = (int32_t) batch.view.size();
+            for (int32_t i = 0; i < n_v; ++i) {
+                const auto & bt = batch.tokens[off + i];
+                SlotRegimeId rid = REGIME_CODE_BOILERPLATE;
+                if (bt.id_slot >= 0 && bt.id_slot < (int32_t) slots.size()) {
+                    rid = slots[bt.id_slot].regime.active_mod.regime_id;
+                    if (i == 0) {
+                        tau_base = slots[bt.id_slot].regime.active_mod.tau_mass_base;
+                    }
+                }
+                risk_buf[i] = (uint8_t) vocab_risk.classify_candidate(i, bt.token, rid);
+            }
+            llama_moe_cache_set_token_risk_mask(ctx_tgt, risk_buf, n_v, tau_base);
+        } else if (quality_guard_enabled) {
+            llama_moe_cache_set_token_risk_mask(ctx_tgt, nullptr, 0, 0.85f);
+        }
+
         // yield to the queue, so we can still handle metrics tasks while decoding
         // note: the sync is done here too, so that the wait is also covered by the yield
         last_decode_ms         = 0.0;
@@ -5871,6 +5914,9 @@ private:
     }
 
     void phase_update_slot(server_slot & slot, llama_token tok, const std::string & piece) const {
+        if (quality_guard_enabled && vocab_risk.built()) {
+            update_slot_regime(slot.regime, vocab_risk, tok);
+        }
         if (!phase_routing.enabled) {
             return;
         }
@@ -5920,7 +5966,33 @@ private:
     }
 
     void deer_init_slot(server_slot & slot) const {
+        if (quality_guard_enabled && vocab_risk.built() && slot.task) {
+            slot.regime.reset();
+            std::string prompt_preview;
+            const auto & toks = slot.prompt.tokens.get_text_tokens();
+            const size_t n_scan = std::min<size_t>(toks.size(), 256);
+            prompt_preview.reserve(n_scan * 6);
+            for (size_t i = toks.size() - n_scan; i < toks.size(); ++i) {
+                const llama_token tk = toks[i];
+                if (tk == vocab_risk.tok_think_open || (deer.think_start_tok != LLAMA_TOKEN_NULL && tk == deer.think_start_tok)) {
+                    slot.regime.in_think = true;
+                } else if (tk == vocab_risk.tok_think_close || (deer.think_end_tok != LLAMA_TOKEN_NULL && tk == deer.think_end_tok)) {
+                    slot.regime.in_think = false;
+                }
+                if (tk >= 0 && (size_t) tk < vocab_risk.pieces.size()) {
+                    prompt_preview += vocab_risk.pieces[tk];
+                }
+            }
+            slot.regime.compositional_prompt = detect_compositional_artifact_prompt(prompt_preview);
+            refresh_regime_mod(slot.regime);
+        }
         if (!deer.enabled || !slot.task || slot.task->type != SERVER_TASK_TYPE_COMPLETION || !slot.task->need_sampling()) {
+            return;
+        }
+        // B7 (i414.6): Suppress DEER early </think> exit on compositional/structured-artifact prompts (SVG/HTML/layered)
+        if (quality_guard_enabled && slot.regime.compositional_prompt) {
+            slot.deer_in_think = false;
+            slot.deer_probe_tok = LLAMA_TOKEN_NULL;
             return;
         }
 
@@ -6634,6 +6706,54 @@ private:
                 }
 
                 GGML_ASSERT(accepted.size() >= 1);
+
+                // Phase 2B (i412.5 B3): Zero-extra-pass logit-margin oracle & coalesced speculative cut
+                // Cutting accepted at t_star >= 1 forces t_star to re-evaluate as t==0 (exact Top-6 via B1) on the next step
+                // using ONE single coalesced seq_rm (zero double seq_rm, zero KV state risk!).
+                if (quality_guard_enabled && vocab_risk.built() && !is_tree && !slot.spec_is_replay &&
+                    synth_probs.empty() && accepted.size() > 1) {
+                    int32_t step_skips[16] = {};
+                    llama_moe_cache_get_step_skips(slot.ctx_tgt, step_skips, (int32_t) std::min<size_t>(accepted.size(), 16));
+                    const int32_t n_vocab = llama_vocab_n_tokens(vocab);
+                    SlotRegimeState sim = slot.regime;
+                    int32_t t_star = -1;
+                    for (size_t t = 0; t < accepted.size(); ++t) {
+                        const llama_token v_acc = accepted[t];
+                        if (t >= 1 && t < 16 && step_skips[t] > 0) {
+                            const float * lg = llama_get_logits_ith(slot.ctx_tgt, spec_i_batch[t] - off);
+                            if (lg != nullptr && n_vocab >= 2) {
+                                float z1 = -1e30f, z2 = -1e30f;
+                                llama_token v1 = 0, v2 = 0;
+                                for (int32_t vi = 0; vi < n_vocab; ++vi) {
+                                    const float z = lg[vi];
+                                    if (z > z1) { z2 = z1; v2 = v1; z1 = z; v1 = vi; }
+                                    else if (z > z2) { z2 = z; v2 = vi; }
+                                }
+                                const float delta = z1 - z2;
+                                const uint16_t f1 = (v1 >= 0 && (size_t) v1 < vocab_risk.flags.size()) ? vocab_risk.flags[v1] : (uint16_t) VF_NONE;
+                                const TokenRisk r1 = vocab_risk.classify_candidate((int32_t) t, v1, sim.active_mod.regime_id);
+                                const TokenRisk r2 = vocab_risk.classify_candidate((int32_t) t, v2, sim.active_mod.regime_id);
+                                const bool xml_defect = is_malformed_xml_attr_transition(sim, vocab_risk, v1);
+                                const bool bad_close = ((f1 & VF_THINK_CLOSE) && sim.active_mod.mask_think_close) ||
+                                    ((f1 & VF_ARTIFACT_END) != 0);
+                                const bool crit_flip = !sim.in_think && (delta < 1.15f) &&
+                                    (r1 == RISK_CRITICAL || r2 == RISK_CRITICAL);
+                                const bool prose_flip = !sim.in_think && (
+                                    (delta < 0.55f) ||
+                                    (delta < 1.05f && is_stem_or_leading_space_pair(vocab_risk, v1, v2)));
+                                if (crit_flip || prose_flip || xml_defect || bad_close) {
+                                    t_star = (int32_t) t;
+                                    break;
+                                }
+                            }
+                        }
+                        update_slot_regime(sim, vocab_risk, v_acc);
+                    }
+                    if (t_star >= 1) {
+                        accepted.resize((size_t) t_star);
+                        slot.n_b3_cuts++;
+                    }
+                }
 
                 // In-pass speculative draft cut (i305): check sink activations on verified draft tokens
                 // (and on the replayed target/alt tail token during use_ckpt_tgt replay)
