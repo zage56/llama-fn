@@ -2261,7 +2261,8 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
             LOG_WRN("%s: LLAMA_DSPARK_GATE=1 ignored (requires confidence head and non-RNN DSpark)\n", __func__);
         }
 
-        const int32_t n_draft_max = two_pass_enabled ? (single_block_max * 3) : (tree_enabled ? (single_block_max + 2) : single_block_max);
+        // i430: Allow up to 15 tree draft nodes (B <= 16) even when two_pass is disabled
+        const int32_t n_draft_max = (two_pass_enabled || tree_enabled) ? (single_block_max * 3) : single_block_max;
         if (tree_enabled && this->params.n_max == single_block_max) {
             this->params.n_max = n_draft_max;
         }
@@ -2720,19 +2721,23 @@ public:
                     force_pass2_regime_a = true;
                     tree_linear_mode[seq_id] = true;
                 } else {
-                    // Regime B: uncertain early/mid slot -> skip Pass 2, build best-first B <= 8 tree
+                    // Regime B (i430): uncertain early/mid slot -> best-first multi-fork B <= 16 tree + free SAM branch-4 graft
                     struct tree_cand {
                         int8_t      id;
                         int8_t      parent;
                         int8_t      depth;
-                        int8_t      branch; // 0 = main, 1 = fork0, 2 = fork1, 3 = fork2
+                        int8_t      branch; // 0 = main, 1 = fork0, 2 = fork1, 3 = fork2, 4 = SAM
                         llama_token tok;
                         float       conf;
                         float       weight;
-                        int8_t      children[2];
+                        int8_t      children[3];
                     };
 
-                    std::array<tree_cand, 17> nodes{};
+                    std::array<tree_cand, 22> nodes{};
+                    for (auto & nd : nodes) {
+                        nd.id = -1; nd.parent = -1; nd.tok = LLAMA_TOKEN_NULL;
+                        nd.children[0] = -1; nd.children[1] = -1; nd.children[2] = -1;
+                    }
                     const auto fork_ratio = [&](int32_t d) -> float {
                         return std::clamp(rows[d].p2 / std::max(1.0f - rows[d].p1, 1e-5f), 0.0f, 1.0f);
                     };
@@ -2750,35 +2755,35 @@ public:
                             /* .tok      = */ rows[d].tok1,
                             /* .conf     = */ rows[d].conf_main,
                             /* .weight   = */ pw * rows[d].conf_main,
-                            /* .children = */ { (d < 4) ? (int8_t) (d + 1) : (int8_t) -1, (d == 0) ? (int8_t) 10 : (d == 1 ? (int8_t) 14 : (int8_t) -1) },
+                            /* .children = */ { (d < 4) ? (int8_t) (d + 1) : (int8_t) -1, (d == 0) ? (int8_t) 10 : (d == 1 ? (int8_t) 14 : (int8_t) -1), (int8_t) -1 },
                         };
                     }
                     // fork0[0..4] -> ids 5..9
                     nodes[5] = { 5, -1, 1, 1, rows[0].tok2, 1.0f - rows[0].conf_main,
-                        (1.0f - rows[0].conf_main) * fork_ratio(0), { 6, -1 } };
+                        (1.0f - rows[0].conf_main) * fork_ratio(0), { 6, -1, -1 } };
                     for (int32_t d = 1; d < 5; ++d) {
                         const int8_t nid = (int8_t) (5 + d);
                         const int8_t pid = (int8_t) (nid - 1);
                         nodes[nid] = { nid, pid, (int8_t) (d + 1), 1, rows[d].fork_tok[0], rows[d].fork_conf[0],
-                            nodes[pid].weight * rows[d].fork_conf[0], { (d < 4) ? (int8_t) (nid + 1) : (int8_t) -1, -1 } };
+                            nodes[pid].weight * rows[d].fork_conf[0], { (d < 4) ? (int8_t) (nid + 1) : (int8_t) -1, -1, -1 } };
                     }
                     // fork1[1..4] -> ids 10..13
                     nodes[10] = { 10, 0, 2, 2, rows[1].tok2, 1.0f - rows[1].conf_main,
-                        nodes[0].weight * (1.0f - rows[1].conf_main) * fork_ratio(1), { 11, -1 } };
+                        nodes[0].weight * (1.0f - rows[1].conf_main) * fork_ratio(1), { 11, -1, -1 } };
                     for (int32_t d = 2; d < 5; ++d) {
                         const int8_t nid = (int8_t) (9 + d);
                         const int8_t pid = (int8_t) (nid - 1);
                         nodes[nid] = { nid, pid, (int8_t) (d + 1), 2, rows[d].fork_tok[1], rows[d].fork_conf[1],
-                            nodes[pid].weight * rows[d].fork_conf[1], { (d < 4) ? (int8_t) (nid + 1) : (int8_t) -1, -1 } };
+                            nodes[pid].weight * rows[d].fork_conf[1], { (d < 4) ? (int8_t) (nid + 1) : (int8_t) -1, -1, -1 } };
                     }
                     // fork2[2..4] -> ids 14..16
                     nodes[14] = { 14, 1, 3, 3, rows[2].tok2, 1.0f - rows[2].conf_main,
-                        nodes[1].weight * (1.0f - rows[2].conf_main) * fork_ratio(2), { 15, -1 } };
+                        nodes[1].weight * (1.0f - rows[2].conf_main) * fork_ratio(2), { 15, -1, -1 } };
                     for (int32_t d = 3; d < 5; ++d) {
                         const int8_t nid = (int8_t) (12 + d);
                         const int8_t pid = (int8_t) (nid - 1);
                         nodes[nid] = { nid, pid, (int8_t) (d + 1), 3, rows[d].fork_tok[2], rows[d].fork_conf[2],
-                            nodes[pid].weight * rows[d].fork_conf[2], { (d < 4) ? (int8_t) (nid + 1) : (int8_t) -1, -1 } };
+                            nodes[pid].weight * rows[d].fork_conf[2], { (d < 4) ? (int8_t) (nid + 1) : (int8_t) -1, -1, -1 } };
                     }
 
                     struct heap_item {
@@ -2797,8 +2802,58 @@ public:
                         }
                     };
 
-                    // i318/i354/i422: GateCost-pruned multi-fork B <= 12 speculative tree (up to 11 draft nodes + 1 anchor)
-                    const int32_t max_nodes = std::min<int32_t>(11, n_draft_req_vec[seq_id]);
+                    // i430: Graft SAM (min_match >= 3) as free branch 4 (ids 17..21) into Regime B tree (0.0 ms extra DSpark compute)
+                    int8_t sam_root_nid = -1;
+                    if (ext_sams != nullptr && (size_t) seq_id < ext_sams->size() && dp.prompt.size() >= 3) {
+                        const size_t tail_n = std::min<size_t>(dp.prompt.size(), 64);
+                        std::vector<llama_token> sam_branch;
+                        int sam_match_len = 0;
+                        if ((*ext_sams)[seq_id].query(dp.prompt.data() + (dp.prompt.size() - tail_n), tail_n,
+                                /*max_draft=*/ 5, sam_match_len, sam_branch, /*min_match=*/ 3, ext_vocab_tgt) &&
+                            !sam_branch.empty()) {
+                            // Walk against main[0..4] to find first divergence (ensuring unique sibling tokens)
+                            int32_t m = 0;
+                            while (m < (int32_t) sam_branch.size() && m < 5 && sam_branch[m] == nodes[m].tok) {
+                                m++;
+                            }
+                            if (m < (int32_t) sam_branch.size()) {
+                                const int8_t attach_pid = (m == 0) ? (int8_t) -1 : (int8_t) (m - 1);
+                                // Avoid duplicating fork0/1/2 root tokens at attach_pid
+                                bool dup_sib = false;
+                                if (attach_pid == -1 && sam_branch[0] == nodes[5].tok) { dup_sib = true; }
+                                if (attach_pid == 0  && sam_branch[1] == nodes[10].tok) { dup_sib = true; }
+                                if (attach_pid == 1  && sam_branch[2] == nodes[14].tok) { dup_sib = true; }
+                                if (!dup_sib) {
+                                    const float w0 = std::clamp(0.28f + 0.12f * (float) (sam_match_len - 3), 0.28f, 0.85f);
+                                    float cur_w = (attach_pid < 0) ? w0 : (nodes[attach_pid].weight * w0);
+                                    const int32_t n_add = std::min<int32_t>(5, (int32_t) sam_branch.size() - m);
+                                    for (int32_t j = 0; j < n_add; ++j) {
+                                        const int8_t nid = (int8_t) (17 + j);
+                                        const int8_t pid = (j == 0) ? attach_pid : (int8_t) (17 + j - 1);
+                                        if (j > 0) { cur_w *= 0.85f; }
+                                        nodes[nid] = {
+                                            /* .id       = */ nid,
+                                            /* .parent   = */ pid,
+                                            /* .depth    = */ (int8_t) (m + j + 1),
+                                            /* .branch   = */ 4,
+                                            /* .tok      = */ sam_branch[m + j],
+                                            /* .conf     = */ 0.85f,
+                                            /* .weight   = */ cur_w,
+                                            /* .children = */ { (j + 1 < n_add) ? (int8_t) (nid + 1) : (int8_t) -1, (int8_t) -1, (int8_t) -1 },
+                                        };
+                                    }
+                                    if (attach_pid < 0) {
+                                        sam_root_nid = 17;
+                                    } else {
+                                        nodes[attach_pid].children[2] = 17;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // i318/i354/i422/i430: GateCost-pruned multi-fork B <= 16 speculative tree (up to 15 draft nodes + 1 anchor)
+                    const int32_t max_nodes = std::min<int32_t>(15, n_draft_req_vec[seq_id]);
                     const float tree_min_w = dspark_gate ? std::max(0.18f, (float) g_thr) : 0.20f;
                     std::priority_queue<heap_item> pq;
                     std::vector<int8_t> selected;
@@ -2808,7 +2863,7 @@ public:
                         return tok >= 0 && tok < n_vocab_dft && !llama_vocab_is_eog(vocab_dft, tok);
                     };
                     const auto push_node = [&](int8_t nid) {
-                        if (nid < 0 || nid >= 17) {
+                        if (nid < 0 || nid >= 22) {
                             return;
                         }
                         const auto & nd = nodes[nid];
@@ -2836,6 +2891,9 @@ public:
                     if (max_nodes > 0) {
                         push_node(0); // main[0]
                         push_node(5); // fork0[0]
+                        if (sam_root_nid >= 0) {
+                            push_node(sam_root_nid); // SAM branch-4 root
+                        }
                     }
                     while (!pq.empty() && (int32_t) selected.size() < max_nodes) {
                         const auto top = pq.top();
@@ -2855,7 +2913,7 @@ public:
                         return nodes[a].branch < nodes[b].branch;
                     });
 
-                    std::array<int8_t, 17> batch_idx_of_node;
+                    std::array<int8_t, 22> batch_idx_of_node;
                     batch_idx_of_node.fill(-1);
                     for (size_t k = 0; k < selected.size(); ++k) {
                         batch_idx_of_node[selected[k]] = (int8_t) (k + 1);
