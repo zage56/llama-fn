@@ -155,6 +155,39 @@ struct dsv41_engram_reader {
         if (fd_buf < 0) {
             throw std::runtime_error(format("dsv41_engram_reader: failed to open %s: %s", path.c_str(), strerror(errno)));
         }
+        // i449 (P0 11_handoff): 1214/1017 Engram collision guard — fast 3x64 KiB head/mid/tail FNV-1a-64 fingerprint
+        {
+            uint64_t fp = 14695981039346656037ULL;
+            auto mix_slice = [&](size_t off, size_t len) {
+                if (len == 0) { return; }
+                std::vector<uint8_t> tmp(len);
+                const ssize_t rd = pread(fd_buf, tmp.data(), len, (off_t) off);
+                if (rd > 0) {
+                    for (ssize_t i = 0; i < rd; ++i) {
+                        fp ^= (uint64_t) tmp[i];
+                        fp *= 1099511628211ULL;
+                    }
+                }
+            };
+            const size_t total_b = (size_t) n_rows_total * row_bytes;
+            const size_t slice_b = std::min<size_t>(65536, total_b);
+            mix_slice(tensor_offs, slice_b);
+            if (total_b > slice_b * 2) {
+                mix_slice(tensor_offs + total_b / 2, slice_b);
+            }
+            if (total_b > slice_b) {
+                mix_slice(tensor_offs + total_b - slice_b, slice_b);
+            }
+            char fp_hex[17];
+            snprintf(fp_hex, sizeof(fp_hex), "%016" PRIx64, fp);
+            LLAMA_LOG_INFO("%s: Engram fingerprint=%s (%s, %zu bytes)\n", __func__, fp_hex, path.c_str(), total_b);
+            if (const char * want = getenv("LLAMA_DSV41_ENGRAM_HASH"); want != nullptr && *want != '\0') {
+                if (strcasecmp(want, fp_hex) != 0) {
+                    close(fd_buf);
+                    throw std::runtime_error(format("dsv41_engram_reader: Engram fingerprint mismatch (got %s, expected %s) — possible 1214/1017 file collision!", fp_hex, want));
+                }
+            }
+        }
         fd_direct = open(path.c_str(), O_RDONLY | O_DIRECT);
         use_direct = (fd_direct >= 0);
 #endif
