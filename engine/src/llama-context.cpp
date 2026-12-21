@@ -2740,9 +2740,14 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     if (inject_src) {
         inject_backend = inject_src->ev_layer_inp_written ? backend_from_dev(inject_src->layer_inp_dev_dev) : nullptr;
         if (inject_backend) {
-            // wait on the host: a device-side wait would stall our queue for the whole target batch,
-            // which trips the Metal command buffer timeout on long prompts
-            ggml_backend_event_synchronize(inject_src->ev_layer_inp_written.get());
+            if (n_tokens_all <= 16) {
+                // i418-A: GPU-side stream wait on short decode/verify batches (eliminates host stall before DSpark!)
+                ggml_backend_event_wait(inject_backend, inject_src->ev_layer_inp_written.get());
+            } else {
+                // wait on the host: a device-side wait would stall our queue for the whole target batch,
+                // which trips the Metal command buffer timeout on long prompts
+                ggml_backend_event_synchronize(inject_src->ev_layer_inp_written.get());
+            }
         } else {
             inject_src->synchronize();
         }
@@ -2788,6 +2793,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         }
     }
 
+    bool has_next_ubatch = false;
     do {
         const auto & ubatch = mctx->get_ubatch();
         for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
@@ -3047,6 +3053,11 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             embd_batch_idxs.insert(embd_batch_idxs.end(), batch_idxs.begin(), batch_idxs.end());
         }
 
+        // i418-A: Record ev_layer_inp_written right after graph compute (BEFORE logits D2H) so DSpark can overlap with logits D2H!
+        has_next_ubatch = mctx->next();
+        if (!has_next_ubatch && layer_inp_dev && ev_layer_inp_written) {
+            ggml_backend_event_record(ev_layer_inp_written.get(), layer_inp_backend);
+        }
         if (has_samplers) {
             const auto stride = n_vocab;
 
@@ -3073,11 +3084,8 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
         n_outputs_prev += n_outputs;
         n_tokens_prev  += ubatch.n_tokens;
-    } while (mctx->next());
+    } while (has_next_ubatch);
 
-    if (layer_inp_dev && ev_layer_inp_written) {
-        ggml_backend_event_record(ev_layer_inp_written.get(), layer_inp_backend);
-    }
     if (write_h_nextn) {
         ggml_backend_event_record(ev_h_nextn_written.get(), h_nextn_backend);
         ev_h_nextn_written_recorded = true;
