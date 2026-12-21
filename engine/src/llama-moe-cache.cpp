@@ -2172,11 +2172,13 @@ struct moe_cache_reader {
 struct llama_moe_cache::impl {
     // a GPU with its own budget and banks, it caches the layers assigned to it
     using requant_set_fn = bool (*)(ggml_backend_t, ggml_tensor *, const void *, size_t, int, size_t, int64_t);
+    using read_router_mailbox_fn_t = bool (*)(ggml_backend_t, const void *, const void *, int32_t *, size_t, float *);
 
     struct device {
         ggml_backend_t backend;
         ggml_backend_buffer_type_t buft;
         requant_set_fn requant_fn = nullptr;
+        read_router_mailbox_fn_t read_router_mailbox_fn = nullptr;
         size_t host_bytes = 0; // host experts of the layers it caches
         double split = 0.0;    // share of the budget
         int numa_node = -1;
@@ -3735,6 +3737,92 @@ struct llama_moe_cache::impl {
     bool          commit_weight_on     = [] { const char * v = getenv("LLAMA_MOE_COMMIT_WEIGHT"); return v && atoi(v) != 0; }();
     float         token_commit_w[16]   = { 1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1 };
     int32_t       token_commit_n       = 0;
+    // i417: Online (token_id, il) co-occurrence pre-L0 SSD->RAM prefetcher (30 MiB packed table, lazy-allocated)
+    bool cooc_prefetch_on = [] {
+        const char * v = getenv("LLAMA_MOE_COOC_PREFETCH");
+        return v == nullptr || *v == '\0' || atoi(v) != 0;
+    }();
+    static constexpr size_t COOC_BUCKETS = 65536;
+#pragma pack(push, 1)
+    struct tok_cooc_entry {
+        uint16_t e[4];
+        uint8_t  cnt[4];
+    };
+#pragma pack(pop)
+    std::vector<tok_cooc_entry> cooc_table;
+    int32_t cooc_n_layers = 0;
+    std::vector<int32_t> step_tokens_cooc;
+
+    void ensure_cooc_table() {
+        if (!cooc_prefetch_on || draft_mode || !cooc_table.empty() || layers.empty()) { return; }
+        cooc_n_layers = (int32_t) layers.size();
+        tok_cooc_entry empty_e;
+        for (int i = 0; i < 4; ++i) { empty_e.e[i] = 0xFFFFu; empty_e.cnt[i] = 0; }
+        cooc_table.assign(COOC_BUCKETS * (size_t) cooc_n_layers, empty_e);
+    }
+
+    void cooc_update(int32_t il, int64_t n_tok, int32_t n_used, const int32_t * sel_ids) {
+        if (cooc_table.empty() || il < 0 || il >= cooc_n_layers || step_tokens_cooc.empty()) { return; }
+        const int64_t nt = std::min<int64_t>(n_tok, (int64_t) step_tokens_cooc.size());
+        const int32_t ku = std::min<int32_t>(n_used, 4);
+        for (int64_t t = 0; t < nt; ++t) {
+            const uint32_t bkt = ((uint32_t) step_tokens_cooc[t]) & (COOC_BUCKETS - 1);
+            tok_cooc_entry & ent = cooc_table[(size_t) bkt * (size_t) cooc_n_layers + (size_t) il];
+            for (int32_t k = 0; k < ku; ++k) {
+                const int32_t e = sel_ids[t * n_used + k];
+                if (e < 0 || e >= 65535) { continue; }
+                const uint16_t eu = (uint16_t) e;
+                int hit = -1, min_i = 0;
+                for (int j = 0; j < 4; ++j) {
+                    if (ent.e[j] == eu) { hit = j; break; }
+                    if (ent.e[j] == 0xFFFFu) { min_i = j; break; }
+                    if (ent.cnt[j] < ent.cnt[min_i]) { min_i = j; }
+                }
+                if (hit >= 0) {
+                    if (ent.cnt[hit] == 255) {
+                        for (int j = 0; j < 4; ++j) { ent.cnt[j] >>= 1; }
+                    }
+                    ent.cnt[hit]++;
+                } else {
+                    ent.e[min_i]   = eu;
+                    ent.cnt[min_i] = 1;
+                }
+            }
+        }
+    }
+
+    void cooc_prefetch_pre_l0(int64_t n_tokens, const int32_t * tokens) {
+        if (!cooc_prefetch_on || draft_mode || tokens == nullptr || n_tokens <= 0 || n_tokens > 16) {
+            step_tokens_cooc.clear();
+            return;
+        }
+        ensure_cooc_table();
+        step_tokens_cooc.assign(tokens, tokens + n_tokens);
+        if (cooc_table.empty() || ram_admit_pending.load(std::memory_order_relaxed) >= 24) { return; }
+        int32_t queued = 0;
+        constexpr int32_t BUDGET = 8;
+        for (int32_t il = 2; il < cooc_n_layers && queued < BUDGET; ++il) {
+            const layer & l = layers[il];
+            if (l.ig < 0) { continue; }
+            group & g = groups[l.ig];
+            if (!g.ram.active()) { continue; }
+            const int32_t * slots = (const int32_t *) l.slot_map->data;
+            for (int64_t t = 0; t < n_tokens && queued < BUDGET; ++t) {
+                const uint32_t bkt = ((uint32_t) tokens[t]) & (COOC_BUCKETS - 1);
+                const tok_cooc_entry & ent = cooc_table[(size_t) bkt * (size_t) cooc_n_layers + (size_t) il];
+                for (int j = 0; j < 4 && queued < BUDGET; ++j) {
+                    if (ent.e[j] == 0xFFFFu || ent.cnt[j] < 2) { continue; }
+                    const int32_t e = (int32_t) ent.e[j];
+                    if (e >= n_expert_model) { continue; }
+                    if (slots[e] < g.n_slots) { continue; }
+                    if (g.ram.lookup(il, e) >= 0) { continue; }
+                    ram_admit_enqueue(l.ig, il, e);
+                    queued++;
+                }
+            }
+        }
+    }
+
     // i409.5/i411.5/i412.5 (Phase 2 B1/B2/B3): Per-token structural risk mask + CARE tau_mass + step skip counts
     uint8_t       token_risk_mask[16]  = {};
     int32_t       token_risk_n         = 0;
@@ -4529,6 +4617,7 @@ struct llama_moe_cache::impl {
                 d.numa_node = detect_gpu_numa_node(d.backend);
                 if (ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backends[i]))) {
                     d.requant_fn = (requant_set_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_set_tensor_requant_async");
+                    d.read_router_mailbox_fn = (read_router_mailbox_fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_try_read_router_mailbox");
                 }
             }
         }
@@ -7791,35 +7880,50 @@ struct llama_moe_cache::impl {
                                  ggml_is_contiguous(wt_t) && wt_t->type == GGML_TYPE_F32 &&
                                  ggml_nelements(wt_t) == (int64_t) ids.size();
         const size_t wt_nb = has_weights ? ggml_nbytes(wt_t) : 0;
-        const size_t need_pin = GGML_PAD(sel_nb, 64) + GGML_PAD(pred_nb, 64) + GGML_PAD(wt_nb, 64);
-        if (need_pin > d2h_pin_cap) {
-            ggml_backend_buffer_type_t hbt = ggml_backend_dev_host_buffer_type(ggml_backend_get_device(backend));
-            if (hbt != nullptr) {
-                const size_t alloc_sz = std::max<size_t>(need_pin, 65536);
-                d2h_pin_buf.reset(ggml_backend_buft_alloc_buffer(hbt, alloc_sz));
-                d2h_pin_ptr = d2h_pin_buf ? (uint8_t *) ggml_backend_buffer_get_base(d2h_pin_buf.get()) : nullptr;
-                d2h_pin_cap = d2h_pin_ptr ? alloc_sz : 0;
+        // i416.1: Try HIP-graph-safe coherent router mailbox first (zero SDMA D2H, zero KFD ioctl!)
+        bool used_mailbox = false;
+        if (!has_pred && n_tok <= 16 && devices[g.id].read_router_mailbox_fn != nullptr) {
+            if (has_weights) {
+                weights_buf.resize(ids.size());
+            }
+            used_mailbox = devices[g.id].read_router_mailbox_fn(
+                backend, sel->data, has_weights ? wt_t->data : nullptr,
+                ids.data(), ids.size(), has_weights ? weights_buf.data() : nullptr);
+        }
+        if (!used_mailbox) {
+            const size_t need_pin = GGML_PAD(sel_nb, 64) + GGML_PAD(pred_nb, 64) + GGML_PAD(wt_nb, 64);
+            if (need_pin > d2h_pin_cap) {
+                ggml_backend_buffer_type_t hbt = ggml_backend_dev_host_buffer_type(ggml_backend_get_device(backend));
+                if (hbt != nullptr) {
+                    const size_t alloc_sz = std::max<size_t>(need_pin, 65536);
+                    d2h_pin_buf.reset(ggml_backend_buft_alloc_buffer(hbt, alloc_sz));
+                    d2h_pin_ptr = d2h_pin_buf ? (uint8_t *) ggml_backend_buffer_get_base(d2h_pin_buf.get()) : nullptr;
+                    d2h_pin_cap = d2h_pin_ptr ? alloc_sz : 0;
+                }
+            }
+            uint8_t * pin_sel  = d2h_pin_ptr ? d2h_pin_ptr : nullptr;
+            uint8_t * pin_pred = pin_sel ? (pin_sel + GGML_PAD(sel_nb, 64)) : nullptr;
+            uint8_t * pin_wt   = pin_pred ? (pin_pred + GGML_PAD(pred_nb, 64)) : nullptr;
+            ggml_backend_tensor_get_async(backend, sel, pin_sel ? (void *) pin_sel : (void *) ids.data(), 0, sel_nb);
+            if (has_pred) {
+                pred_ids_buf.resize(ggml_nelements(pred_t));
+                ggml_backend_tensor_get_async(backend, pred_t, pin_pred ? (void *) pin_pred : (void *) pred_ids_buf.data(), 0, pred_nb);
+            }
+            if (has_weights) {
+                weights_buf.resize(ids.size());
+                ggml_backend_tensor_get_async(backend, wt_t, pin_wt ? (void *) pin_wt : (void *) weights_buf.data(), 0, wt_nb);
+            }
+            ggml_backend_synchronize(backend);
+            if (pin_sel) {
+                memcpy(ids.data(), pin_sel, sel_nb);
+                if (has_pred)    { memcpy(pred_ids_buf.data(), pin_pred, pred_nb); }
+                if (has_weights) { memcpy(weights_buf.data(), pin_wt, wt_nb); }
             }
         }
-        uint8_t * pin_sel  = d2h_pin_ptr ? d2h_pin_ptr : nullptr;
-        uint8_t * pin_pred = pin_sel ? (pin_sel + GGML_PAD(sel_nb, 64)) : nullptr;
-        uint8_t * pin_wt   = pin_pred ? (pin_pred + GGML_PAD(pred_nb, 64)) : nullptr;
-        ggml_backend_tensor_get_async(backend, sel, pin_sel ? (void *) pin_sel : (void *) ids.data(), 0, sel_nb);
-        if (has_pred) {
-            pred_ids_buf.resize(ggml_nelements(pred_t));
-            ggml_backend_tensor_get_async(backend, pred_t, pin_pred ? (void *) pin_pred : (void *) pred_ids_buf.data(), 0, pred_nb);
-        }
-        if (has_weights) {
-            weights_buf.resize(ids.size());
-            ggml_backend_tensor_get_async(backend, wt_t, pin_wt ? (void *) pin_wt : (void *) weights_buf.data(), 0, wt_nb);
-        }
-        ggml_backend_synchronize(backend);
-        if (pin_sel) {
-            memcpy(ids.data(), pin_sel, sel_nb);
-            if (has_pred)    { memcpy(pred_ids_buf.data(), pin_pred, pred_nb); }
-            if (has_weights) { memcpy(weights_buf.data(), pin_wt, wt_nb); }
-        }
         lap(tm.sync);
+        if (n_tok <= 16 && !draft_mode) {
+            cooc_update(il, n_tok, n_used, ids.data());
+        }
 
         if (trace != nullptr) {
             write_trace(il, n_used);
@@ -9673,6 +9777,7 @@ bool llama_moe_cache::begin_decode_step(int64_t n_tokens, int64_t n_outputs, con
         return false;
     }
     const bool tid_topo_changed = pimpl->resolve_tid_groups(n_tokens, tokens);
+    pimpl->cooc_prefetch_pre_l0(n_tokens, tokens);
     if (!pimpl->has_sg_mode()) {
         return tid_topo_changed;
     }
