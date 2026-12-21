@@ -8495,69 +8495,25 @@ struct llama_moe_cache::impl {
                     }
                 }
                 if (do_adap_k) {
-                    // i438.5: Post-Top-K Contribution-Weighted Cumulative-Mass AdaMoE (never hard-masks VRAM!)
-                    // Keeps ALL VRAM hits + protects k==0 (and k<=1 on t==0 or RISK_CRITICAL), then admits highest-mass
-                    // CPU/RAM misses until cumulative kept mass >= tau_k * m_tot and k_kept >= 4.
-                    float m_k[16];
-                    float m_tot = 0.0f;
-                    float m_kept = 0.0f;
-                    int32_t k_kept = 0;
-                    const uint8_t risk_t = (t < token_risk_n) ? token_risk_mask[t] : 0;
-                    const bool protect_k1 = (t == 0 || risk_t >= 2);
-                    const float sv_t = (t < token_commit_n) ? std::clamp(token_commit_w[t], 0.0f, 1.0f) : (t == 0 ? 1.0f : 0.5f);
-                    const float tau_k = (t == 0)
-                        ? 0.90f
-                        : std::clamp(0.86f - 0.08f * (1.0f - sv_t) + (risk_t >= 2 ? 0.04f : 0.0f), 0.78f, 0.92f);
-                    const int32_t k_min = 4;
-                    const int32_t n_u = std::min<int32_t>(n_used, 16);
-                    for (int32_t k = 0; k < n_u; ++k) {
+                    // i317: VRAM-Density + Step-Confidence Expert Pruning on middle layers 6..33
+                    // Only prunes rank 4..5 CPU/SSD misses when step is high-confidence (route_profile == 1) AND VRAM already holds >= 4/6 experts
+                    int32_t n_vram = 0;
+                    for (int32_t k = 0; k < n_used; ++k) {
                         const int32_t e = ids[t*n_used + k];
-                        if (e < 0 || e >= n_expert_model) { m_k[k] = 0.0f; continue; }
-                        m_k[k] = std::max(0.0f, weights_buf[t*n_used + k]) * expert_contrib_scale(e);
-                        m_tot += m_k[k];
+                        if (e >= 0 && e < n_expert_model && slots[e] < g.n_slots) { ++n_vram; }
+                    }
+                    const bool prune_tail = (route_profile == 1) && (n_vram >= 4);
+                    for (int32_t k = 0; k < n_used; ++k) {
+                        const int32_t e = ids[t*n_used + k];
+                        if (e < 0 || e >= n_expert_model) { continue; }
                         const bool in_vram = (slots[e] < g.n_slots);
-                        if (in_vram || k == 0 || (protect_k1 && k == 1)) {
+                        if (in_vram || !prune_tail || k < 4) {
                             adap_k_kept[(size_t) t*n_used + k] = 1;
-                            m_kept += m_k[k];
-                            k_kept++;
                             if (!in_vram) {
                                 adap_k_keep_cpu[e] = 1;
                             }
-                        }
-                    }
-                    while ((m_kept < tau_k * m_tot || k_kept < k_min) && k_kept < n_u) {
-                        int32_t best_k = -1;
-                        float best_m = -1.0f;
-                        for (int32_t k = 0; k < n_u; ++k) {
-                            if (adap_k_kept[(size_t) t*n_used + k] != 0) { continue; }
-                            const int32_t e = ids[t*n_used + k];
-                            if (e < 0 || e >= n_expert_model) { continue; }
-                            if (m_k[k] > best_m) {
-                                best_m = m_k[k];
-                                best_k = k;
-                            }
-                        }
-                        if (best_k < 0) { break; }
-                        const int32_t e = ids[t*n_used + best_k];
-                        adap_k_kept[(size_t) t*n_used + best_k] = 1;
-                        adap_k_keep_cpu[e] = 1;
-                        m_kept += m_k[best_k];
-                        k_kept++;
-                    }
-                    for (int32_t k = 0; k < n_u; ++k) {
-                        if (adap_k_kept[(size_t) t*n_used + k] == 0) {
+                        } else {
                             adap_k_pruned_slots++;
-                        }
-                    }
-                }
-            }
-            // i438.5: 2nd-pass batch-coalesced free reuse across B<=16: any miss e kept for ANY token is free for all tokens
-            if (do_adap_k) {
-                for (int64_t t = 0; t < n_tok; ++t) {
-                    for (int32_t k = 0; k < n_used; ++k) {
-                        const int32_t e = ids[t*n_used + k];
-                        if (e >= 0 && e < n_expert_model && adap_k_keep_cpu[e] != 0) {
-                            adap_k_kept[(size_t) t*n_used + k] = 1;
                         }
                     }
                 }
@@ -8664,10 +8620,7 @@ struct llama_moe_cache::impl {
                 const bool by_ssd_tail = !protected_e && is_ssd_miss &&
                                          min_rank[f.expert] >= eff_ssd_min_rank &&
                                          (use_b1_b2 ? true : (!has_weights || max_rel_w[f.expert] < ssd_mass_tau));
-                // i438.5: AdaMoE already protects k==0 (and k<=1 on t==0/RISK_CRITICAL) + tau_k=0.90 on t==0,
-                // so allow by_adap_k to drop low-weight k>=2 tail misses even if b1_protected marked all 8 experts of t==0.
-                const bool by_adap_k = do_adap_k && !adap_k_keep_cpu[f.expert] &&
-                                       (!protected_e || min_rank[f.expert] >= 2);
+                const bool by_adap_k = !protected_e && do_adap_k && !adap_k_keep_cpu[f.expert];
                 const bool by_dyn_sg = !protected_e && do_dyn_sg && min_rank[f.expert] > 0;
                 if (by_rank || by_wt || by_ssd_tail || by_adap_k || by_dyn_sg) {
                     skip_mark[f.expert] = 1;
@@ -8811,7 +8764,7 @@ struct llama_moe_cache::impl {
                             s_kept += w;
                         }
                     }
-                    const float factor = (s_kept > 1e-6f) ? std::min(s_all / s_kept, 1.35f) : 1.0f;
+                    const float factor = (s_kept > 1e-6f) ? std::min(s_all / s_kept, 2.0f) : 1.0f;
                     for (int32_t k = 0; k < n_used && k < rd_n_used; ++k) {
                         const int32_t e = ids[t*n_used + k];
                         const bool is_kept = (e >= 0 && e < n_expert_model) &&

@@ -283,7 +283,7 @@ else
     export LLAMA_MOE_SSD_SKIP_MIN_RANK="${LLAMA_MOE_SSD_SKIP_MIN_RANK:-2}"
     export LLAMA_MOE_SSD_MASS_TAU="${LLAMA_MOE_SSD_MASS_TAU:-1.01}"
     export LLAMA_MOE_SSD_ANCHOR_LAYERS="${LLAMA_MOE_SSD_ANCHOR_LAYERS:-0,1,-2,-1}"
-    export LLAMA_MOE_ADAP_K_ENABLE="${LLAMA_MOE_ADAP_K_ENABLE:-1}"
+    export LLAMA_MOE_ADAP_K_ENABLE="${LLAMA_MOE_ADAP_K_ENABLE:-0}"
     export LLAMA_DEER_ENABLE="${LLAMA_DEER_ENABLE:-1}"
     # Model-gated inside server-context.cpp (only active on deepseek41 architecture; opt-in, 0 by default)
     export LLAMA_SINK_REJECT="${LLAMA_SINK_REJECT:-0}"
