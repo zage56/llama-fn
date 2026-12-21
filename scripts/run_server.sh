@@ -192,16 +192,11 @@ export LLAMA_MOE_CACHE_LOOKAHEAD="${LLAMA_MOE_CACHE_LOOKAHEAD:-0}"
 export LLAMA_MOE_ASYNC_POPULATE="${LLAMA_MOE_ASYNC_POPULATE:-1}"
 
 # Lossless DSpark + SAM-Decoding + AdapMoE + Live E[tok]/ms Draft Gate
-# i421: Under LLAMA_VRAM_DYNAMIC=1, give DSpark 2200 MiB VRAM + lossless draft-only route bias (0.15)
-# and drop CPU share (0.98 -> 0.15) to cut non_sched ~15ms -> ~5ms and stop fighting target cpu_moe.
-if [[ "${LLAMA_VRAM_DYNAMIC}" == "1" ]]; then
-    export LLAMA_DSPARK_MOE_CACHE_MIB="${LLAMA_DSPARK_MOE_CACHE_MIB:-2200}"
-    export LLAMA_DSPARK_MOE_CACHE_CPU_SHARE="${LLAMA_DSPARK_MOE_CACHE_CPU_SHARE:-0.15}"
-    export LLAMA_DSPARK_ROUTE_BIAS="${LLAMA_DSPARK_ROUTE_BIAS:-0.15}"
-else
-    export LLAMA_DSPARK_MOE_CACHE_MIB="${LLAMA_DSPARK_MOE_CACHE_MIB:-1200}"
-    export LLAMA_DSPARK_MOE_CACHE_CPU_SHARE="${LLAMA_DSPARK_MOE_CACHE_CPU_SHARE:-0.98}"
-fi
+# i421.1: Keep full target MOE_CACHE_MIB (17000 MiB) by holding DSpark at 1200 MiB / cpu_share=0.98 / route_bias=0,
+# while keeping unblocked GateCost floors (MIN_DC=3.0, MIN_THR=0.16, NO_FAST_SPLIT=0) for warm Tier-2/Tideway.
+export LLAMA_DSPARK_MOE_CACHE_MIB="${LLAMA_DSPARK_MOE_CACHE_MIB:-1200}"
+export LLAMA_DSPARK_MOE_CACHE_CPU_SHARE="${LLAMA_DSPARK_MOE_CACHE_CPU_SHARE:-0.98}"
+export LLAMA_DSPARK_ROUTE_BIAS="${LLAMA_DSPARK_ROUTE_BIAS:-0}"
 export LLAMA_SPEC_CONF_SKIP_TIER3="${LLAMA_SPEC_CONF_SKIP_TIER3:-1}"
 export LLAMA_SPEC_CONF_MIN_L="${LLAMA_SPEC_CONF_MIN_L:-6}"
 export LLAMA_SPEC_NGRAM_CACHE_NDRAFT="${LLAMA_SPEC_NGRAM_CACHE_NDRAFT:-15}"
