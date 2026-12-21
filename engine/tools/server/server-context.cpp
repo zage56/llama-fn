@@ -5182,6 +5182,48 @@ private:
                             }
                         }
 
+                        // i419.2: Persistent NVMe CED Prefix Store (LLAMA_CED_CACHE_DIR) — restores 2048-aligned DSV4 kv_raw+kv_csa+kv_hca+states after checkpoint/reuse logic!
+                        {
+                            const char * ced_dir = getenv("LLAMA_CED_CACHE_DIR");
+                            if (ced_dir != nullptr && *ced_dir != '\0' && !slot.task->tokens.has_mtmd &&
+                                slot.task->tokens.size() > 2048) {
+                                const auto & ptoks = slot.task->tokens.get_text_tokens();
+                                const size_t n_chunk = ((ptoks.size() - 1) / 2048) * 2048;
+                                if (n_chunk >= 2048 && n_past < (int) n_chunk) {
+                                    uint64_t h1 = 14695981039346656037ULL ^ (uint64_t) llama_vocab_n_tokens(vocab);
+                                    uint64_t h2 = 0x9e3779b97f4a7c15ULL ^ (uint64_t) n_chunk;
+                                    for (size_t i = 0; i < n_chunk; ++i) {
+                                        const uint64_t x = (uint64_t) (uint32_t) ptoks[i];
+                                        h1 = (h1 ^ x) * 1099511628211ULL;
+                                        h2 = (h2 ^ (x + 0x9e3779b97f4a7c15ULL + (h2 << 6) + (h2 >> 2)));
+                                    }
+                                    char fname[64];
+                                    snprintf(fname, sizeof(fname), "%016llx%016llx_%zu.dsv4ced",
+                                             (unsigned long long) h1, (unsigned long long) h2, n_chunk);
+                                    std::string cpath = std::string(ced_dir) + "/" + fname;
+                                    if (std::filesystem::exists(cpath)) {
+                                        const int64_t t_ced0 = ggml_time_us();
+                                        slot.mem.seq_rm(slot.id, -1, -1);
+                                        size_t n_loaded = 0;
+                                        llama_tokens loaded(n_chunk);
+                                        const size_t nread = llama_state_seq_load_file(ctx_tgt, cpath.c_str(), slot.id, loaded.data(), loaded.size(), &n_loaded);
+                                        if (nread != 0 && n_loaded == n_chunk && std::equal(loaded.begin(), loaded.end(), ptoks.begin())) {
+                                            slot.prompt.clear();
+                                            for (llama_token tk : loaded) {
+                                                slot.prompt.tokens.push_back(tk);
+                                            }
+                                            n_past = (int) n_chunk;
+                                            SLT_INF(slot, "i419.2 CED NVMe prefix HIT: restored %zu tokens in %.1f ms (%s)\n",
+                                                    n_chunk, (ggml_time_us() - t_ced0) * 1e-3, fname);
+                                        } else {
+                                            SLT_WRN(slot, "i419.2 CED NVMe prefix load mismatch (nread=%zu n_loaded=%zu want=%zu %s)\n",
+                                                    nread, n_loaded, n_chunk, fname);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
                         // [TAG_PROMPT_LOGITS]
                         if (n_past == slot.task->n_tokens() && n_past > 0) {
                             SLT_WRN(slot, "need to evaluate at least 1 token for each active slot (n_past = %d, task.n_tokens() = %d)\n", n_past, slot.task->n_tokens());
@@ -6504,6 +6546,41 @@ private:
             if (slot.state == SLOT_STATE_PROCESSING_PROMPT || slot.state == SLOT_STATE_DONE_PROMPT) {
                 if (slot.task->params.stream && slot.task->params.return_progress) {
                     send_partial_response(slot, {}, true);
+                }
+                // i419.2: Save 2048-aligned DSV4 CED prefix state to NVMe right after final full chunk completes
+                if (slot.state == SLOT_STATE_PROCESSING_PROMPT && !slot.task->tokens.has_mtmd &&
+                    slot.task->tokens.size() > 2048) {
+                    const char * ced_dir = getenv("LLAMA_CED_CACHE_DIR");
+                    const size_t n_chunk = ((slot.task->tokens.size() - 1) / 2048) * 2048;
+                    if (ced_dir != nullptr && *ced_dir != '\0' && n_chunk >= 2048 &&
+                        slot.prompt.tokens.size() == n_chunk) {
+                        const auto & ptoks = slot.prompt.tokens.get_text_tokens();
+                        uint64_t h1 = 14695981039346656037ULL ^ (uint64_t) llama_vocab_n_tokens(vocab);
+                        uint64_t h2 = 0x9e3779b97f4a7c15ULL ^ (uint64_t) n_chunk;
+                        for (size_t i = 0; i < n_chunk; ++i) {
+                            const uint64_t x = (uint64_t) (uint32_t) ptoks[i];
+                            h1 = (h1 ^ x) * 1099511628211ULL;
+                            h2 = (h2 ^ (x + 0x9e3779b97f4a7c15ULL + (h2 << 6) + (h2 >> 2)));
+                        }
+                        char fname[64];
+                        snprintf(fname, sizeof(fname), "%016llx%016llx_%zu.dsv4ced",
+                                 (unsigned long long) h1, (unsigned long long) h2, n_chunk);
+                        std::filesystem::create_directories(ced_dir);
+                        std::string cpath = std::string(ced_dir) + "/" + fname;
+                        if (!std::filesystem::exists(cpath)) {
+                            std::string tpath = cpath + ".tmp";
+                            const int64_t t_ced0 = ggml_time_us();
+                            const size_t nw = llama_state_seq_save_file(ctx_tgt, tpath.c_str(), slot.id, ptoks.data(), n_chunk);
+                            if (nw > 0) {
+                                std::error_code ec;
+                                std::filesystem::rename(tpath, cpath, ec);
+                                if (!ec) {
+                                    SLT_INF(slot, "i419.2 CED NVMe prefix SAVED: %zu tokens (%.1f MiB) in %.1f ms (%s)\n",
+                                            n_chunk, nw / 1048576.0, (ggml_time_us() - t_ced0) * 1e-3, fname);
+                                }
+                            }
+                        }
+                    }
                 }
             }
 
