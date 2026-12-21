@@ -434,8 +434,8 @@ private:
     ggml_backend_sched_ptr sched;
 
     // Lazy per-bucket schedulers for small decode/verify batches (n_tokens = 1..16) + alt-1 (17) + 2 draft_mode buckets (18, 19)
-    // so 1 <-> B<=16 chained DSpark verify <-> self-draft transitions never touch the -ub 2048 PP scheduler (i405).
-    static constexpr size_t N_SCHED_SMALL = 20;
+    // + 15 dedicated tree buckets (20..34 for tree B = 2..16, i444) so linear <-> tree transitions never collide or reset HIP graphs.
+    static constexpr size_t N_SCHED_SMALL = 35;
     std::array<ggml_backend_sched_ptr, N_SCHED_SMALL> sched_small;
     std::array<bool, N_SCHED_SMALL> sched_small_active = {};
     ggml_backend_sched_t sched_cur = nullptr;

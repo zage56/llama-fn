@@ -953,6 +953,21 @@ static llama_kv_cache_dsv4_context::comp_plan dsv4_build_tree_comp_plan(
             plan.state_write_pos.push_back((int32_t) (ubatch.pos[u] - 1));
         }
 
+        // i444 (100% lossless): Pad tree CSA scratch inputs to fixed size B so dsv4_can_reuse_comp_input()
+        // and HIP graph capture/replay stay 100% stable across odd_nodes.size() parity/depth shifts.
+        // Dummy writes land at cache_off + (kv_size - 1) and are strictly masked out by tree_comp_vis.
+        if ((uint64_t) n_comp_hist + n_scratch < kv_size && n_scratch < B) {
+            const int32_t dummy_r0 = plan.state_read_idxs[0];
+            const int32_t dummy_r1 = plan.state_read_idxs[1];
+            const int64_t dummy_w  = cache_off + (int64_t) (kv_size - 1);
+            for (uint32_t k = n_scratch; k < B; ++k) {
+                plan.state_read_idxs.push_back(dummy_r0);
+                plan.state_read_idxs.push_back(dummy_r1);
+                plan.state_write_idxs.push_back(dummy_w);
+                plan.state_write_pos.push_back(0);
+            }
+        }
+
         for (uint32_t i = 0; i < B; ++i) {
             uint16_t vis = 0;
             for (uint32_t k = 0; k < n_scratch; ++k) {
