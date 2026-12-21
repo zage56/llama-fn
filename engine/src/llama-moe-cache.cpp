@@ -7881,14 +7881,25 @@ struct llama_moe_cache::impl {
                                  ggml_is_contiguous(wt_t) && wt_t->type == GGML_TYPE_F32 &&
                                  ggml_nelements(wt_t) == (int64_t) ids.size();
         const size_t wt_nb = has_weights ? ggml_nbytes(wt_t) : 0;
-        // i416.1: Try HIP-graph-safe coherent router mailbox first (zero SDMA D2H, zero KFD ioctl!)
+        // i416.1 + i420: Try HIP-graph-safe coherent router mailbox first (zero SDMA D2H, zero KFD ioctl!)
+        // Unwrap RESHAPE/CONT/VIEW so n_tok > 1 (where selected_experts is ggml_cont'd) matches argsort->data published by topk_moe_cuda.
         bool used_mailbox = false;
         if (!has_pred && n_tok <= 16 && devices[g.id].read_router_mailbox_fn != nullptr) {
             if (has_weights) {
                 weights_buf.resize(ids.size());
             }
+            const ggml_tensor * sel_raw = sel;
+            while (sel_raw != nullptr && sel_raw->src[0] != nullptr &&
+                   (sel_raw->op == GGML_OP_RESHAPE || sel_raw->op == GGML_OP_CONT || sel_raw->op == GGML_OP_VIEW)) {
+                sel_raw = sel_raw->src[0];
+            }
+            const ggml_tensor * wt_raw = has_weights ? wt_t : nullptr;
+            while (wt_raw != nullptr && wt_raw->src[0] != nullptr &&
+                   (wt_raw->op == GGML_OP_RESHAPE || wt_raw->op == GGML_OP_CONT || wt_raw->op == GGML_OP_VIEW)) {
+                wt_raw = wt_raw->src[0];
+            }
             used_mailbox = devices[g.id].read_router_mailbox_fn(
-                backend, sel->data, has_weights ? wt_t->data : nullptr,
+                backend, sel_raw ? sel_raw->data : sel->data, wt_raw ? wt_raw->data : nullptr,
                 ids.data(), ids.size(), has_weights ? weights_buf.data() : nullptr);
         }
         if (!used_mailbox) {
