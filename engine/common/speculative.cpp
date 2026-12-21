@@ -2728,16 +2728,11 @@ public:
                         ? (float) calib.prob(d, rows[d].conf_main)
                         : rows[d].conf_main;
                 }
-                const float min_conf_02  = std::min({ cal_main[0], cal_main[1], cal_main[2] });
-                const float prod_conf_04 = cal_main[0] * cal_main[1] * cal_main[2] *
-                                           cal_main[3] * cal_main[4];
-                const bool regime_a = min_conf_02 >= 0.80f && prod_conf_04 >= 0.42f;
-
-                if (regime_a) {
-                    force_pass2_regime_a = true;
-                    tree_linear_mode[seq_id] = true;
-                } else {
-                    // Regime B (i430): uncertain early/mid slot -> best-first multi-fork B <= 16 tree + free SAM branch-4 graft
+                // i437: Unified 2-Pass Depth-10 Tree-of-Blocks + Multi-Depth SAM Graft within B <= 16 (100% lossless)
+                // Always build the Pass-1 multi-fork tree (main[0..4] + fork0/1/2), attach SAM up to depth 10 (0.0 ms),
+                // and when main[4] survival weight >= 0.15f (and SAM didn't already extend main[4]), run Pass-2 [main[4], M, M, M, M]
+                // to extend main[5..9] (depth 6..10) so the global best-first heap allocates 15 slots across depth-10 spine + forks!
+                {
                     struct tree_cand {
                         int8_t      id;
                         int8_t      parent;
@@ -2749,7 +2744,7 @@ public:
                         int8_t      children[3];
                     };
 
-                    std::array<tree_cand, 22> nodes{};
+                    std::array<tree_cand, 32> nodes{};
                     for (auto & nd : nodes) {
                         nd.id = -1; nd.parent = -1; nd.tok = LLAMA_TOKEN_NULL;
                         nd.children[0] = -1; nd.children[1] = -1; nd.children[2] = -1;
@@ -2821,8 +2816,9 @@ public:
                         }
                     };
 
-                    // i430 + i430.1: Graft SAM (min_match >= 3) as free branch 4 (ids 17..21) into Regime B tree (0.0 ms extra DSpark compute)
+                    // i430 + i430.1 + i437: Graft SAM (min_match >= 3, max_draft = 10) as free branch 4 (ids 17..26) into tree (0.0 ms)
                     int8_t sam_root_nid = -1;
+                    bool sam_extended_main4 = false;
                     if (ext_sams != nullptr && (size_t) seq_id < ext_sams->size() &&
                         dp.prompt != nullptr && dp.id_last != LLAMA_TOKEN_NULL && dp.prompt->size() + 1 >= 3) {
                         std::array<llama_token, 64> sam_tail;
@@ -2833,24 +2829,23 @@ public:
                         std::vector<llama_token> sam_branch;
                         int32_t sam_match_len = 0;
                         if (dsv41_sam_query_branch(&(*ext_sams)[seq_id], sam_tail.data(), tail_n,
-                                /*max_draft=*/ 5, /*min_match=*/ 3, ext_vocab_tgt, sam_match_len, sam_branch) &&
+                                /*max_draft=*/ 10, /*min_match=*/ 3, ext_vocab_tgt, sam_match_len, sam_branch) &&
                             !sam_branch.empty()) {
-                            // Walk against main[0..4] to find first divergence (ensuring unique sibling tokens)
+                            // Walk against main[0..4] to find first divergence (or m == 5 continuation off main[4]!)
                             int32_t m = 0;
                             while (m < (int32_t) sam_branch.size() && m < 5 && sam_branch[m] == nodes[m].tok) {
                                 m++;
                             }
                             if (m < (int32_t) sam_branch.size()) {
                                 const int8_t attach_pid = (m == 0) ? (int8_t) -1 : (int8_t) (m - 1);
-                                // Avoid duplicating fork0/1/2 root tokens at attach_pid
                                 bool dup_sib = false;
                                 if (attach_pid == -1 && sam_branch[0] == nodes[5].tok) { dup_sib = true; }
                                 if (attach_pid == 0  && sam_branch[1] == nodes[10].tok) { dup_sib = true; }
                                 if (attach_pid == 1  && sam_branch[2] == nodes[14].tok) { dup_sib = true; }
                                 if (!dup_sib) {
-                                    const float w0 = std::clamp(0.28f + 0.12f * (float) (sam_match_len - 3), 0.28f, 0.85f);
+                                    const float w0 = std::clamp(0.32f + 0.12f * (float) (sam_match_len - 3), 0.32f, 0.88f);
                                     float cur_w = (attach_pid < 0) ? w0 : (nodes[attach_pid].weight * w0);
-                                    const int32_t n_add = std::min<int32_t>(5, (int32_t) sam_branch.size() - m);
+                                    const int32_t n_add = std::min<int32_t>(10, (int32_t) sam_branch.size() - m);
                                     for (int32_t j = 0; j < n_add; ++j) {
                                         const int8_t nid = (int8_t) (17 + j);
                                         const int8_t pid = (j == 0) ? attach_pid : (int8_t) (17 + j - 1);
@@ -2870,24 +2865,75 @@ public:
                                         sam_root_nid = 17;
                                     } else {
                                         nodes[attach_pid].children[2] = 17;
+                                        if (attach_pid == 4) { sam_extended_main4 = true; }
                                     }
                                 }
                             }
                         }
                     }
 
-                    // i318/i354/i422/i430/i436: Calibrated marginal-EV best-first B <= 16 speculative tree (up to 15 draft nodes + 1 anchor)
+                    // i437: Conditional Pass-2 Depth-10 Tree Extension (nodes 27..31, children of main[4])
+                    const auto is_valid_tok = [&](llama_token tok) {
+                        return tok >= 0 && tok < n_vocab_dft && !llama_vocab_is_eog(vocab_dft, tok);
+                    };
+                    if (two_pass_enabled && !sam_extended_main4 && nodes[4].weight >= 0.15f &&
+                        is_valid_tok(nodes[4].tok) && n_draft_req_vec[seq_id] > 5) {
+                        const int32_t p2_pos0 = (int32_t) dp.pos0 + 5;
+                        const int32_t rem_ctx = (int32_t) std::min<uint64_t>(5,
+                            llama_n_ctx_seq(ctx_dft) > (uint64_t) p2_pos0 ? (llama_n_ctx_seq(ctx_dft) - (uint64_t) p2_pos0) : 0);
+                        const int32_t p2_len = std::clamp<int32_t>(std::min<int32_t>(n_draft_req_vec[seq_id] - 5, rem_ctx), 0, 5);
+                        if (p2_len > 0) {
+                            batch.clear();
+                            batch.add(nodes[4].tok, p2_pos0 + 0, seq_id, true);
+                            for (int32_t j = 1; j < p2_len; ++j) {
+                                batch.add(mask_token_id, p2_pos0 + j, seq_id, true);
+                            }
+                            llama_dspark_set_tree_pass(false);
+                            const int ret_p2 = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+                            llama_dspark_set_tree_pass(true);
+                            if (ret_p2 == 0) {
+                                const float * conf2 = llama_get_embeddings_nextn(ctx_dft);
+                                auto * smpl_p2 = smpls[seq_id].get();
+                                float pw = nodes[4].weight;
+                                bool attached = false;
+                                for (int32_t j = 0; j < p2_len; ++j) {
+                                    const llama_token tok2 = common_sampler_sample(smpl_p2, ctx_dft, j);
+                                    if (!is_valid_tok(tok2)) { break; }
+                                    const float raw_c2 = (conf2 != nullptr) ? std::clamp(conf2[(size_t) j * n_embd_dec], 0.0f, 1.0f) : 0.5f;
+                                    const float cal_c2 = (dspark_gate && calib.obs >= 32)
+                                        ? (float) calib.prob(5 + j, raw_c2)
+                                        : raw_c2;
+                                    pw *= cal_c2;
+                                    const int8_t nid = (int8_t) (27 + j);
+                                    const int8_t pid = (j == 0) ? (int8_t) 4 : (int8_t) (27 + j - 1);
+                                    nodes[nid] = {
+                                        /* .id       = */ nid,
+                                        /* .parent   = */ pid,
+                                        /* .depth    = */ (int8_t) (6 + j),
+                                        /* .branch   = */ 0,
+                                        /* .tok      = */ tok2,
+                                        /* .conf     = */ cal_c2,
+                                        /* .weight   = */ pw,
+                                        /* .children = */ { (j + 1 < p2_len) ? (int8_t) (nid + 1) : (int8_t) -1, (int8_t) -1, (int8_t) -1 },
+                                    };
+                                    if (!attached) {
+                                        nodes[4].children[0] = 27;
+                                        attached = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // i318/i354/i422/i430/i436/i437: Calibrated marginal-EV best-first B <= 16 speculative tree (up to 15 draft nodes + 1 anchor)
                     const int32_t max_nodes = std::min<int32_t>(15, n_draft_req_vec[seq_id]);
                     const float tree_min_w = dspark_gate ? std::clamp((float) g_thr * 0.60f, 0.08f, 0.15f) : 0.10f;
                     std::priority_queue<heap_item> pq;
                     std::vector<int8_t> selected;
                     selected.reserve((size_t) std::max<int32_t>(0, max_nodes));
 
-                    const auto is_valid_tok = [&](llama_token tok) {
-                        return tok >= 0 && tok < n_vocab_dft && !llama_vocab_is_eog(vocab_dft, tok);
-                    };
                     const auto push_node = [&](int8_t nid) {
-                        if (nid < 0 || nid >= 22) {
+                        if (nid < 0 || nid >= 32) {
                             return;
                         }
                         const auto & nd = nodes[nid];
@@ -2937,7 +2983,7 @@ public:
                         return nodes[a].branch < nodes[b].branch;
                     });
 
-                    std::array<int8_t, 22> batch_idx_of_node;
+                    std::array<int8_t, 32> batch_idx_of_node;
                     batch_idx_of_node.fill(-1);
                     for (size_t k = 0; k < selected.size(); ++k) {
                         batch_idx_of_node[selected[k]] = (int8_t) (k + 1);
