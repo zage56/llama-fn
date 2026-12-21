@@ -1493,16 +1493,11 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
     ggml_tensor * engram_dep = ggml_view_1d(ctx0, inp, 1, 0);
     std::vector<ggml_tensor *> engram_all_rows;
 
-    // i370.1 (KTransformers 1-Layer Async CPU-GPU Expert Deferral): single-add fold of CPU-reduced [n_embd, n_tok]
-    ggml_tensor * prev_cpu_sum = nullptr;
-    auto fold_deferred_cpu_2d = [&](ggml_tensor * x_cur) -> ggml_tensor * {
-        if (prev_cpu_sum == nullptr) {
-            return x_cur;
-        }
-        ggml_tensor * out = ggml_add(ctx0, x_cur, prev_cpu_sum);
-        prev_cpu_sum = nullptr;
-        return out;
-    };
+    // i370.1 + i432.5 (mHC-exact 1-Layer Async CPU-GPU Expert Deferral):
+    // Track both cpu_moe(il-1) [n_embd, n_tok] and its exact ffn_mix.post(il-1) [hc, n_tok]
+    // so deferred cpu_moe is projected into all 4 mHC streams with exact post-mix weights.
+    ggml_tensor * prev_cpu_sum  = nullptr;
+    ggml_tensor * prev_cpu_post = nullptr;
 
     for (int il = 0; il < n_layer; ++il) {
         const auto & layer = model.layers[il];
@@ -1700,15 +1695,25 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
         }
 
         cur = ggml_add(ctx0, moe_out, ffn_shexp);
-        cur = fold_deferred_cpu_2d(cur);
         cb(cur, "ffn_out", il);
 
         inpL = build_hc_post(cur, residual, ffn_mix.post, ffn_mix.comb, il);
+        if (prev_cpu_sum != nullptr && prev_cpu_post != nullptr) {
+            // i432.5: Project deferred cpu_moe(il-1) into the 4-stream mHC residual using ffn_mix.post(il-1)
+            ggml_tensor * def_rep = ggml_repeat_4d(ctx0,
+                ggml_reshape_3d(ctx0, prev_cpu_sum, n_embd, 1, n_tokens), n_embd, hc, n_tokens, 1);
+            ggml_tensor * def_4s = ggml_mul(ctx0, def_rep,
+                ggml_reshape_3d(ctx0, prev_cpu_post, 1, hc, n_tokens));
+            inpL = ggml_add(ctx0, inpL, def_4s);
+            prev_cpu_sum  = nullptr;
+            prev_cpu_post = nullptr;
+        }
         if (moe_cache != nullptr) {
             ggml_tensor * def_sum = nullptr;
             ggml_tensor * def_w   = nullptr;
             if (moe_cache->take_deferred_cpu_info(def_sum, def_w)) {
-                prev_cpu_sum = def_sum;
+                prev_cpu_sum  = def_sum;
+                prev_cpu_post = ffn_mix.post;
             }
         }
         inpL = build_cvec(inpL, il);

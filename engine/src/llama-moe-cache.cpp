@@ -10791,6 +10791,10 @@ bool llama_moe_cache::defer_cpu_layer(int32_t il, int64_t n_tokens) const {
     if (n_tokens > 16 || il < 3 || il > 36 || il >= (int32_t) p.layers.size()) {
         return false;
     }
+    // i432.5: mode 3 defers only middle non-anchor layers [10..33] to preserve early/late accuracy
+    if (p.defer_cpu_mode == 3 && (il < 10 || il > 33)) {
+        return false;
+    }
     if (il < (int32_t) p.ssd_anchor_mask.size() && p.ssd_anchor_mask[il] != 0) {
         return false;
     }
