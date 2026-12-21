@@ -283,10 +283,13 @@ struct moe_cache_lru {
             if (tot == 0) {
                 continue;
             }
-            // i424: Miss-cost pressure utility — pull VRAM slots toward thrashing high-miss layers instead of rich-get-richer hit_rate^5
+            // i424 + i441: Edge-weighted miss-cost pressure utility — synchronous unprunable edge layers
+            // (il < 6 or il >= n_layers - 6) get 2.5x priority for VRAM slots over async/prunable middle layers.
+            const int32_t n_lay = (int32_t) floor_layer.size();
+            const double edge_w = (n_lay >= 16 && (il < 6 || il >= n_lay - 6)) ? 2.5 : 1.0;
             const double miss_pressure = ((double) miss_cnt[il] + 0.5 * (double) weak_hit_cnt[il]) / (double) tot;
             const double marginal_hit  = (double) weak_hit_cnt[il] / (double) std::max<int32_t>(1, n_res_layer[il]);
-            const double u             = (miss_pressure + 0.02 * marginal_hit) * (double) layer_rate_w[il];
+            const double u             = (miss_pressure + 0.02 * marginal_hit) * (double) layer_rate_w[il] * edge_w;
             util[il] = u;
             util_sum += u;
             active.push_back(il);
@@ -319,7 +322,7 @@ struct moe_cache_lru {
                     if (hi == lo || util[hi] <= util[lo] * 1.02) {
                         break;
                     }
-                    const int32_t delta = std::min<int32_t>(4, std::min(max_layer[hi] - target_layer[hi], target_layer[lo] - adap_min_slots));
+                    const int32_t delta = std::min<int32_t>(8, std::min(max_layer[hi] - target_layer[hi], target_layer[lo] - adap_min_slots));
                     if (delta > 0) {
                         target_layer[hi] += delta;
                         target_layer[lo] -= delta;
@@ -11056,8 +11059,11 @@ bool llama_moe_cache::defer_cpu_layer(int32_t il, int64_t n_tokens) const {
     if (n_tokens > 16 || il < 3 || il > 36 || il >= (int32_t) p.layers.size()) {
         return false;
     }
-    // i432.5: mode 3 defers only middle non-anchor layers [10..33] to preserve early/late accuracy
+    // i432.5 + i441.5: mode 3 defers [10..33], mode 4 defers [6..35] (all non-anchor middle layers)
     if (p.defer_cpu_mode == 3 && (il < 10 || il > 33)) {
+        return false;
+    }
+    if (p.defer_cpu_mode == 4 && (il < 6 || il > 35)) {
         return false;
     }
     if (il < (int32_t) p.ssd_anchor_mask.size() && p.ssd_anchor_mask[il] != 0) {
