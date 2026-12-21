@@ -2530,7 +2530,9 @@ struct llama_moe_cache::impl {
                             ggml_backend_event_synchronize(sp->slots[j.slot_idx].event);
                         }
                         for (int p = 0; p < j.n_projs; ++p) {
-                            std::memcpy(j.projs[p].dst_ram, sp->slots[j.slot_idx].data + j.projs[p].src_off, j.projs[p].nbytes);
+                            if (j.projs[p].nbytes > 0) {
+                                std::memcpy(j.projs[p].dst_ram, sp->slots[j.slot_idx].data + j.projs[p].src_off, j.projs[p].nbytes);
+                            }
                         }
                         if (j.inflight_flag != nullptr) {
                             j.inflight_flag->store(0, std::memory_order_release);
@@ -2557,7 +2559,8 @@ struct llama_moe_cache::impl {
             void submit_slot(ggml_backend_t dev_backend, int slot_idx, int n_projs,
                     ggml_tensor * const * vram_banks, int32_t vram_slot,
                     uint8_t * const * dst_ram_ptrs, const size_t * nbytes_arr,
-                    std::atomic<uint8_t> * inflight_flag) {
+                    std::atomic<uint8_t> * inflight_flag,
+                    const ram_promo_ring * h2d_ring = nullptr) {
                 st->slots[slot_idx].busy.store(true, std::memory_order_relaxed);
                 job j;
                 j.slot_idx      = (size_t) slot_idx;
@@ -2566,10 +2569,17 @@ struct llama_moe_cache::impl {
                 size_t off = 0;
                 for (int p = 0; p < n_projs; ++p) {
                     const size_t sz = nbytes_arr[p];
-                    ggml_backend_tensor_get_async(dev_backend, vram_banks[p], st->slots[slot_idx].data + off,
-                        (size_t) vram_slot * vram_banks[p]->nb[2], sz);
-                    j.projs[p] = { dst_ram_ptrs[p], off, sz };
-                    off += sz;
+                    // i415.1: Direct zero-copy D2H DMA straight into pinned Tier-2 RAM arena slot
+                    if (h2d_ring != nullptr && h2d_ring->is_pinned_dma(dst_ram_ptrs[p], sz)) {
+                        ggml_backend_tensor_get_async(dev_backend, vram_banks[p], dst_ram_ptrs[p],
+                            (size_t) vram_slot * vram_banks[p]->nb[2], sz);
+                        j.projs[p] = { dst_ram_ptrs[p], 0, 0 };
+                    } else {
+                        ggml_backend_tensor_get_async(dev_backend, vram_banks[p], st->slots[slot_idx].data + off,
+                            (size_t) vram_slot * vram_banks[p]->nb[2], sz);
+                        j.projs[p] = { dst_ram_ptrs[p], off, sz };
+                        off += sz;
+                    }
                 }
                 if (st->slots[slot_idx].event != nullptr) {
                     ggml_backend_event_record(st->slots[slot_idx].event, dev_backend);
@@ -8882,7 +8892,8 @@ struct llama_moe_cache::impl {
                         }
                         devices[g.id].d2h_ring.submit_slot(backend, dslot, (int) l.experts.size(),
                             vram_banks, f.slot, dst_ptrs, nbytes_arr,
-                            g.ram.inflight ? &g.ram.inflight[vrs] : nullptr);
+                            g.ram.inflight ? &g.ram.inflight[vrs] : nullptr,
+                            &devices[g.id].ram_ring);
                         tideway_d2h_wb++;
                     }
                 }
