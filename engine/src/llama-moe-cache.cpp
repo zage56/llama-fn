@@ -8020,10 +8020,10 @@ struct llama_moe_cache::impl {
                                  ggml_is_contiguous(wt_t) && wt_t->type == GGML_TYPE_F32 &&
                                  ggml_nelements(wt_t) == (int64_t) ids.size();
         const size_t wt_nb = has_weights ? ggml_nbytes(wt_t) : 0;
-        // i416.1 + i420: Try HIP-graph-safe coherent router mailbox first (zero SDMA D2H, zero KFD ioctl!)
-        // Unwrap RESHAPE/CONT/VIEW so n_tok > 1 (where selected_experts is ggml_cont'd) matches argsort->data published by topk_moe_cuda.
+        // i416.1 + i420 + i448: Always try HIP-graph-safe coherent router mailbox first (zero SDMA D2H for sel/wt!)
+        // When has_pred is true (LLAMA_MOE_CACHE_LOOKAHEAD > 0), fetch ONLY the tiny pred_t (<=96B) after mailbox returns.
         bool used_mailbox = false;
-        if (!has_pred && n_tok <= 16 && devices[g.id].read_router_mailbox_fn != nullptr) {
+        if (n_tok <= 16 && devices[g.id].read_router_mailbox_fn != nullptr) {
             if (has_weights) {
                 weights_buf.resize(ids.size());
             }
@@ -8052,6 +8052,11 @@ struct llama_moe_cache::impl {
             used_mailbox = devices[g.id].read_router_mailbox_fn(
                 backend, sel_raw ? sel_raw->data : sel->data, wt_raw ? wt_raw->data : nullptr,
                 ids.data(), ids.size(), has_weights ? weights_buf.data() : nullptr);
+            if (used_mailbox && has_pred) {
+                pred_ids_buf.resize(ggml_nelements(pred_t));
+                ggml_backend_tensor_get_async(backend, pred_t, pred_ids_buf.data(), 0, pred_nb);
+                ggml_backend_synchronize(backend);
+            }
         }
         if (!used_mailbox) {
             const size_t need_pin = GGML_PAD(sel_nb, 64) + GGML_PAD(pred_nb, 64) + GGML_PAD(wt_nb, 64);
@@ -9112,7 +9117,8 @@ struct llama_moe_cache::impl {
                 }
                 const int32_t k_la = std::max<int32_t>(1, (int32_t) pred_t->ne[0]);
                 const int32_t n_ptok = (int32_t) (pred_ids_buf.size() / (size_t) k_la);
-                const int32_t max_inflight_la = gn_ram ? 4 : 0;
+                // i448: Widen Tier-2 RAM async uring_bg lookahead (max_inflight 4 -> 12, ranks 0..1) to hide 26.3ms tm.prefetch
+                const int32_t max_inflight_la = gn_ram ? 12 : 0;
                 const bool can_enqueue_ram = gn_ram && gn.ram.inflight && !lookahead_dry &&
                     ram_admit_pending.load(std::memory_order_relaxed) < max_inflight_la;
                 int32_t admitted_nl = 0;
@@ -9120,10 +9126,9 @@ struct llama_moe_cache::impl {
                 if (can_enqueue_ram) {
                     la_reqs.reserve((size_t) lookahead_ram_max);
                 }
-                // Rank-outer order: prioritize rank-0 across all batch tokens before rank-1..k_la-1
-                // i355: For Tier-2 RAM async lookahead, restrict to rank-0 only (r == 0) so NVMe never saturates.
+                // Rank-outer order: prioritize rank-0..1 across all batch tokens before deeper ranks
                 for (int32_t r = 0; r < k_la; ++r) {
-                    if (r > 0 && gn_ram) { break; }
+                    if (r > 1 && gn_ram) { break; }
                     for (int32_t t = 0; t < n_ptok; ++t) {
                         const int32_t e = pred_ids_buf[(size_t) t * (size_t) k_la + (size_t) r];
                         if (e < 0 || e >= n_expert_model) { continue; }
