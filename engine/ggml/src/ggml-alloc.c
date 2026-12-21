@@ -1157,6 +1157,9 @@ bool ggml_gallocr_set_external_buffer(
     if (old_vb != NULL) {
         ggml_vbuffer_free(old_vb);
     }
+    // Invalidate cached graph allocations so the next alloc_graph re-packs offsets inside [ext_base, ext_base + ext_size).
+    galloc->n_nodes = 0;
+    galloc->n_leafs = 0;
     return true;
 }
 
