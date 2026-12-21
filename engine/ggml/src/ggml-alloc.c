@@ -395,23 +395,34 @@ static size_t ggml_dyn_tallocr_max_size(struct ggml_dyn_tallocr * alloc, int chu
 
 struct vbuffer {
     ggml_backend_buffer_t chunks[GGML_VBUFFER_MAX_CHUNKS];
+    void * ext_base;    // i403: non-owning external arena base pointer (optional)
+    size_t ext_size;    // i403: capacity of external arena slice (bytes)
+    bool   is_external; // i403: if true, never free chunks[0]
 };
 
 static void ggml_vbuffer_free(struct vbuffer * buf) {
     if (buf == NULL) {
         return;
     }
-    for (int i = 0; i < GGML_VBUFFER_MAX_CHUNKS; ++i) {
-        ggml_backend_buffer_free(buf->chunks[i]);
+    if (!buf->is_external) {
+        for (int i = 0; i < GGML_VBUFFER_MAX_CHUNKS; ++i) {
+            ggml_backend_buffer_free(buf->chunks[i]);
+        }
     }
     free(buf);
 }
 
 static size_t ggml_vbuffer_chunk_size(struct vbuffer * buf, int chunk) {
+    if (buf->is_external) {
+        return chunk == 0 ? buf->ext_size : 0;
+    }
     return buf->chunks[chunk] ? ggml_backend_buffer_get_size(buf->chunks[chunk]) : 0;
 }
 
 static size_t ggml_vbuffer_size(struct vbuffer * buf) {
+    if (buf->is_external) {
+        return buf->ext_size;
+    }
     size_t size = 0;
     for (int i = 0; i < GGML_VBUFFER_MAX_CHUNKS && buf->chunks[i]; ++i) {
         size += ggml_backend_buffer_get_size(buf->chunks[i]);
@@ -438,12 +449,15 @@ static struct vbuffer * ggml_vbuffer_alloc(ggml_backend_buffer_type_t buft, cons
 }
 
 static void ggml_vbuffer_tensor_alloc(struct vbuffer * buf, struct ggml_tensor * tensor, struct buffer_address buf_addr) {
-    void * base = ggml_backend_buffer_get_base(buf->chunks[buf_addr.chunk]);
+    void * base = buf->is_external ? buf->ext_base : ggml_backend_buffer_get_base(buf->chunks[buf_addr.chunk]);
     void * addr = (char *)base + buf_addr.offset;
     ggml_backend_tensor_alloc(buf->chunks[buf_addr.chunk], tensor, addr);
 }
 
 static void ggml_vbuffer_reset(struct vbuffer * buf) {
+    if (buf->is_external) {
+        return;
+    }
     for (int i = 0; i < GGML_VBUFFER_MAX_CHUNKS && buf->chunks[i]; ++i) {
         ggml_backend_buffer_reset(buf->chunks[i]);
     }
@@ -1111,6 +1125,39 @@ size_t ggml_gallocr_get_buffer_size(ggml_gallocr_t galloc, int buffer_id) {
     }
 
     return ggml_vbuffer_size(galloc->buffers[buffer_id]);
+}
+
+bool ggml_gallocr_set_external_buffer(
+        ggml_gallocr_t galloc,
+        int buffer_id,
+        ggml_backend_buffer_t buf,
+        void * base_ptr,
+        size_t size) {
+    if (galloc == NULL || buffer_id < 0 || buffer_id >= galloc->n_buffers) {
+        return false;
+    }
+    struct vbuffer * old_vb = galloc->buffers[buffer_id];
+    struct vbuffer * new_vb = NULL;
+    if (buf != NULL && base_ptr != NULL && size > 0) {
+        new_vb = (struct vbuffer *)calloc(1, sizeof(struct vbuffer));
+        if (new_vb == NULL) {
+            return false;
+        }
+        new_vb->chunks[0]   = buf;
+        new_vb->ext_base    = base_ptr;
+        new_vb->ext_size    = size;
+        new_vb->is_external = true;
+    }
+    // Update all slots sharing the same buf_tallocs as buffer_id
+    for (int i = 0; i < galloc->n_buffers; i++) {
+        if (galloc->buf_tallocs[i] == galloc->buf_tallocs[buffer_id]) {
+            galloc->buffers[i] = new_vb;
+        }
+    }
+    if (old_vb != NULL) {
+        ggml_vbuffer_free(old_vb);
+    }
+    return true;
 }
 
 // utils

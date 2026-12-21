@@ -3208,6 +3208,22 @@ bool ggml_backend_sched_reserve(ggml_backend_sched_t sched, struct ggml_cgraph *
     return true;
 }
 
+bool ggml_backend_sched_set_external_buffer(
+        ggml_backend_sched_t sched,
+        ggml_backend_t backend,
+        ggml_backend_buffer_t buf,
+        void * base_ptr,
+        size_t size) {
+    if (!sched || !backend) {
+        return false;
+    }
+    const int backend_id = ggml_backend_sched_backend_id(sched, backend);
+    if (backend_id < 0) {
+        return false;
+    }
+    return ggml_gallocr_set_external_buffer(sched->galloc, backend_id, buf, base_ptr, size);
+}
+
 bool ggml_backend_sched_alloc_graph(ggml_backend_sched_t sched, struct ggml_cgraph * graph) {
     GGML_ASSERT(sched);
     GGML_ASSERT((int)sched->hash_set.size >= graph->n_nodes + graph->n_leafs);

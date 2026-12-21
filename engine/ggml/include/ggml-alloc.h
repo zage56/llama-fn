@@ -73,6 +73,15 @@ GGML_API bool ggml_gallocr_alloc_graph(ggml_gallocr_t galloc, struct ggml_cgraph
 
 GGML_API size_t ggml_gallocr_get_buffer_size(ggml_gallocr_t galloc, int buffer_id);
 
+// i403: Bind a non-owning external GPU arena slice to buffer_id (zero hipMalloc/cudaMalloc handoff).
+// Pass buf == NULL to unbind and revert to normal owned allocation on next reserve.
+GGML_API bool ggml_gallocr_set_external_buffer(
+    ggml_gallocr_t galloc,
+    int buffer_id,
+    ggml_backend_buffer_t buf,
+    void * base_ptr,
+    size_t size);
+
 // Utils
 // Create a buffer and allocate all the tensors in a ggml_context
 
