@@ -1479,6 +1479,21 @@ struct ggml_tensor_extra_gpu {
 struct ggml_cuda_graph;
 struct ggml_cuda_stream_context;
 
+// i416.1: Fine-grained coherent mapped-memory router mailbox (eliminates 40x/step SDMA D2H + sync)
+struct alignas(64) ggml_cuda_router_mailbox {
+    static constexpr int MAX_ROWS = 16;
+    static constexpr int MAX_USED = 32;
+    static constexpr int MAX_ELEM = MAX_ROWS * MAX_USED;
+
+    int32_t  ids[MAX_ELEM];
+    float    weights[MAX_ELEM];
+    uint64_t ids_dev_addr;
+    uint64_t wt_dev_addr;
+    uint32_t n_rows;
+    uint32_t n_used;
+    alignas(64) volatile uint64_t seq;
+};
+
 struct ggml_backend_cuda_context {
     int device;
     std::string name;
@@ -1611,6 +1626,12 @@ struct ggml_backend_cuda_context {
         float    sq_delta;
     };
     uint32_t *          router_done_cnt[GGML_CUDA_MAX_STREAMS] = {};
+    ggml_cuda_router_mailbox * router_mailbox_host[GGML_CUDA_MAX_STREAMS] = {};
+    ggml_cuda_router_mailbox * router_mailbox_dev[GGML_CUDA_MAX_STREAMS]  = {};
+    uint64_t                   router_mailbox_expected_seq[GGML_CUDA_MAX_STREAMS] = {};
+    const void *               router_mailbox_last_ids_ptr[GGML_CUDA_MAX_STREAMS] = {};
+    const void *               router_mailbox_last_wt_ptr[GGML_CUDA_MAX_STREAMS]  = {};
+    ggml_cuda_graph *          curr_capturing_graph = nullptr;
     dsv4_hc_sync_slot * dsv4_hc_sync[GGML_CUDA_MAX_STREAMS]    = {};
     float *             mmvf_splitk_buf[GGML_CUDA_MAX_STREAMS] = {};
     uint32_t *          mmvf_splitk_cnt[GGML_CUDA_MAX_STREAMS] = {};
@@ -1669,6 +1690,47 @@ struct ggml_backend_cuda_context {
         CUDA_CHECK(cudaMalloc(&ptr, 8 * sizeof(uint32_t)));
         CUDA_CHECK(cudaMemsetAsync(ptr, 0, 8 * sizeof(uint32_t), stream));
         return ptr;
+    }
+
+    ggml_cuda_router_mailbox * ensure_router_mailbox(cudaStream_t stream) {
+        static const bool enabled = [] {
+            const char * v = getenv("LLAMA_ROUTER_MAILBOX");
+            return v == nullptr || *v == '\0' || atoi(v) != 0;
+        }();
+        if (!enabled) { return nullptr; }
+        ggml_cuda_router_mailbox * & dev_ptr  = router_mailbox_dev[curr_stream_no];
+        ggml_cuda_router_mailbox * & host_ptr = router_mailbox_host[curr_stream_no];
+        if (dev_ptr != nullptr) { return dev_ptr; }
+        cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess && cap_status != cudaStreamCaptureStatusNone) {
+            return nullptr;
+        }
+#if defined(GGML_USE_HIP)
+        if (hipHostMalloc((void **) &host_ptr, sizeof(ggml_cuda_router_mailbox), hipHostMallocMapped | hipHostMallocCoherent) != hipSuccess) {
+            host_ptr = nullptr;
+            return nullptr;
+        }
+        if (hipHostGetDevicePointer((void **) &dev_ptr, host_ptr, 0) != hipSuccess) {
+            (void) hipHostFree(host_ptr);
+            host_ptr = nullptr;
+            dev_ptr  = nullptr;
+            return nullptr;
+        }
+#else
+        if (cudaHostAlloc((void **) &host_ptr, sizeof(ggml_cuda_router_mailbox), cudaHostAllocMapped) != cudaSuccess) {
+            host_ptr = nullptr;
+            return nullptr;
+        }
+        if (cudaHostGetDevicePointer((void **) &dev_ptr, host_ptr, 0) != cudaSuccess) {
+            (void) cudaFreeHost(host_ptr);
+            host_ptr = nullptr;
+            dev_ptr  = nullptr;
+            return nullptr;
+        }
+#endif
+        memset(host_ptr, 0, sizeof(ggml_cuda_router_mailbox));
+        router_mailbox_expected_seq[curr_stream_no] = 0;
+        return dev_ptr;
     }
 
     dsv4_hc_sync_slot * ensure_dsv4_hc_sync(cudaStream_t stream) {

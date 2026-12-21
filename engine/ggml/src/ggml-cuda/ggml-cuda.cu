@@ -1029,6 +1029,15 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
             CUDA_CHECK(cudaFree(router_done_cnt[j]));
             router_done_cnt[j] = nullptr;
         }
+        if (router_mailbox_host[j] != nullptr) {
+#if defined(GGML_USE_HIP)
+            (void) hipHostFree(router_mailbox_host[j]);
+#else
+            (void) cudaFreeHost(router_mailbox_host[j]);
+#endif
+            router_mailbox_host[j] = nullptr;
+            router_mailbox_dev[j]  = nullptr;
+        }
         if (dsv4_hc_sync[j] != nullptr) {
             CUDA_CHECK(cudaFree(dsv4_hc_sync[j]));
             dsv4_hc_sync[j] = nullptr;
@@ -3400,6 +3409,12 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
     const int         chunk_size = ggml_cuda_graph_chunk_size();
     int               chunk_end  = chunk_size;
     size_t            n_chunks   = 0;
+    if (use_cuda_graph && cuda_graph_update_required && graph != nullptr) {
+        graph->router_mailbox_publishes = 0;
+        graph->router_mailbox_ids_ptr   = nullptr;
+        graph->router_mailbox_wt_ptr    = nullptr;
+        cuda_ctx->curr_capturing_graph  = graph;
+    }
 #endif // USE_CUDA_GRAPH
 
     const auto try_launch_concurrent_event = [&](const ggml_tensor * node) {
@@ -3716,6 +3731,12 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
             }
             graph->instances.resize(n_chunks);
             graph_evaluated_or_captured = true; // CUDA graph has been captured
+            cuda_ctx->curr_capturing_graph = nullptr;
+            if (graph != nullptr && graph->router_mailbox_publishes > 0) {
+                cuda_ctx->router_mailbox_expected_seq[0] += graph->router_mailbox_publishes;
+                cuda_ctx->router_mailbox_last_ids_ptr[0]  = graph->router_mailbox_ids_ptr;
+                cuda_ctx->router_mailbox_last_wt_ptr[0]   = graph->router_mailbox_wt_ptr;
+            }
 
             std::lock_guard<std::mutex> lock(ggml_cuda_lock);
             if (ggml_cuda_lock_counter.fetch_sub(1, std::memory_order_relaxed) == 1) {
@@ -3730,6 +3751,11 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
         // the chunks were launched during capture, otherwise launch them here
         for (cudaGraphExec_t instance : graph->instances) {
             CUDA_CHECK(cudaGraphLaunch(instance, cuda_ctx->stream()));
+        }
+        if (graph != nullptr && graph->router_mailbox_publishes > 0) {
+            cuda_ctx->router_mailbox_expected_seq[0] += graph->router_mailbox_publishes;
+            cuda_ctx->router_mailbox_last_ids_ptr[0]  = graph->router_mailbox_ids_ptr;
+            cuda_ctx->router_mailbox_last_wt_ptr[0]   = graph->router_mailbox_wt_ptr;
         }
 #else
         GGML_UNUSED(graph_key);
@@ -5365,8 +5391,61 @@ const void * ggml_cuda_lookup_q1_0_shortlist(const void * exact_data, int device
             it->second.ne0 == ne0 && it->second.ne1 == ne1) ? it->second.q1_0_dev : nullptr;
 }
 
+// i416.1: Host consumer for HIP-graph-safe coherent router mailbox (zero SDMA D2H, zero KFD ioctl!)
+static bool ggml_backend_cuda_try_read_router_mailbox(
+        ggml_backend_t backend,
+        const void *   sel_data,
+        const void *   wt_data,
+        int32_t *      out_ids,
+        size_t         n_elem,
+        float *        out_wt) {
+    if (backend == nullptr || sel_data == nullptr || out_ids == nullptr || n_elem == 0 ||
+        n_elem > (size_t) ggml_cuda_router_mailbox::MAX_ELEM) {
+        return false;
+    }
+    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+    const int s = cuda_ctx->curr_stream_no;
+    ggml_cuda_router_mailbox * mb = cuda_ctx->router_mailbox_host[s];
+    const uint64_t want_seq = cuda_ctx->router_mailbox_expected_seq[s];
+    if (mb == nullptr || want_seq == 0 || cuda_ctx->router_mailbox_last_ids_ptr[s] != sel_data) {
+        return false;
+    }
+    if (wt_data != nullptr && cuda_ctx->router_mailbox_last_wt_ptr[s] != wt_data) {
+        return false;
+    }
+    const int64_t max_spin_us = std::max<int64_t>(50000, ggml_cuda_spin_us());
+    const int64_t t0 = ggml_time_us();
+    while (__atomic_load_n(&mb->seq, __ATOMIC_ACQUIRE) < want_seq) {
+        if (ggml_time_us() - t0 >= max_spin_us) {
+            CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
+            break;
+        }
+#if defined(__x86_64__) || defined(_M_X64)
+        __builtin_ia32_pause();
+#endif
+    }
+    if (__atomic_load_n(&mb->seq, __ATOMIC_ACQUIRE) < want_seq) {
+        return false;
+    }
+    if (mb->ids_dev_addr != (uint64_t) (uintptr_t) sel_data ||
+        (size_t) mb->n_rows * (size_t) mb->n_used != n_elem) {
+        return false;
+    }
+    if (wt_data != nullptr && (mb->wt_dev_addr != (uint64_t) (uintptr_t) wt_data || out_wt == nullptr)) {
+        return false;
+    }
+    memcpy(out_ids, mb->ids, n_elem * sizeof(int32_t));
+    if (wt_data != nullptr && out_wt != nullptr) {
+        memcpy(out_wt, mb->weights, n_elem * sizeof(float));
+    }
+    return true;
+}
+
 static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
+    if (strcmp(name, "ggml_backend_cuda_try_read_router_mailbox") == 0) {
+        return (void *) ggml_backend_cuda_try_read_router_mailbox;
+    }
     if (strcmp(name, "ggml_backend_cuda_set_tensor_requant_async") == 0) {
         return (void *) ggml_backend_cuda_set_tensor_requant_async;
     }

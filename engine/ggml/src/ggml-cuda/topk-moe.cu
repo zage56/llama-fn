@@ -3,6 +3,13 @@
 #include "norm.cuh"
 #include "quantize.cuh"
 #include "topk-moe.cuh"
+#include "graph.cuh"
+
+static void maybe_publish_router_mailbox(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * ids,
+        const ggml_tensor * weights,
+        int n_rows, int n_expert_used);
 #include "vecdotq.cuh"
 
 #include <cmath>
@@ -1989,6 +1996,72 @@ void ggml_cuda_op_topk_moe(ggml_backend_cuda_context &     ctx,
                              scale_val, config, slot_map_d, slots_out_d);
     }
     maybe_launch_co_route_verify_batch(ctx.stream(), ids, weights, slots_out, n_rows, n_experts, n_expert_used, layer_ok);
+    maybe_publish_router_mailbox(ctx, ids, weights, n_rows, n_expert_used);
+}
+
+// i416.1: 1-warp coherent router mailbox epilogue kernel (HIP-graph safe: GPU increments seq, zero changing scalar args!)
+static __global__ void router_mailbox_publish_cuda(
+        ggml_cuda_router_mailbox * __restrict__ mb,
+        const int32_t * __restrict__ ids,
+        const float   * __restrict__ weights,
+        const int n_rows, const int n_used, const int ids_stride) {
+    const int tid   = threadIdx.x;
+    const int total = n_rows * n_used;
+    for (int i = tid; i < total; i += blockDim.x) {
+        const int r = i / n_used;
+        const int k = i - r * n_used;
+        mb->ids[i] = ids[r * ids_stride + k];
+        if (weights != nullptr) {
+            mb->weights[i] = weights[r * n_used + k];
+        }
+    }
+    if (tid == 0) {
+        mb->ids_dev_addr = (uint64_t) (uintptr_t) ids;
+        mb->wt_dev_addr  = (uint64_t) (uintptr_t) weights;
+        mb->n_rows       = (uint32_t) n_rows;
+        mb->n_used       = (uint32_t) n_used;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        __threadfence_system();
+#if defined(GGML_USE_HIP)
+        __hip_atomic_fetch_add((uint64_t *) &mb->seq, 1ull, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+#else
+        atomicAdd_system((unsigned long long *) &mb->seq, 1ull);
+#endif
+    }
+}
+
+static void maybe_publish_router_mailbox(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * ids,
+        const ggml_tensor * weights,
+        int n_rows, int n_expert_used) {
+    if (ids == nullptr || n_rows < 1 || n_rows > ggml_cuda_router_mailbox::MAX_ROWS ||
+        n_expert_used < 1 || n_expert_used > ggml_cuda_router_mailbox::MAX_USED) {
+        return;
+    }
+    cudaStream_t stream = ctx.stream();
+    ggml_cuda_router_mailbox * mb_dev = ctx.ensure_router_mailbox(stream);
+    if (mb_dev == nullptr) {
+        return;
+    }
+    const int ids_stride = (int) (ids->nb[1] / sizeof(int32_t));
+    const float * wt_d = (weights != nullptr && weights->type == GGML_TYPE_F32 && ggml_is_contiguous(weights))
+        ? (const float *) weights->data : nullptr;
+    router_mailbox_publish_cuda<<<1, 32, 0, stream>>>(
+        mb_dev, (const int32_t *) ids->data, wt_d, n_rows, n_expert_used, ids_stride);
+#ifdef USE_CUDA_GRAPH
+    if (ctx.curr_capturing_graph != nullptr) {
+        ctx.curr_capturing_graph->router_mailbox_publishes++;
+        ctx.curr_capturing_graph->router_mailbox_ids_ptr = ids->data;
+        ctx.curr_capturing_graph->router_mailbox_wt_ptr  = wt_d;
+        return;
+    }
+#endif
+    ctx.router_mailbox_expected_seq[ctx.curr_stream_no]++;
+    ctx.router_mailbox_last_ids_ptr[ctx.curr_stream_no] = ids->data;
+    ctx.router_mailbox_last_wt_ptr[ctx.curr_stream_no]  = wt_d;
 }
 
 void ggml_cuda_op_router_q8_0_topk_moe(ggml_backend_cuda_context &     ctx,
@@ -2186,6 +2259,7 @@ void ggml_cuda_op_router_q8_0_topk_moe(ggml_backend_cuda_context &     ctx,
         });
     }
     maybe_launch_co_route_verify_batch(stream, ids, weights, slots_out, n_rows, n_experts, n_expert_used, layer_ok);
+    maybe_publish_router_mailbox(ctx, ids, weights, n_rows, n_expert_used);
 }
 
 bool ggml_cuda_should_use_topk_moe(const ggml_tensor * gating_op,

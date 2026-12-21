@@ -66,6 +66,10 @@ bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0
     bool warmup_complete = false;
     uint64_t uid = 0;
     int64_t last_used_time = 0;
+    // i416.1: Track router mailbox publishes inside captured CUDA/HIP graphs
+    uint32_t     router_mailbox_publishes = 0;
+    const void * router_mailbox_ids_ptr   = nullptr;
+    const void * router_mailbox_wt_ptr    = nullptr;
     struct node_properties {
         ggml_tensor node;
         void *   node_src_data_ptrs[GGML_MAX_SRC];
