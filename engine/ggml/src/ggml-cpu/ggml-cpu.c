@@ -1977,8 +1977,19 @@ static void ggml_compute_forward_mul_mat_id_impl(
             }
         }
         const int n_ops = dst2 ? 2 : 1;
+        // i425: Port 2-pass socket-local numa_sharded dispatch to n_tok == 1 (eliminates ~50% cross-UPI traffic)
+        const int64_t n_half0_1 = (n_as - 1) / 2;
+        const bool numa_sharded_1 =
+            ggml_is_numa() &&
+            g_state.numa.numa_strategy == GGML_NUMA_STRATEGY_DISTRIBUTE &&
+            g_state.numa.n_nodes == 2 &&
+            nth >= 2 &&
+            type == GGML_TYPE_MXFP4 &&
+            strncmp(src0->name, "moe_ram_s.", 10) == 0 &&
+            (!dst2 || (dst2->src[0]->type == GGML_TYPE_MXFP4 && strncmp(dst2->src[0]->name, "moe_ram_s.", 10) == 0)) &&
+            n_half0_1 > 0 && n_half0_1 < n_as;
         for (int k = ith; k < n_act * n_ops; k += nth) {
-            *(atomic_int *)(atomic_current_chunk + k) = nth;
+            *(atomic_int *)(atomic_current_chunk + k) = numa_sharded_1 ? 0 : nth;
         }
         if (ith == 0) {
             *shared_np2 = ggml_mmid_prepare_ram_phases(src0, act_a, n_act, phase2_flag);
@@ -1991,51 +2002,67 @@ static void ggml_compute_forward_mul_mat_id_impl(
         const bool disable_chunking = ggml_is_numa() && !ggml_mmid_steal_numa();
         const bool steal = !disable_chunking && ggml_mmid_steal();
         const int n_phases = (*shared_np2 > 0) ? 2 : 1;
+        const int my_node_1 = ith % 2;
+        const int n_passes_1 = numa_sharded_1 ? 2 : 1;
         for (int phase = 0; phase < n_phases; ++phase) {
-            for (int op = 0; op < n_ops; ++op) {
-                struct ggml_tensor * d = ops[op];
-                const struct ggml_tensor * s0 = d->src[0];
-                ggml_vec_dot_t const vd = type_traits_cpu[s0->type].vec_dot;
-                const int64_t nr0 = s0->ne[1];
-                int64_t nchunk0 = (nr0 + 63) / 64;
-                if (nchunk0 < nth * 4 || disable_chunking) {
-                    nchunk0 = steal ? MIN(nr0, (int64_t) nth * 4) : MIN(nr0, (int64_t) nth);
-                }
-                const int64_t dr0 = (nr0 + nchunk0 - 1) / nchunk0;
-                for (int k = 0; k < n_act; ++k) {
-                    if (n_phases == 2 && (phase2_flag[k] != 0) != (phase == 1)) {
-                        continue;
+            for (int pass = 0; pass < n_passes_1; ++pass) {
+                for (int op = 0; op < n_ops; ++op) {
+                    struct ggml_tensor * d = ops[op];
+                    const struct ggml_tensor * s0 = d->src[0];
+                    ggml_vec_dot_t const vd = type_traits_cpu[s0->type].vec_dot;
+                    const int64_t nr0 = s0->ne[1];
+                    int64_t nchunk0 = (nr0 + 63) / 64;
+                    if (nchunk0 < nth * 4 || disable_chunking) {
+                        nchunk0 = steal ? MIN(nr0, (int64_t) nth * 4) : MIN(nr0, (int64_t) nth);
                     }
-                    const char * s0_cur = (const char *) s0->data + act_a[k] * s0->nb[2];
-                    const int id = act_id[k];
-                    const int64_t i11 = id % ne11;
-                    const char * s1_col = (const char *) wdata + ((src1_cont || src1->type != vec_dot_type) ? i11*row_size : i11*nb11);
-                    float * dst_col = (float *)((char *) d->data + id*d->nb[1]);
-                    atomic_int * ctr = (atomic_int *)(atomic_current_chunk + op*n_act + k);
-                    for (int c = ith; c < nchunk0; c = (nth >= nchunk0) ? (int) nchunk0 : atomic_fetch_add_explicit(ctr, 1, memory_order_relaxed)) {
-                        const int64_t ir0_start = dr0 * c;
-                        const int64_t ir0_end   = MIN(ir0_start + dr0, nr0);
-                        float tmp[16];
-                        for (int64_t iir0 = ir0_start; iir0 < ir0_end; iir0 += 16) {
-                            const int64_t n = MIN(iir0 + 16, ir0_end) - iir0;
-                            int64_t j = 0;
+                    const int64_t dr0 = (nr0 + nchunk0 - 1) / nchunk0;
+                    for (int ki = 0; ki < n_act; ++ki) {
+                        const int k = (pass == 0) ? ki : (n_act - 1 - ki);
+                        if (n_phases == 2 && (phase2_flag[k] != 0) != (phase == 1)) {
+                            continue;
+                        }
+                        if (numa_sharded_1) {
+                            const int exp_node = (act_a[k] >= (int) n_half0_1) ? 1 : 0;
+                            if (pass == 1 && n_act == 1) {
+                                continue;
+                            }
+                            if ((pass == 0 && exp_node != my_node_1) || (pass == 1 && exp_node == my_node_1)) {
+                                continue;
+                            }
+                        }
+                        const char * s0_cur = (const char *) s0->data + act_a[k] * s0->nb[2];
+                        const int id = act_id[k];
+                        const int64_t i11 = id % ne11;
+                        const char * s1_col = (const char *) wdata + ((src1_cont || src1->type != vec_dot_type) ? i11*row_size : i11*nb11);
+                        float * dst_col = (float *)((char *) d->data + id*d->nb[1]);
+                        atomic_int * ctr = (atomic_int *)(atomic_current_chunk + op*n_act + k);
+                        for (int c = numa_sharded_1 ? atomic_fetch_add_explicit(ctr, 1, memory_order_relaxed) : ith;
+                             c < nchunk0;
+                             c = (!numa_sharded_1 && nth >= nchunk0) ? (int) nchunk0 : atomic_fetch_add_explicit(ctr, 1, memory_order_relaxed)) {
+                            const int64_t ir0_start = dr0 * c;
+                            const int64_t ir0_end   = MIN(ir0_start + dr0, nr0);
+                            float tmp[16];
+                            for (int64_t iir0 = ir0_start; iir0 < ir0_end; iir0 += 16) {
+                                const int64_t n = MIN(iir0 + 16, ir0_end) - iir0;
+                                int64_t j = 0;
 #if defined(__x86_64__) && defined(__AVX2__)
-                            if (s0->type == GGML_TYPE_MXFP4) {
-                                for (; j + 3 < n; j += 4) {
-                                    ggml_vec_dot_mxfp4_q8_0_4rows(ne00, &tmp[j], &tmp[j + 1], &tmp[j + 2], &tmp[j + 3],
-                                            s0_cur + (iir0 + j)*s0->nb[1], s0_cur + (iir0 + j + 1)*s0->nb[1],
-                                            s0_cur + (iir0 + j + 2)*s0->nb[1], s0_cur + (iir0 + j + 3)*s0->nb[1], s1_col);
+                                if (s0->type == GGML_TYPE_MXFP4) {
+                                    for (; j + 3 < n; j += 4) {
+                                        ggml_vec_dot_mxfp4_q8_0_4rows(ne00, &tmp[j], &tmp[j + 1], &tmp[j + 2], &tmp[j + 3],
+                                                s0_cur + (iir0 + j)*s0->nb[1], s0_cur + (iir0 + j + 1)*s0->nb[1],
+                                                s0_cur + (iir0 + j + 2)*s0->nb[1], s0_cur + (iir0 + j + 3)*s0->nb[1], s1_col);
+                                    }
+                                    for (; j + 1 < n; j += 2) {
+                                        ggml_vec_dot_mxfp4_q8_0_2rows(ne00, &tmp[j], &tmp[j + 1],
+                                                s0_cur + (iir0 + j)*s0->nb[1], s0_cur + (iir0 + j + 1)*s0->nb[1], s1_col);
+                                    }
                                 }
-                                for (; j + 1 < n; j += 2) {
-                                    ggml_vec_dot_mxfp4_q8_0_2rows(ne00, &tmp[j], &tmp[j + 1],
-                                            s0_cur + (iir0 + j)*s0->nb[1], s0_cur + (iir0 + j + 1)*s0->nb[1], s1_col);
-                                }
-                            }
 #endif
-                            for (; j < n; ++j) {
-                                vd(ne00, &tmp[j], 0, s0_cur + (iir0 + j)*s0->nb[1], 0, s1_col, 0, 1);
+                                for (; j < n; ++j) {
+                                    vd(ne00, &tmp[j], 0, s0_cur + (iir0 + j)*s0->nb[1], 0, s1_col, 0, 1);
+                                }
+                                memcpy(&dst_col[iir0], tmp, n*sizeof(float));
                             }
-                            memcpy(&dst_col[iir0], tmp, n*sizeof(float));
                         }
                     }
                 }
