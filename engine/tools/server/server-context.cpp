@@ -4750,9 +4750,9 @@ private:
 
             slot.stats.n_draft_tokens += draft.size();
 
-            // i316: DSpark-Confidence-Gated Dynamic ROUTE_BIAS + SSD_SKIP_MIN_RANK (zero graph rebuilds)
+            // i316 + i430: DSpark-Confidence-Gated Dynamic ROUTE_BIAS + SSD_SKIP_MIN_RANK (zero graph rebuilds)
             if (phase_routing.conf_enabled && slot.ctx_tgt && slot.loop_recovery_rem == 0) {
-                const int32_t desired = (!slot.spec_tree.is_tree() && draft.size() >= 4) ? 1 : 0;
+                const int32_t desired = (draft.size() >= 4) ? 1 : 0;
                 slot.cur_route_profile = desired;
                 llama_set_route_profile(slot.ctx_tgt, desired);
             }
@@ -6523,10 +6523,25 @@ private:
             if (sink_can_guard(slot)) {
                 sink_save_smpl_ckpt(slot);
             }
+            // i431.5: Mask </think> logit on the immediate post-DEER-exit token so P(</think>) = 0.0
+            if (slot.deer_probe_tok != LLAMA_TOKEN_NULL) {
+                float * lg_p = llama_get_logits_ith(slot.ctx_tgt, tok_idx_probe);
+                const int32_t nv_p = llama_vocab_n_tokens(vocab);
+                if (lg_p != nullptr && slot.deer_probe_tok >= 0 && slot.deer_probe_tok < nv_p) {
+                    lg_p[slot.deer_probe_tok] = -INFINITY;
+                }
+            }
             llama_token id;
             {
                 scoped_timer timer(t_sampl, n_sampl);
                 id = common_sampler_sample(slot.smpl.get(), slot.ctx_tgt, tok_idx_probe);
+                if (id == slot.deer_probe_tok) {
+                    const float * lg_p = llama_get_logits_ith(slot.ctx_tgt, tok_idx_probe);
+                    const int32_t nv_p = llama_vocab_n_tokens(vocab);
+                    if (lg_p != nullptr && nv_p > 0) {
+                        id = common_sampler_sample_alt(slot.smpl.get(), lg_p, (size_t) nv_p, { slot.deer_probe_tok }, {});
+                    }
+                }
             }
             if (!sink_emit_or_hold_sampled(slot, id, tok_idx_probe)) {
                 return;
@@ -6708,10 +6723,27 @@ private:
                 sink_save_smpl_ckpt(slot);
             }
 
+            // i431.5: Guarantee zero stray </think> after DEER early exit (P(</think>) = 0.0)
+            const bool ban_deer_close_1 = slot.deer_exits > 0 && !slot.deer_in_think && slot.deer_probe_tok != LLAMA_TOKEN_NULL;
+            if (ban_deer_close_1) {
+                float * lg_1 = llama_get_logits_ith(slot.ctx_tgt, tok_idx);
+                const int32_t nv_1 = llama_vocab_n_tokens(vocab);
+                if (lg_1 != nullptr && slot.deer_probe_tok >= 0 && slot.deer_probe_tok < nv_1) {
+                    lg_1[slot.deer_probe_tok] = -INFINITY;
+                }
+            }
+
             llama_token id;
             {
                 scoped_timer timer(t_sampl, n_sampl);
                 id = common_sampler_sample(slot.smpl.get(), slot.ctx_tgt, tok_idx);
+                if (ban_deer_close_1 && id == slot.deer_probe_tok) {
+                    const float * lg_1 = llama_get_logits_ith(slot.ctx_tgt, tok_idx);
+                    const int32_t nv_1 = llama_vocab_n_tokens(vocab);
+                    if (lg_1 != nullptr && nv_1 > 0) {
+                        id = common_sampler_sample_alt(slot.smpl.get(), lg_1, (size_t) nv_1, { slot.deer_probe_tok }, {});
+                    }
+                }
             }
 
             if (slot.loop_break_steps > 0) {
@@ -6808,14 +6840,34 @@ private:
                     (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_draft > llama_n_rs_seq(ctx_tgt)));
 
                 const bool guard_slot = sink_can_guard(slot);
-                smpl_save.reset((use_ckpt_tgt || guard_slot || quality_guard_enabled) ? common_sampler_clone(slot.smpl.get()) : nullptr);
+                const bool ban_deer_close_s = slot.deer_exits > 0 && !slot.deer_in_think && slot.deer_probe_tok != LLAMA_TOKEN_NULL;
+                // i429: Skip per-step common_sampler_clone inside <think> when B3 logit scan is inactive
+                const bool need_b3_clone = quality_guard_enabled && !slot.regime.in_think && !is_tree && !slot.spec_is_replay;
+                smpl_save.reset((use_ckpt_tgt || guard_slot || need_b3_clone || ban_deer_close_s) ? common_sampler_clone(slot.smpl.get()) : nullptr);
 
                 GGML_ASSERT(spec_i_batch.size() == n_draft + 1);
                 GGML_ASSERT(slot.spec_draft_q.empty() || (slot.spec_draft_q.size() == slot.spec_draft.size()));
                 const auto & synth_probs = common_speculative_get_synth_probs(spec.get());
 
+                // i431.5: Mask </think> across all speculative verification rows once DEER has exited <think>
+                if (ban_deer_close_s) {
+                    const int32_t nv_s = llama_vocab_n_tokens(vocab);
+                    if (slot.deer_probe_tok >= 0 && slot.deer_probe_tok < nv_s) {
+                        for (int idx_s : spec_i_batch) {
+                            float * lg_s = llama_get_logits_ith(slot.ctx_tgt, idx_s - off);
+                            if (lg_s != nullptr) {
+                                lg_s[slot.deer_probe_tok] = -INFINITY;
+                            }
+                        }
+                    }
+                }
+
                 // drafters that fill no distribution fall back here
                 const bool use_rejection = slot.use_spec_rejection() && !slot.spec_draft_q.empty();
+
+                // i429: Subsample slot_y rejected-token full-vocab scans (1-in-8 steps once calibrated >= 64 steps)
+                const bool want_slot_y = dspark_gate_enabled &&
+                    (slot.stats.n_draft_verif_steps < 64 || (slot.stats.n_draft_verif_steps & 7) == 0);
 
                 std::vector<llama_token> accepted;
                 std::vector<float> slot_y;
@@ -6833,17 +6885,41 @@ private:
                 } else if (slot.spec_is_replay) {
                     accepted = server_accept_replay(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft);
                 } else if (use_rejection) {
-                    accepted = common_sampler_sample_and_accept_n_rejection(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft, slot.spec_draft_q, false, dspark_gate_enabled ? &slot_y : nullptr);
+                    accepted = common_sampler_sample_and_accept_n_rejection(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft, slot.spec_draft_q, false, want_slot_y ? &slot_y : nullptr);
                 } else {
-                    accepted = common_sampler_sample_and_accept_n(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft, false, dspark_gate_enabled ? &slot_y : nullptr);
+                    accepted = common_sampler_sample_and_accept_n(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft, false, want_slot_y ? &slot_y : nullptr);
+                }
+
+                // i431.5: Backend-sampling fallback — if any accepted token is a stray </think>, cut & resample without it
+                if (ban_deer_close_s) {
+                    for (size_t t = 0; t < accepted.size(); ++t) {
+                        if (accepted[t] == slot.deer_probe_tok) {
+                            const int32_t row_s = spec_i_batch[t] - off;
+                            const float * lg_s = llama_get_logits_ith(slot.ctx_tgt, row_s);
+                            const int32_t nv_s = llama_vocab_n_tokens(vocab);
+                            accepted.resize(t);
+                            if (is_tree && won_nodes.size() > t) { won_nodes.resize(t); }
+                            if (smpl_save) {
+                                slot.smpl.reset(common_sampler_clone(smpl_save.get()));
+                                for (llama_token tk : accepted) {
+                                    common_sampler_accept(slot.smpl.get(), tk, /* accept_grammar = */ true);
+                                }
+                            }
+                            if (lg_s != nullptr && nv_s > 0) {
+                                const llama_token repl = common_sampler_sample_alt(slot.smpl.get(), lg_s, (size_t) nv_s, { slot.deer_probe_tok }, {});
+                                accepted.push_back(repl);
+                                common_sampler_accept(slot.smpl.get(), repl, /* accept_grammar = */ true);
+                            }
+                            break;
+                        }
+                    }
                 }
 
                 GGML_ASSERT(accepted.size() >= 1);
 
                 const size_t n_acc_pre_b3 = accepted.size() > 0 ? (accepted.size() - 1) : 0;
-                // Phase 2B (i412.5 + i423.5 B3): Zero-extra-pass logit-margin oracle & coalesced speculative cut
-                // Cutting accepted at t_star >= 1 forces t_star to re-evaluate as t==0 (exact Top-6 via B1) on the next step
-                // using ONE single coalesced seq_rm (zero double seq_rm, zero KV state risk!).
+                // Phase 2B (i412.5 + i423.5 + i429 B3): Zero-extra-pass logit-margin oracle & coalesced speculative cut.
+                // Skip 129K logit scan inside <think> where crit_flip/prose_flip are inactive (check xml_defect/bad_close on v_acc in O(1)).
                 if (quality_guard_enabled && vocab_risk.built() && !is_tree && !slot.spec_is_replay &&
                     synth_probs.empty() && accepted.size() > 1) {
                     int32_t step_skips[16] = {};
@@ -6855,30 +6931,41 @@ private:
                         const llama_token v_acc = accepted[t];
                         const int32_t u_idx = spec_i_batch[t] - off;
                         if (t >= 1 && u_idx >= 0 && u_idx < 16 && step_skips[u_idx] > 0) {
-                            const float * lg = llama_get_logits_ith(slot.ctx_tgt, u_idx);
-                            if (lg != nullptr && n_vocab >= 2) {
-                                float z1 = -1e30f, z2 = -1e30f;
-                                llama_token v1 = 0, v2 = 0;
-                                for (int32_t vi = 0; vi < n_vocab; ++vi) {
-                                    const float z = lg[vi];
-                                    if (z > z1) { z2 = z1; v2 = v1; z1 = z; v1 = vi; }
-                                    else if (z > z2) { z2 = z; v2 = vi; }
-                                }
-                                const float delta = z1 - z2;
-                                const uint16_t f1 = (v1 >= 0 && (size_t) v1 < vocab_risk.flags.size()) ? vocab_risk.flags[v1] : (uint16_t) VF_NONE;
-                                const TokenRisk r1 = vocab_risk.classify_candidate((int32_t) t, v1, sim.active_mod.regime_id);
-                                const TokenRisk r2 = vocab_risk.classify_candidate((int32_t) t, v2, sim.active_mod.regime_id);
-                                const bool xml_defect = is_malformed_xml_attr_transition(sim, vocab_risk, v1);
-                                const bool bad_close = ((f1 & VF_THINK_CLOSE) && sim.active_mod.mask_think_close) ||
-                                    ((f1 & VF_ARTIFACT_END) != 0);
-                                const bool crit_flip = !sim.in_think && (delta < 1.15f) &&
-                                    (r1 == RISK_CRITICAL || r2 == RISK_CRITICAL);
-                                const bool prose_flip = !sim.in_think && step_skips[u_idx] >= 2 && (
-                                    (delta < 0.35f) ||
-                                    (delta < 0.70f && is_stem_or_leading_space_pair(vocab_risk, v1, v2)));
-                                if (crit_flip || prose_flip || xml_defect || bad_close) {
+                            if (sim.in_think) {
+                                const uint16_t fa = (v_acc >= 0 && (size_t) v_acc < vocab_risk.flags.size()) ? vocab_risk.flags[v_acc] : (uint16_t) VF_NONE;
+                                const bool xml_defect = is_malformed_xml_attr_transition(sim, vocab_risk, v_acc);
+                                const bool bad_close = ((fa & VF_THINK_CLOSE) && sim.active_mod.mask_think_close) ||
+                                    ((fa & VF_ARTIFACT_END) != 0);
+                                if (xml_defect || bad_close) {
                                     t_star = (int32_t) t;
                                     break;
+                                }
+                            } else {
+                                const float * lg = llama_get_logits_ith(slot.ctx_tgt, u_idx);
+                                if (lg != nullptr && n_vocab >= 2) {
+                                    float z1 = -1e30f, z2 = -1e30f;
+                                    llama_token v1 = 0, v2 = 0;
+                                    for (int32_t vi = 0; vi < n_vocab; ++vi) {
+                                        const float z = lg[vi];
+                                        if (z > z1) { z2 = z1; v2 = v1; z1 = z; v1 = vi; }
+                                        else if (z > z2) { z2 = z; v2 = vi; }
+                                    }
+                                    const float delta = z1 - z2;
+                                    const uint16_t f1 = (v1 >= 0 && (size_t) v1 < vocab_risk.flags.size()) ? vocab_risk.flags[v1] : (uint16_t) VF_NONE;
+                                    const TokenRisk r1 = vocab_risk.classify_candidate((int32_t) t, v1, sim.active_mod.regime_id);
+                                    const TokenRisk r2 = vocab_risk.classify_candidate((int32_t) t, v2, sim.active_mod.regime_id);
+                                    const bool xml_defect = is_malformed_xml_attr_transition(sim, vocab_risk, v1);
+                                    const bool bad_close = ((f1 & VF_THINK_CLOSE) && sim.active_mod.mask_think_close) ||
+                                        ((f1 & VF_ARTIFACT_END) != 0);
+                                    const bool crit_flip = (delta < 1.15f) &&
+                                        (r1 == RISK_CRITICAL || r2 == RISK_CRITICAL);
+                                    const bool prose_flip = step_skips[u_idx] >= 2 && (
+                                        (delta < 0.35f) ||
+                                        (delta < 0.70f && is_stem_or_leading_space_pair(vocab_risk, v1, v2)));
+                                    if (crit_flip || prose_flip || xml_defect || bad_close) {
+                                        t_star = (int32_t) t;
+                                        break;
+                                    }
                                 }
                             }
                         }
@@ -7012,12 +7099,13 @@ private:
                 const uint16_t n_acc_gate = (uint16_t) ((n_acc_pre_b3 > n_acc_actual) ? n_acc_pre_b3 : n_acc_actual);
                 common_speculative_accept(spec.get(), slot.id, (uint16_t) n_acc_actual);
 
-                if (!is_tree && !slot.spec_is_replay && synth_probs.empty()) {
+                // i430: Enable tree-aware record_verify (GateCost + streak_acc_ema + moe_cache_commit_accepted)
+                if (!slot.spec_is_replay && synth_probs.empty()) {
                     const double verify_ms = (!last_decode_has_prompt && n_active_in_view == 1) ? last_decode_ms : 0.0;
                     common_speculative_record_verify(
                             slot.spec, slot.id, verify_ms,
                             (uint16_t) (1 + n_draft), (uint16_t) n_acc_actual,
-                            slot_y.data(), slot_y.size(), n_acc_gate);
+                            is_tree ? nullptr : slot_y.data(), is_tree ? 0 : slot_y.size(), n_acc_gate);
                 }
 
                 slot.spec_draft = std::move(accepted);
