@@ -2983,6 +2983,15 @@ private:
                 }
                 const size_t n_rec = slot.loop_recent.size();
                 auto add_ban = [&](llama_token t) {
+                    // i458: NEVER ban structural syntax/XML/JS/whitespace/numeric tokens (prevents loop_recovery
+                    // from banning '="', '"', '}', ';' on repetitive SVG spokes / HTML5 canvas geometry!).
+                    if (vocab_risk.built() && t >= 0 && (size_t) t < vocab_risk.flags.size()) {
+                        const uint16_t tf = vocab_risk.flags[t];
+                        if ((tf & (VF_BRACE_OPEN | VF_BRACE_CLOSE | VF_QUOTE | VF_XML_TAG | VF_ATTR_ASSIGN |
+                                   VF_SAFE_WS | VF_CODE_FENCE | VF_OP_SIGN_NUM)) != 0) {
+                            return;
+                        }
+                    }
                     if (slot.loop_ban_toks.size() < 16 &&
                         std::find(slot.loop_ban_toks.begin(), slot.loop_ban_toks.end(), t) == slot.loop_ban_toks.end()) {
                         slot.loop_ban_toks.push_back(t);
@@ -7024,6 +7033,12 @@ private:
                             }
                         }
                         slot.n_b3_cuts++;
+                        // i458: Force 1-step exact Top-6 (ROUTE_BIAS=0) recovery for the cut token so
+                        // ROUTE_BIAS cannot re-emit the exact same malformed XML/JS/stray-</think> token on t==0!
+                        if (slot.ctx_tgt && slot.loop_recovery_rem == 0) {
+                            slot.loop_recovery_rem = 1;
+                            llama_set_exact_recovery(slot.ctx_tgt, true);
+                        }
                     }
                 }
 
