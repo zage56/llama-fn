@@ -5703,13 +5703,14 @@ struct llama_moe_cache::impl {
             const size_t sg_log_t = (sg_async_refresh && n_sg > 0 && !full_res_g && (sg_refresh_n > 0 || sg_refresh_edge_n > 0 || sg_prompt)) ? (1 + n_sg) : 0;
             const bool have_sg_edge = has_sg_edges();
             const size_t n_edge_g = have_sg_edge ? (g.layers.size() - n_sg) : 0;
-            const size_t n_slot_map_dev = (full_res_g || g.tid_preresolve) ? g.layers.size() : (n_sg + n_edge_g);
+            const size_t n_shadow_g = (!is_draft_model && g.n_slots > 0) ? g.layers.size() : 0;
+            const size_t n_slot_map_dev = (full_res_g || g.tid_preresolve || n_shadow_g > 0) ? g.layers.size() : (n_sg + n_edge_g);
             size_t n_rb = 0;
             for (int32_t il : g.layers) {
                 if (is_supergraph_layer(il) || route_bias_alpha > 0.0f || base_layer_rb_alpha(il) > 0.0f) { n_rb++; }
             }
             const bool need_renorm_g = skip_wt_ratio > 0.0f || ssd_async_tail || adap_k_enable || phase_routing_enable || dyn_sg_enable || batch_cpu_cap > 0;
-            const size_t extra_dev = n_rb + n_edge_g + n_slot_map_dev + sg_log_t + (need_renorm_g ? g.layers.size() : 0);
+            const size_t extra_dev = n_rb + std::max(n_edge_g, n_shadow_g) + n_slot_map_dev + sg_log_t + (need_renorm_g ? g.layers.size() : 0);
             // i418.2: +1 per group for the fused 4D g.gud_bank tensor (i405.1) allocated alongside the 3 bank views in devices[g.id].ctx
             n_tensors[g.id] += (g.ref.size() + n_scales)*(1 + g.layers.size()) + g.n_scalar + extra_dev + 1;
             n_tensors_host  += g.layers.size()*(n_zero > 0 ? 3 : 1); // slot maps and CPU map
