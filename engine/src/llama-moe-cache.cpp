@@ -2957,9 +2957,10 @@ struct llama_moe_cache::impl {
                     float c_crf = (old_il >= 0 && old_il < (int32_t) lru->clock.size() && lkey >= 0 && lkey < (int32_t) lru->crf.size() &&
                                          lru->last_use[lkey] >= 0 && lru->crf[lkey] > 0.0f)
                         ? lru->decayed_crf(old_il, lkey) : 0.0f;
-                    // i363 (lossless): Anchor layers cause synchronous NVMe stalls on RAM miss; protect them 2.5x vs non-anchors
+                    // i363 + i481 (lossless): Anchor layers (L0,1,38,39) account for 46% of synchronous NVMe stalls;
+                    // protect them 8.0x in Tier-2 RAM so anchor working sets stay permanently resident!
                     if (anchor_mask != nullptr && old_il >= 0 && old_il < (int32_t) anchor_mask->size() && (*anchor_mask)[old_il] != 0) {
-                        c_crf = std::max(c_crf * 2.5f, 3.5f);
+                        c_crf = std::max(c_crf * 8.0f, 12.0f);
                     }
                     if (c_crf < 3.0f) {
                         s = cand;
@@ -9222,9 +9223,16 @@ struct llama_moe_cache::impl {
                 const bool protected_e = use_b1_b2 && (b1_protected[f.expert] != 0 || b2_care_keep[f.expert] != 0);
                 const bool is_draft_only_e = (draft_only_ptr != nullptr && draft_only_ptr[f.expert] != 0);
                 const bool is_ssd_miss = do_ssd_tail && (g.ram.lookup(il, f.expert) < 0) && (!is_anchor || is_draft_only_e);
+                static const int32_t ssd_mid_min_rank = [] {
+                    const char * v = getenv("LLAMA_MOE_SSD_MID_MIN_RANK");
+                    return (v && *v) ? std::clamp(atoi(v), 1, 6) : 0;
+                }();
+                const bool is_mid_ssd_layer = !is_anchor && il >= 4 && il <= (int32_t) layers.size() - 5;
                 const int32_t eff_ssd_min_rank = is_anchor
                     ? std::max(ssd_skip_min_rank, 2)
-                    : (is_draft_only_e ? std::min(ssd_skip_min_rank, 1) : ssd_skip_min_rank);
+                    : ((ssd_mid_min_rank > 0 && is_mid_ssd_layer)
+                        ? ssd_mid_min_rank
+                        : (is_draft_only_e ? std::min(ssd_skip_min_rank, 1) : ssd_skip_min_rank));
                 const bool by_ssd_tail = !protected_e && is_ssd_miss &&
                                          min_rank[f.expert] >= eff_ssd_min_rank &&
                                          (use_b1_b2 ? true : (!has_weights || max_rel_w[f.expert] < ssd_mass_tau));
