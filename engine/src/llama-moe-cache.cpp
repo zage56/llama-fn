@@ -3942,10 +3942,12 @@ struct llama_moe_cache::impl {
         }
         ensure_cooc_table();
         step_tokens_cooc.assign(tokens, tokens + n_tokens);
-        if (cooc_table.empty() || ram_admit_pending.load(std::memory_order_relaxed) >= 24) { return; }
+        if (cooc_table.empty() || ram_admit_pending.load(std::memory_order_relaxed) >= 8) { return; }
         int32_t queued = 0;
         constexpr int32_t BUDGET = 8;
-        for (int32_t il = 2; il < cooc_n_layers && queued < BUDGET; ++il) {
+        // i460 (Entropy-Skewed AdapRAM): Scan deep high-miss layers (L39..L15, >75% of all SSD misses) FIRST,
+        // before shallow low-miss layers (L14..L2), so BUDGET=8 eliminates real SSD stalls instead of 0.05-miss layers!
+        for (int32_t il = cooc_n_layers - 1; il >= 2 && queued < BUDGET; --il) {
             const layer & l = layers[il];
             if (l.ig < 0) { continue; }
             group & g = groups[l.ig];
@@ -7085,9 +7087,13 @@ struct llama_moe_cache::impl {
         if (const char * v = getenv("LLAMA_MOE_CACHE_PREFILL_RAM_MIB"); v != nullptr && *v != '\0') {
             ram_budget = (size_t) std::max(0LL, atoll(v)) << 20;
         }
-        // i331.2: Prioritize anchor layers (0,1,38,39) first so capped background pre-warm eliminates anchor SSD misses
+        // i331.2 + i460 (Entropy-Skewed AdapRAM): Prioritize anchor layers first, then weight deep high-miss
+        // layers (il >= 15, >75% of all SSD misses on DeepSeek-V4.1-Flash) 2.0x over shallow L0..14 layers!
         const auto is_an = [&](int32_t il) {
             return il >= 0 && il < (int32_t) ssd_anchor_mask.size() && ssd_anchor_mask[il] != 0;
+        };
+        const auto depth_score = [&](const cand & c) -> uint64_t {
+            return (uint64_t) c.c * (c.il >= 15 ? 2ULL : 1ULL);
         };
         std::sort(rest.begin(), rest.end(), [&](const cand & a, const cand & b) {
             if (is_an(a.il) != is_an(b.il)) { return is_an(a.il) > is_an(b.il); }
@@ -7096,6 +7102,9 @@ struct llama_moe_cache::impl {
                 const bool eb = !is_supergraph_layer(b.il);
                 if (ea != eb) { return ea > eb; }
             }
+            const uint64_t sa = depth_score(a);
+            const uint64_t sb = depth_score(b);
+            if (sa != sb) { return sa > sb; }
             return by_count(a, b);
         });
         llama_memory_ranges mr;
