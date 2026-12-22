@@ -2006,7 +2006,7 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
             if (pass_ms_override > 0.1 && std::isfinite(pass_ms_override)) {
                 dspark_pass_ms = pass_ms_override;
             }
-            const double base_step = std::max(min_dc_floor_val(), 4.0);
+            const double base_step = min_dc_floor_val();
             floor_cum[0] = 0.0;
             floor_cum[1] = 0.0;
             for (int m = 2; m <= kMaxRows; ++m) {
@@ -6241,7 +6241,14 @@ void common_speculative_begin(common_speculative * spec, llama_seq_id seq_id, co
     }
 
     if (seq_id >= 0 && (size_t) seq_id < spec->sams.size()) {
-        spec->sams[seq_id].sync(prompt, /*verify_full=*/ true);
+        auto & sam = spec->sams[seq_id];
+        // i457: Persist previous request's SAM tokens into session_sam BEFORE sync(..., true) resets sam!
+        if (sam.tokens.size() >= 16 &&
+            (prompt.size() < sam.synced_len ||
+             (sam.base_offset < prompt.size() && prompt[sam.base_offset] != sam.tokens[0]))) {
+            spec->session_sam.append_span(sam.tokens);
+        }
+        sam.sync(prompt, /*verify_full=*/ true);
     }
     if (seq_id >= 0 && (size_t) seq_id < spec->streak_acc_ema.size()) {
         spec->streak_acc_ema[seq_id] = 0.0f;
@@ -6578,7 +6585,11 @@ void common_speculative_draft(common_speculative * spec) {
                         common_speculative_dspark_suffix_extend_enabled()) {
                     dsv41_sam * sam = (seq_id >= 0 && (size_t) seq_id < spec->sams.size())
                             ? &spec->sams[seq_id] : nullptr;
-                    if (common_speculative_dspark_suffix_extend(dp, spec->vocab_tgt, spec->dspark_extend_cap, sam) && sam != nullptr) {
+                    bool ext_ok = common_speculative_dspark_suffix_extend(dp, spec->vocab_tgt, spec->dspark_extend_cap, sam);
+                    if (!ext_ok && spec->session_sam.tokens.size() >= 16) {
+                        ext_ok = common_speculative_dspark_suffix_extend(dp, spec->vocab_tgt, spec->dspark_extend_cap, &spec->session_sam);
+                    }
+                    if (ext_ok && sam != nullptr) {
                         spec->sam_extends++;
                     }
                     if (dp.result_tree && !dp.result_tree->tokens.empty() &&
