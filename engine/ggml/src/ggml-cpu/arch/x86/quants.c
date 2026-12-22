@@ -1568,15 +1568,21 @@ GGML_MXFP4_STRATA_DEFINE_ROWS(6)
 
 void ggml_vec_dot_mxfp4_q8_0_strata_rows(int n, float * const * GGML_RESTRICT dst_cols, int64_t r0, int64_t r1,
         const char * GGML_RESTRICT w, size_t rb, const uint8_t * const * GGML_RESTRICT acts, int n_y) {
-    for (int i0 = 0; i0 < n_y; i0 += 6) {
-        const int c = n_y - i0 < 6 ? n_y - i0 : 6;
-        switch (c) {
-            case 1: ggml_mxfp4_strata_rows_1(n, dst_cols + i0, r0, r1, w, rb, acts + i0); break;
-            case 2: ggml_mxfp4_strata_rows_2(n, dst_cols + i0, r0, r1, w, rb, acts + i0); break;
-            case 3: ggml_mxfp4_strata_rows_3(n, dst_cols + i0, r0, r1, w, rb, acts + i0); break;
-            case 4: ggml_mxfp4_strata_rows_4(n, dst_cols + i0, r0, r1, w, rb, acts + i0); break;
-            case 5: ggml_mxfp4_strata_rows_5(n, dst_cols + i0, r0, r1, w, rb, acts + i0); break;
-            default: ggml_mxfp4_strata_rows_6(n, dst_cols + i0, r0, r1, w, rb, acts + i0); break;
+    // i499 (Pillar A, 100% bit-exact): L2-resident row tiling (64 rows ~70-140 KiB << 1 MiB L2)
+    // eliminates 2x-6x DDR4 weight re-reads on n_y=7..32 with 0 YMM spills and 0 ZMM instructions!
+    const int64_t r_tile = (n_y > 6) ? 64 : (r1 - r0);
+    for (int64_t rb_i = r0; rb_i < r1; rb_i += r_tile) {
+        const int64_t rt_end = (rb_i + r_tile < r1) ? (rb_i + r_tile) : r1;
+        for (int i0 = 0; i0 < n_y; i0 += 6) {
+            const int c = n_y - i0 < 6 ? n_y - i0 : 6;
+            switch (c) {
+                case 1: ggml_mxfp4_strata_rows_1(n, dst_cols + i0, rb_i, rt_end, w, rb, acts + i0); break;
+                case 2: ggml_mxfp4_strata_rows_2(n, dst_cols + i0, rb_i, rt_end, w, rb, acts + i0); break;
+                case 3: ggml_mxfp4_strata_rows_3(n, dst_cols + i0, rb_i, rt_end, w, rb, acts + i0); break;
+                case 4: ggml_mxfp4_strata_rows_4(n, dst_cols + i0, rb_i, rt_end, w, rb, acts + i0); break;
+                case 5: ggml_mxfp4_strata_rows_5(n, dst_cols + i0, rb_i, rt_end, w, rb, acts + i0); break;
+                default: ggml_mxfp4_strata_rows_6(n, dst_cols + i0, rb_i, rt_end, w, rb, acts + i0); break;
+            }
         }
     }
 }

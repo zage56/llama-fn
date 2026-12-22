@@ -6570,7 +6570,10 @@ void common_speculative_draft(common_speculative * spec) {
                 tail[p_take] = dp.id_last;
 
                 int32_t max_draft = (dp.n_max > 0) ? std::min<int32_t>(ndraft, dp.n_max) : ndraft;
-                if (burst_active) {
+                // i499 (100% lossless Warm-Only SAM B=24..32): Cap non-burst SAM at 15; unlock >15 ONLY when burst_active!
+                if (!burst_active) {
+                    max_draft = std::min<int32_t>(max_draft, 15);
+                } else {
                     max_draft = std::min<int32_t>(max_draft, spec->sam_ndraft);
                 }
                 if (max_draft < 3) {
@@ -6583,6 +6586,10 @@ void common_speculative_draft(common_speculative * spec) {
                 if (!sam_hit && spec->session_sam.tokens.size() >= 16) {
                     sam_hit = spec->session_sam.query(tail.data(), tail_len, max_draft, match_len, sam_out, skip_l, spec->vocab_tgt) &&
                             match_len >= skip_l && (int32_t) sam_out.size() >= 3;
+                }
+                // i499: Require strong exact match (match_len >= 6) before emitting >15 SAM draft tokens
+                if (sam_hit && sam_out.size() > 15 && match_len < 6) {
+                    sam_out.resize(15);
                 }
                 if (sam_hit) {
                     *dp.result = std::move(sam_out);
