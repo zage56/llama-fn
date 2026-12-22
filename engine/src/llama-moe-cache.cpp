@@ -6432,7 +6432,8 @@ struct llama_moe_cache::impl {
                                 fclose(f);
                                 return (uint64_t) v;
                             };
-                            const uint64_t ttm_lim = read_u64("/sys/module/ttm/parameters/pages_limit", 12582912ULL);
+                            // i475.1: If /sys/module/ttm/parameters/pages_limit is absent on this kernel, do not artificially block hipHostRegister
+                            const uint64_t ttm_lim = read_u64("/sys/module/ttm/parameters/pages_limit", UINT64_MAX);
                             const uint64_t numa_bal = read_u64("/proc/sys/kernel/numa_balancing", 1ULL);
                             constexpr unsigned int kHipHostRegisterMapped = 0x03u; // hipHostRegisterPortable | hipHostRegisterMapped
                             const int gpu_node = devices[g.id].numa_node;
@@ -8017,13 +8018,15 @@ struct llama_moe_cache::impl {
                 const int32_t tot_s    = (int32_t) gud_g->gud_bank->ne[3];
                 const int32_t need_s   = (int32_t) ((need_bytes + slot_nb - 1) / slot_nb);
                 const int32_t new_cap  = std::max<int32_t>(0, tot_s - need_s);
+                const int32_t lru_end  = gud_g->n_slots - gud_g->lru.n_ephemeral;
                 if (gud_g->borrowed_from_slot >= 0) {
                     if (new_cap < gud_g->borrowed_from_slot) {
-                        gud_g->lru.evict_slot_range(new_cap, gud_g->borrowed_from_slot);
+                        const int32_t hi = std::min(gud_g->borrowed_from_slot, lru_end);
+                        if (new_cap < hi) { gud_g->lru.evict_slot_range(new_cap, hi); }
                         gud_g->borrowed_from_slot = new_cap;
                     }
                 } else {
-                    gud_g->lru.evict_slot_range(new_cap, gud_g->n_slots);
+                    if (new_cap < lru_end) { gud_g->lru.evict_slot_range(new_cap, lru_end); }
                     gud_g->borrowed_from_slot = new_cap;
                 }
                 vram_borrowed = true;
