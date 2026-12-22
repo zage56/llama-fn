@@ -2205,20 +2205,22 @@ static void ggml_compute_forward_mul_mat_id_impl(
             static int s_numa_no_remote = -1;
             if (s_numa_no_remote < 0) {
                 const char * e = getenv("LLAMA_CPU_NUMA_NO_REMOTE");
-                s_numa_no_remote = (e && atoi(e) != 0) ? 1 : 0; // i388 (D10): opt-in (default OFF; A/B showed no warm win)
+                // i455 (Lever A): Default ON when both NUMA sockets have balanced local work (eliminates cross-UPI race)
+                s_numa_no_remote = (e && *e) ? (atoi(e) != 0 ? 1 : 0) : 1;
             }
             const int my_node = ith % 2;
             for (int phase = 0; phase < n_phases; ++phase) {
                 int skip_remote = 0;
                 if (s_numa_no_remote) {
-                    int has_n0 = 0, has_n1 = 0;
+                    int cnt_n0 = 0, cnt_n1 = 0;
                     for (int ki = 0; ki < n_act; ++ki) {
                         if (n_phases == 2 && (phase2_flag[ki] != 0) != (phase == 1)) {
                             continue;
                         }
-                        if (act_a[ki] >= (int) n_half0) { has_n1 = 1; } else { has_n0 = 1; }
+                        if (act_a[ki] >= (int) n_half0) { cnt_n1++; } else { cnt_n0++; }
                     }
-                    skip_remote = (has_n0 && has_n1);
+                    // Skip cross-UPI remote stealing whenever both sockets have balanced local work
+                    skip_remote = (cnt_n0 > 0 && cnt_n1 > 0 && abs(cnt_n0 - cnt_n1) <= 1);
                 }
                 for (int pass = 0; pass < (skip_remote ? 1 : 2); ++pass) {
                     for (int ki = 0; ki < n_act; ++ki) {
@@ -2354,13 +2356,17 @@ static void ggml_compute_forward_mul_mat_id_impl(
             }
             ggml_compute_forward_mul_mat_id_scale(params, dst);
             if (dst2) { ggml_compute_forward_mul_mat_id_scale(params, dst2); }
-            // i443: Execute fused down_exps directly from Q8_0 blocks already quantized into params->wdata (1 barrier, 0 float DRAM pass!)
+            // i443 + i455: Execute fused down_exps directly from Q8_0 blocks already quantized into params->wdata
+            // Reap deferred down projection CQEs (which streamed from NVMe in parallel with gate+up+SwiGLU!)
             if (glu_node != NULL && down_node != NULL) {
+                const struct ggml_tensor * ds0 = down_node->src[0];
+                if (ith == 0 && g_ram_hook_wait_slots != NULL) {
+                    g_ram_hook_wait_slots(g_ram_hook_ctx, ds0, act_a, NULL, n_act);
+                }
                 for (int k = ith; k < n_act; k += nth) {
                     *(atomic_int *)(atomic_current_chunk + k) = 0;
                 }
                 ggml_barrier(params->threadpool);
-                const struct ggml_tensor * ds0 = down_node->src[0];
                 const int64_t d_nr0 = ds0->ne[1];
                 const size_t d_row_size = ggml_row_size(vec_dot_type, ds0->ne[0]);
                 const bool d_src1_cont = true;
@@ -2371,7 +2377,16 @@ static void ggml_compute_forward_mul_mat_id_impl(
                 int64_t d_dr0 = (d_nr0 + d_nchunk0 - 1) / d_nchunk0;
                 if (d_dr0 > 4) { d_dr0 = (d_dr0 + 3) & ~3LL; }
                 for (int phase = 0; phase < n_phases; ++phase) {
-                    for (int pass = 0; pass < 2; ++pass) {
+                    int d_skip_remote = 0;
+                    if (s_numa_no_remote) {
+                        int cnt_n0 = 0, cnt_n1 = 0;
+                        for (int ki = 0; ki < n_act; ++ki) {
+                            if (n_phases == 2 && (phase2_flag[ki] != 0) != (phase == 1)) { continue; }
+                            if (act_a[ki] >= (int) n_half0) { cnt_n1++; } else { cnt_n0++; }
+                        }
+                        d_skip_remote = (cnt_n0 > 0 && cnt_n1 > 0 && abs(cnt_n0 - cnt_n1) <= 1);
+                    }
+                    for (int pass = 0; pass < (d_skip_remote ? 1 : 2); ++pass) {
                         for (int ki = 0; ki < n_act; ++ki) {
                             const int k = (pass == 0) ? ki : (n_act - 1 - ki);
                             if (n_phases == 2 && (phase2_flag[k] != 0) != (phase == 1)) { continue; }

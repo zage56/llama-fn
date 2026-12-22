@@ -1387,10 +1387,13 @@ struct linux_uring_ctx {
         return ret >= 0;
     }
 
-    template <typename OnDone>
-    bool drive_async_locked(async_state & st, OnDone && on_done) {
+    template <typename OnDone, typename StopPred>
+    bool drive_async_locked(async_state & st, OnDone && on_done, StopPred && should_stop) {
         const uint32_t max_inflight = std::max<uint32_t>(1, std::min<uint32_t>(128, sq_entries / 2));
         while (st.inflight > 0 || (st.ok && (st.next_idx < st.reqs.size() || !st.retry_q.empty()))) {
+            if (should_stop()) {
+                return st.ok;
+            }
             uint32_t submitted = 0;
             if (st.ok) {
                 const uint32_t cap = std::min<uint32_t>(max_inflight, st.inflight + sq_free());
@@ -1466,6 +1469,9 @@ struct linux_uring_ctx {
                 }
             }
             __atomic_store_n(cq_head, head, __ATOMIC_RELEASE);
+            if (should_stop()) {
+                return st.ok;
+            }
         }
         if (!st.ok) {
             st.retry_q.clear();
@@ -1478,6 +1484,22 @@ struct linux_uring_ctx {
             }
         }
         return st.ok;
+    }
+
+    template <typename OnDone>
+    bool drive_async_locked(async_state & st, OnDone && on_done) {
+        return drive_async_locked(st, std::forward<OnDone>(on_done), [] { return false; });
+    }
+
+    template <typename OnDone, typename StopPred>
+    bool reap_async_until(async_state & st, OnDone && on_done, StopPred && should_stop) {
+        if (st.reqs.empty()) { return true; }
+        std::lock_guard<std::mutex> lock(mu);
+        if (ring_fd < 0) {
+            st.ok = false;
+            return false;
+        }
+        return drive_async_locked(st, std::forward<OnDone>(on_done), std::forward<StopPred>(should_stop));
     }
 
     // Non-blocking submit of up to sq_entries reads; call reap_async later to complete
@@ -7242,6 +7264,7 @@ struct llama_moe_cache::impl {
         size_t          src_sz;
         size_t          skew;
         bool            is_bounce;
+        bool            is_gu;
     };
     struct async_pop_state {
         std::mutex                       mu;
@@ -7253,6 +7276,7 @@ struct llama_moe_cache::impl {
 #if defined(__linux__) && defined(LLAMA_HAVE_LINUX_IO_URING)
         linux_uring_ctx::async_state     uring_st;
 #endif
+        int32_t                          gu_rem_reads = 0;
         bool                             active = false;
 
         ~async_pop_state() {
@@ -7330,46 +7354,63 @@ struct llama_moe_cache::impl {
         pop_st.metas.reserve(max_reqs);
         pop_st.uring_st.reqs.clear();
         pop_st.uring_st.reqs.reserve(max_reqs);
+        pop_st.gu_rem_reads = 0;
         size_t boff = 0;
         for (size_t ii = 0; ii < items.size(); ++ii) {
             const auto & it = items[ii];
-            const layer & l = layers[it.il];
             pop_st.items[ii] = { it.il, it.e, it.ram_slot, 0 };
-            for (size_t ip = 0; ip < n_ip; ++ip) {
-                const ggml_tensor * w = l.experts[ip];
-                ggml_tensor * rb = g.ram.banks[ip];
-                const size_t src_sz = llama_moe_expert_bytes(w);
-                const uint8_t * src_p = (const uint8_t *) w->data + (size_t) it.e * w->nb[2];
-                uint8_t * dst_p = (uint8_t *) rb->data + (size_t) it.ram_slot * rb->nb[2];
-                const moe_cache_reader::file * f = reader->find(src_p, src_sz);
-                if (f == nullptr || f->align == 0) {
-                    std::memcpy(dst_p, src_p, src_sz);
-                    continue;
+        }
+        // i455 (Lever A): Queue (gate, up) SQEs FIRST and (down) SQEs LAST so CPU can compute
+        // gate+up+SwiGLU->Q8_0 while NVMe finishes streaming down (1/3 of expert bytes) in parallel!
+        const size_t n_passes_ip = (n_ip == 3) ? 2 : 1;
+        for (size_t pass_ip = 0; pass_ip < n_passes_ip; ++pass_ip) {
+            for (size_t ii = 0; ii < items.size(); ++ii) {
+                const auto & it = items[ii];
+                const layer & l = layers[it.il];
+                const size_t ip_beg = (n_ip == 3) ? (pass_ip == 0 ? 0 : 2) : 0;
+                const size_t ip_end = (n_ip == 3) ? (pass_ip == 0 ? 2 : 3) : n_ip;
+                for (size_t ip = ip_beg; ip < ip_end; ++ip) {
+                    const ggml_tensor * w = l.experts[ip];
+                    ggml_tensor * rb = g.ram.banks[ip];
+                    const size_t src_sz = llama_moe_expert_bytes(w);
+                    const uint8_t * src_p = (const uint8_t *) w->data + (size_t) it.e * w->nb[2];
+                    uint8_t * dst_p = (uint8_t *) rb->data + (size_t) it.ram_slot * rb->nb[2];
+                    const moe_cache_reader::file * f = reader->find(src_p, src_sz);
+                    if (f == nullptr || f->align == 0) {
+                        std::memcpy(dst_p, src_p, src_sz);
+                        continue;
+                    }
+                    const size_t offs = (size_t) (src_p - f->addr);
+                    const size_t skew = offs & (f->align - 1);
+                    const bool direct_ok = (skew == 0) && ((src_sz & (f->align - 1)) == 0) &&
+                        (((uintptr_t) dst_p & (f->align - 1)) == 0);
+                    size_t ast, n_read, n_need;
+                    uint8_t * rbuf;
+                    if (direct_ok) {
+                        ast    = offs;
+                        n_read = src_sz;
+                        n_need = std::min(n_read, f->size - ast);
+                        rbuf   = dst_p;
+                    } else {
+                        ast    = offs - skew;
+                        n_read = GGML_PAD(skew + src_sz, f->align);
+                        n_need = std::min(n_read, f->size - ast);
+                        rbuf   = pop_st.bounce_mem + boff;
+                        boff  += n_read;
+                    }
+                    const bool is_gu = (n_ip != 3) || (ip < 2);
+                    pop_st.items[ii].rem_reads++;
+                    if (is_gu) {
+                        pop_st.gu_rem_reads++;
+                    }
+                    pop_st.metas.push_back({ (int32_t) ii, dst_p, src_p, src_sz, skew, !direct_ok, is_gu });
+                    pop_st.uring_st.reqs.push_back({ f->fd, rbuf, n_read, n_need, ast, f->align });
                 }
-                const size_t offs = (size_t) (src_p - f->addr);
-                const size_t skew = offs & (f->align - 1);
-                const bool direct_ok = (skew == 0) && ((src_sz & (f->align - 1)) == 0) &&
-                    (((uintptr_t) dst_p & (f->align - 1)) == 0);
-                size_t ast, n_read, n_need;
-                uint8_t * rbuf;
-                if (direct_ok) {
-                    ast    = offs;
-                    n_read = src_sz;
-                    n_need = std::min(n_read, f->size - ast);
-                    rbuf   = dst_p;
-                } else {
-                    ast    = offs - skew;
-                    n_read = GGML_PAD(skew + src_sz, f->align);
-                    n_need = std::min(n_read, f->size - ast);
-                    rbuf   = pop_st.bounce_mem + boff;
-                    boff  += n_read;
-                }
-                pop_st.items[ii].rem_reads++;
-                pop_st.metas.push_back({ (int32_t) ii, dst_p, src_p, src_sz, skew, !direct_ok });
-                pop_st.uring_st.reqs.push_back({ f->fd, rbuf, n_read, n_need, ast, f->align });
             }
+        }
+        for (size_t ii = 0; ii < items.size(); ++ii) {
             if (pop_st.items[ii].rem_reads > 0) {
-                g.ram.inflight[it.ram_slot].store(1, std::memory_order_release);
+                g.ram.inflight[items[ii].ram_slot].store(1, std::memory_order_release);
             }
         }
         if (pop_st.uring_st.reqs.empty()) {
@@ -7400,6 +7441,67 @@ struct llama_moe_cache::impl {
 #endif
     }
 
+    void reap_populate_ram_gu_only() {
+#if defined(__linux__) && defined(LLAMA_HAVE_LINUX_IO_URING)
+        std::lock_guard<std::mutex> pop_lk(pop_st.mu);
+        if (!pop_st.active || pop_st.gu_rem_reads <= 0) { return; }
+        group * g = pop_st.g;
+        auto on_done = [&](size_t idx, bool ok) {
+            const auto & m = pop_st.metas[idx];
+            if (ok) {
+                if (m.is_bounce) {
+                    std::memcpy(m.dst_p, pop_st.uring_st.reqs[idx].buf + m.skew, m.src_sz);
+                }
+                reader->bytes.fetch_add(m.src_sz, std::memory_order_relaxed);
+            } else {
+                if (!reader || !reader->read_to_host(m.src_p, m.src_sz, m.dst_p)) {
+                    std::memcpy(m.dst_p, m.src_p, m.src_sz);
+                }
+            }
+            if (m.is_gu && pop_st.gu_rem_reads > 0) {
+                pop_st.gu_rem_reads--;
+            }
+            auto & im = pop_st.items[m.item_idx];
+            if (--im.rem_reads == 0 && g != nullptr && g->ram.inflight &&
+                im.ram_slot >= 0 && im.ram_slot < g->ram.n_slots) {
+                g->ram.inflight[im.ram_slot].store(0, std::memory_order_release);
+            }
+        };
+        if (reader && reader->uring_pop) {
+            reader->uring_pop->reap_async_until(pop_st.uring_st, on_done, [&]() {
+                return pop_st.gu_rem_reads <= 0;
+            });
+        }
+        if (pop_st.uring_st.inflight == 0 && pop_st.uring_st.next_idx >= pop_st.uring_st.reqs.size() && pop_st.uring_st.retry_q.empty()) {
+            if (g != nullptr && g->ram.inflight) {
+                for (const auto & im : pop_st.items) {
+                    if (im.rem_reads > 0 && im.ram_slot >= 0 && im.ram_slot < g->ram.n_slots) {
+                        g->ram.inflight[im.ram_slot].store(0, std::memory_order_release);
+                    }
+                }
+            }
+            pop_st.active = false;
+            pop_st_inflight.store(false, std::memory_order_release);
+            if (ram_warm_pending.load(std::memory_order_acquire) > 0) {
+                ram_admit_cv.notify_one();
+            }
+            pop_st.g = nullptr;
+            pop_st.items.clear();
+            pop_st.metas.clear();
+            pop_st.uring_st.reqs.clear();
+        }
+#endif
+    }
+
+    bool is_slot_in_pop_st(const group * g, int32_t slot) {
+        std::lock_guard<std::mutex> pop_lk(pop_st.mu);
+        if (!pop_st.active || pop_st.g != g) { return false; }
+        for (const auto & im : pop_st.items) {
+            if (im.ram_slot == slot) { return true; }
+        }
+        return false;
+    }
+
     void reap_populate_ram_async() {
 #if defined(__linux__) && defined(LLAMA_HAVE_LINUX_IO_URING)
         std::lock_guard<std::mutex> pop_lk(pop_st.mu);
@@ -7416,6 +7518,9 @@ struct llama_moe_cache::impl {
                 if (!reader || !reader->read_to_host(m.src_p, m.src_sz, m.dst_p)) {
                     std::memcpy(m.dst_p, m.src_p, m.src_sz);
                 }
+            }
+            if (m.is_gu && pop_st.gu_rem_reads > 0) {
+                pop_st.gu_rem_reads--;
             }
             auto & im = pop_st.items[m.item_idx];
             if (--im.rem_reads == 0 && g != nullptr && g->ram.inflight &&
@@ -7888,12 +7993,19 @@ struct llama_moe_cache::impl {
         const group * g = it->second;
         using clk = std::chrono::steady_clock;
         const clk::time_point tw0 = clk::now();
-        self->reap_populate_ram_async();
+        const bool is_gu_bank = (g->ram.banks.size() == 3) && (src0 == g->ram.banks[0] || src0 == g->ram.banks[1]);
+        if (is_gu_bank) {
+            self->reap_populate_ram_gu_only();
+        } else {
+            self->reap_populate_ram_async();
+        }
         if (wait_mask != nullptr) {
             for (int i = 0; i < n; ++i) {
                 if (wait_mask[i] != 0) {
                     const int32_t s = slots != nullptr ? slots[i] : i;
-                    g->ram.wait_inflight(s);
+                    if (!is_gu_bank || !self->is_slot_in_pop_st(g, s)) {
+                        g->ram.wait_inflight(s);
+                    }
                 }
             }
         }
