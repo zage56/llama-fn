@@ -2082,10 +2082,9 @@ static void ggml_compute_forward_mul_mat_id_impl(
         return;
     }
 
-    // i265/i352: Multi-token (2..16) compact + fused up+gate fast path:
-    // Eliminates 3841-slot atomic zeroing & empty-slot scans, quantizes src1 once for gate+up (and sparse active rows for down),
-    // and keeps chained Pass-2/3 DSpark batches (n_tok=9..16) on numa_sharded + strata_cache.
-    if (ids->ne[1] >= 2 && ids->ne[1] <= 16 && ne12 == ids->ne[1] && ne13 == 1 &&
+    // i265/i352/i493.1: Multi-token (2..32) compact + fused up+gate+SwiGLU+down NUMA-sharded fast path
+    // (extends to 32 tokens for i493 SAM-Gated B=32 decode verify; act_a/act_rows[512] hold 32*6=192 slots safely).
+    if (ids->ne[1] >= 2 && ids->ne[1] <= 32 && ne12 == ids->ne[1] && ne13 == 1 &&
         n_ids <= 32 && n_ids * ids->ne[1] <= 512 && n_ids * ids->ne[1] * (dst2 ? 2 : 1) <= n_as) {
         const int64_t n_tok = ids->ne[1];
         int32_t act_a[512];
