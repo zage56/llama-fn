@@ -127,6 +127,13 @@ struct moe_cache_lru {
     std::vector<int64_t> last_use; // [n_layer*n_expert] layer clock at the last use, -1 if not used
     std::vector<int64_t> clock;    // [n_layer] tokens seen by the layer (as added by plan() for each ubatch)
 
+    // i477 (100% lossless S6 W-TinyLFU): compact 15 KB per-expert frequency sketch with periodic halving
+    bool                 tinylfu_enable  = true;
+    int32_t              tinylfu_margin  = 2;
+    uint64_t             tinylfu_ops     = 0;
+    uint64_t             tinylfu_blocked = 0;
+    std::vector<uint8_t> tinylfu_freq; // [n_layer*n_expert]
+
     std::vector<uint32_t> seen; // [n_expert] seen[e] == seen_gen if expert e is selected by the current plan()
     uint32_t seen_gen = 0;
     std::vector<uint64_t> fill_gen; // [n_slots] protects newly filled slots from cross-layer eviction in same batch
@@ -168,6 +175,15 @@ struct moe_cache_lru {
         }
         crf.assign((size_t) n_layer*n_expert, 0.0f);
         last_use.assign((size_t) n_layer*n_expert, -1);
+        tinylfu_freq.assign((size_t) n_layer*n_expert, 0);
+        tinylfu_ops     = 0;
+        tinylfu_blocked = 0;
+        {
+            const char * te = getenv("LLAMA_MOE_TINYLFU");
+            tinylfu_enable = (te == nullptr || *te == '\0' || atoi(te) != 0);
+            const char * tm = getenv("LLAMA_MOE_TINYLFU_MARGIN");
+            tinylfu_margin = (tm != nullptr && *tm != '\0') ? std::clamp(atoi(tm), 0, 16) : 2;
+        }
         clock.assign(n_layer, 0);
         seen.assign(n_expert, 0);
         fill_gen.assign(n_slots, 0);
@@ -748,6 +764,14 @@ struct moe_cache_lru {
             const bool is_donly_miss = (n_zero > 0) && (slots[e] >= n_slots) && (draft_only != nullptr && draft_only[e] != 0);
             if (!is_donly_miss && !skip_crf) {
                 use(il, key);
+                if (tinylfu_enable && (size_t) key < tinylfu_freq.size()) {
+                    if (tinylfu_freq[key] < 255) {
+                        tinylfu_freq[key]++;
+                    }
+                    if ((++tinylfu_ops & 65535ULL) == 0ULL) {
+                        for (uint8_t & f : tinylfu_freq) { f >>= 1; }
+                    }
+                }
             }
             if (slots[e] < n_slots) {
                 if (adap_alloc && track_adap && n_tokens <= 16 && list_of[slots[e]] >= 0 && list_of[slots[e]] <= 1) {
@@ -861,6 +885,19 @@ struct moe_cache_lru {
                                 }
                             } else {
                                 allow_promo = (cand_crf > v_crf * eff_vict_ratio);
+                            }
+                            if (allow_promo && tinylfu_enable && v_key >= 0 && !tinylfu_freq.empty()) {
+                                const int32_t c_key = make_key(il, e);
+                                const int32_t old_il = key_layer(v_key);
+                                const bool starving_reclaim = adap_alloc && old_il >= 0 &&
+                                    n_res_layer[old_il] > target_layer[old_il] + 2 &&
+                                    n_res_layer[il] < target_layer[il];
+                                if (!starving_reclaim && (size_t) c_key < tinylfu_freq.size() && (size_t) v_key < tinylfu_freq.size()) {
+                                    if ((int32_t) tinylfu_freq[c_key] < (int32_t) tinylfu_freq[v_key] + tinylfu_margin) {
+                                        allow_promo = false;
+                                        tinylfu_blocked++;
+                                    }
+                                }
                             }
                             if (allow_promo) {
                                 commit_fill(il, e, s, draft_only, fills, skip_crf);
@@ -8723,9 +8760,17 @@ struct llama_moe_cache::impl {
         const bool burst_refill = fast_ram_h2d &&
             g.lru.adap_alloc && il >= 0 && il < (int32_t) g.lru.target_layer.size() &&
             g.lru.n_res_layer[il] < g.lru.target_layer[il];
-        const int32_t eff_ub_cap = burst_refill
+        const int32_t eff_ub_cap_raw = burst_refill
             ? (exact_fill_max + 8)
             : (fast_ram_h2d ? (exact_fill_max + (n_tok >= 4 ? 2 : 1)) : exact_fill_max);
+        // i477 (S6 W-TinyLFU): cap per-step H2D promotions to <= 4 (prevents multi-topic VRAM/PCIe thrash)
+        static const int32_t tinylfu_max_promo = [] {
+            const char * v = getenv("LLAMA_MOE_TINYLFU_MAX_PROMO");
+            return (v != nullptr && *v != '\0') ? std::clamp(atoi(v), 1, 16) : 4;
+        }();
+        const int32_t eff_ub_cap = (g.lru.tinylfu_enable && !burst_refill)
+            ? std::min<int32_t>(eff_ub_cap_raw, tinylfu_max_promo)
+            : eff_ub_cap_raw;
         const int32_t rem_fills = std::max<int32_t>(0, eff_ub_cap - ubatch_exact_fills);
         const int32_t layer_max_fills = !exact_gating ? 0 :
             (ubatch_exact_fills >= exact_fill_max ? std::min<int32_t>(1, rem_fills) : rem_fills);
