@@ -9212,6 +9212,11 @@ struct llama_moe_cache::impl {
                         continue;
                     }
                     if (has_weights && n_used <= 16) {
+                        static const float vram_care_tau = [] {
+                            const char * v = getenv("LLAMA_MOE_VRAM_CARE_TAU");
+                            return (v && *v) ? std::clamp((float) atof(v), 0.0f, 0.98f) : 0.0f;
+                        }();
+                        const bool use_vram_care = (vram_care_tau > 0.0f && !is_anchor);
                         float w_reg[16];
                         float w_tot = 0.0f, w_acc = 0.0f;
                         uint16_t admit = 0;
@@ -9220,7 +9225,12 @@ struct llama_moe_cache::impl {
                             if (e < 0 || e >= n_expert_model) { w_reg[k] = 0.0f; continue; }
                             w_reg[k] = weights_buf[t * n_used + k] * expert_contrib_scale(e);
                             w_tot += w_reg[k];
-                            const bool is_warm = (slots[e] < g.n_slots) || (g.ram.active() && g.ram.lookup(il, e) >= 0);
+                            // i495 (VRAM-Mass CARE): When vram_care_tau > 0 on interior layers (L2..L37, t>=1, risk<2),
+                            // seed admit with VRAM hits ONLY so tokens already covered >= vram_care_tau in VRAM skip
+                            // redundant Tier-2 RAM CPU experts (renormalized on GPU via renorm_dev)!
+                            const bool is_warm = use_vram_care
+                                ? (slots[e] < g.n_slots)
+                                : ((slots[e] < g.n_slots) || (g.ram.active() && g.ram.lookup(il, e) >= 0));
                             if (is_warm) {
                                 admit |= (uint16_t) (1u << k);
                                 w_acc += w_reg[k];
@@ -9232,13 +9242,23 @@ struct llama_moe_cache::impl {
                         const float sv_t = (commit_weight_on && !is_draft_model && t >= 0 && t < 16 && t < token_commit_n && token_commit_w[t] >= 0.0f)
                             ? token_commit_w[t] : 1.0f;
                         const float sv_delta = -0.15f * std::clamp(1.0f - sv_t, 0.0f, 1.0f);
-                        const float tau_eff = std::clamp(token_tau_mass_base + risk_delta + think_delta + sv_delta + depth_ramp, 0.50f, 0.88f);
+                        const float base_tau = use_vram_care ? vram_care_tau : token_tau_mass_base;
+                        const float tau_eff = std::clamp(base_tau + risk_delta + think_delta + sv_delta + depth_ramp, 0.50f, 0.90f);
                         if (w_acc < tau_eff * w_tot || admit == 0) {
                             int32_t cold_ord[16], n_cold = 0;
                             for (int32_t k = 0; k < n_used; ++k) {
                                 if (!(admit & (1u << k))) { cold_ord[n_cold++] = k; }
                             }
-                            std::sort(cold_ord, cold_ord + n_cold, [&](int32_t a, int32_t b) { return w_reg[a] > w_reg[b]; });
+                            std::sort(cold_ord, cold_ord + n_cold, [&](int32_t a, int32_t b) {
+                                if (use_vram_care) {
+                                    // Prefer RAM hits over SSD misses when filling remaining mass up to tau_eff
+                                    const int32_t ea = ids[t * n_used + a], eb = ids[t * n_used + b];
+                                    const bool ra = (ea >= 0 && ea < n_expert_model && g.ram.active() && g.ram.lookup(il, ea) >= 0);
+                                    const bool rb = (eb >= 0 && eb < n_expert_model && g.ram.active() && g.ram.lookup(il, eb) >= 0);
+                                    if (ra != rb) { return ra; }
+                                }
+                                return w_reg[a] > w_reg[b];
+                            });
                             for (int32_t c = 0; c < n_cold && (w_acc < tau_eff * w_tot || admit == 0); ++c) {
                                 const int32_t idx = cold_ord[c];
                                 admit |= (uint16_t) (1u << idx);
@@ -9290,7 +9310,15 @@ struct llama_moe_cache::impl {
                                             : (tat_draft_tau <= 0.0f && max_rel_w[f.expert] < tat_ram_tau));
                 const bool by_adap_k = !protected_e && do_adap_k && !adap_k_keep_cpu[f.expert];
                 const bool by_dyn_sg = !protected_e && do_dyn_sg && min_rank[f.expert] > 0;
-                if (by_rank || by_wt || by_ssd_tail || by_tat_ram || by_adap_k || by_dyn_sg) {
+                static const float vram_care_tau_chk = [] {
+                    const char * v = getenv("LLAMA_MOE_VRAM_CARE_TAU");
+                    return (v && *v) ? std::clamp((float) atof(v), 0.0f, 0.98f) : 0.0f;
+                }();
+                // i495 (VRAM-Mass CARE): When vram_care_tau > 0 on interior layers (L2..L37), skip any unprotected
+                // CPU RAM expert whose tokens are already covered >= vram_care_tau by VRAM (t==0, L0/1/38/39,
+                // RISK_CRITICAL syntax tokens, and needed RAM hits are all protected_e = true!).
+                const bool by_vram_care = !protected_e && use_b1_b2 && vram_care_tau_chk > 0.0f && !is_anchor && min_rank[f.expert] >= 1;
+                if (by_rank || by_wt || by_ssd_tail || by_tat_ram || by_adap_k || by_dyn_sg || by_vram_care) {
                     skip_mark[f.expert] = 1;
                     n_skip_layer++;
                     if (by_dyn_sg) {
