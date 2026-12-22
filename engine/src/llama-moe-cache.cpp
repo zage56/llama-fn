@@ -9314,9 +9314,10 @@ struct llama_moe_cache::impl {
                     const char * v = getenv("LLAMA_MOE_VRAM_CARE_TAU");
                     return (v && *v) ? std::clamp((float) atof(v), 0.0f, 0.98f) : 0.0f;
                 }();
-                // i495 + i495.1 (VRAM-Mass CARE): Keep rank 0 & rank 1 (Top-2) 100% exact on RAM; only skip
-                // unprotected rank >= 2 interior RAM hits whose tokens are already covered >= vram_care_tau by VRAM!
-                const bool by_vram_care = !protected_e && use_b1_b2 && vram_care_tau_chk > 0.0f && !is_anchor && min_rank[f.expert] >= 2;
+                // i495 (VRAM-Mass CARE): When vram_care_tau > 0 on interior layers (L2..L37), skip any unprotected
+                // CPU RAM expert whose tokens are already covered >= vram_care_tau by VRAM (t==0, L0/1/38/39,
+                // RISK_CRITICAL syntax tokens, and needed RAM hits are all protected_e = true!).
+                const bool by_vram_care = !protected_e && use_b1_b2 && vram_care_tau_chk > 0.0f && !is_anchor && min_rank[f.expert] >= 1;
                 if (by_rank || by_wt || by_ssd_tail || by_tat_ram || by_adap_k || by_dyn_sg || by_vram_care) {
                     skip_mark[f.expert] = 1;
                     n_skip_layer++;
