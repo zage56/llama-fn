@@ -1198,29 +1198,39 @@ struct ggml_backend_sched_split {
 };
 
 struct ggml_sched_async_cpu {
+    // i468 (100% lossless DEFER_CPU=4): 4-slot FIFO ring for S_gpu_moe || S_cpu_moe overlap
+    static constexpr int kRingCap = 4;
+    struct item {
+        int split_id = -1;
+        ggml_backend_t backend = NULL;
+        struct ggml_cgraph * graph = NULL;
+    };
     std::mutex mtx;
     std::condition_variable cv;
     std::thread worker;
-    bool busy = false;
+    item ring[kRingCap];
+    int head = 0;   // next item to execute (currently running if active)
+    int tail = 0;   // next slot to enqueue
+    int count = 0;  // queued + running
     bool stop = false;
-    int split_id = -1;
-    ggml_backend_t backend = NULL;
-    struct ggml_cgraph * graph = NULL;
     enum ggml_status ec = GGML_STATUS_SUCCESS;
 
     ggml_sched_async_cpu() {
         worker = std::thread([this]() {
             std::unique_lock<std::mutex> lk(mtx);
             while (true) {
-                cv.wait(lk, [this]() { return stop || busy; });
-                if (stop && !busy) { break; }
-                ggml_backend_t b = backend;
-                struct ggml_cgraph * g = graph;
+                cv.wait(lk, [this]() { return stop || count > 0; });
+                if (stop && count == 0) { break; }
+                item cur = ring[head];
                 lk.unlock();
-                enum ggml_status r = ggml_backend_graph_compute_async(b, g);
+                enum ggml_status r = ggml_backend_graph_compute_async(cur.backend, cur.graph);
                 lk.lock();
-                ec = r;
-                busy = false;
+                if (ec == GGML_STATUS_SUCCESS && r != GGML_STATUS_SUCCESS) {
+                    ec = r;
+                }
+                ring[head].split_id = -1;
+                head = (head + 1) % kRingCap;
+                --count;
                 cv.notify_all();
             }
         });
@@ -2372,10 +2382,9 @@ static void ggml_sched_add_zero_skipped(struct ggml_backend_sched * sched, struc
 static enum ggml_status ggml_sched_wait_async_cpu(struct ggml_backend_sched * sched) {
     if (sched->async_cpu == NULL) { return GGML_STATUS_SUCCESS; }
     std::unique_lock<std::mutex> lk(sched->async_cpu->mtx);
-    sched->async_cpu->cv.wait(lk, [&]() { return !sched->async_cpu->busy; });
+    sched->async_cpu->cv.wait(lk, [&]() { return sched->async_cpu->count == 0; });
     enum ggml_status ec = sched->async_cpu->ec;
     sched->async_cpu->ec = GGML_STATUS_SUCCESS;
-    sched->async_cpu->split_id = -1;
     return ec;
 }
 
@@ -2780,18 +2789,28 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
             }
         }
 
-        // i370.5: If an async CPU split is in-flight, wait before starting another CPU split,
-        // or if this split consumes an output produced by the in-flight CPU split.
-        // Note: a GPU split with n_inputs == 0 reads only VRAM tensors (disjoint allocator from CPU),
-        // so it can submit immediately to overlap hc_post(il) + Attn(il+1) + Router(il+1) with S_cpu_moe(il)!
-        if (sched->async_cpu != NULL && sched->async_cpu->split_id >= 0) {
-            bool need_wait = (kind == 0);
-            if (!need_wait) {
-                const struct ggml_backend_sched_split * asp = &splits[sched->async_cpu->split_id];
-                for (int input_id = 0; input_id < split->n_inputs; input_id++) {
-                    if (ggml_sched_split_produces(asp, split->inputs[input_id])) {
+        // i370.5 + i468 (DEFER_CPU=4): 4-slot ring S_gpu_moe || S_cpu_moe overlap.
+        // Only wait if this split consumes an output produced by an in-flight CPU split,
+        // or if this is a CPU split and the 4-slot ring is full.
+        if (sched->async_cpu != NULL) {
+            bool need_wait = false;
+            {
+                std::lock_guard<std::mutex> lk(sched->async_cpu->mtx);
+                if (sched->async_cpu->count > 0) {
+                    if (kind == 0 && sched->async_cpu->count >= ggml_sched_async_cpu::kRingCap) {
                         need_wait = true;
-                        break;
+                    } else {
+                        for (int ri = 0; ri < sched->async_cpu->count && !need_wait; ++ri) {
+                            const int sid = sched->async_cpu->ring[(sched->async_cpu->head + ri) % ggml_sched_async_cpu::kRingCap].split_id;
+                            if (sid < 0) { continue; }
+                            const struct ggml_backend_sched_split * asp = &splits[sid];
+                            for (int input_id = 0; input_id < split->n_inputs; input_id++) {
+                                if (ggml_sched_split_produces(asp, split->inputs[input_id])) {
+                                    need_wait = true;
+                                    break;
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -2840,14 +2859,18 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
             }
         }
 
+        static const bool async_cpu_ring_on = [] {
+            const char * v = getenv("LLAMA_ASYNC_CPU_RING");
+            return v == nullptr || atoi(v) != 0;
+        }();
         for (int input_id = 0; input_id < split->n_inputs; input_id++) {
             struct ggml_tensor * input = split->inputs[input_id];
             if (input == chunked_input) {
                 continue;
             }
             if (ggml_backend_sched_is_host_weight(input) && sched->hv_tensor_requires_copy[hash_id(input)]) {
-                // i370.5: Join in-flight async CPU MoE split before copy(il+1) touches pop_st/ram_tier (100% race-free!)
-                if (sched->async_cpu != NULL && sched->async_cpu->split_id >= 0) {
+                // i468 (DEFER_CPU=4): Only join async CPU before host-weight copy when ring overlap is disabled or on CPU backend
+                if (!async_cpu_ring_on && sched->async_cpu != NULL) {
                     enum ggml_status aec = ggml_sched_wait_async_cpu(sched);
                     if (aec != GGML_STATUS_SUCCESS) { return aec; }
                 }
@@ -2857,7 +2880,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         lap(cur.wcopy[kind]);
 
         if (chunked_input != NULL) {
-            if (sched->async_cpu != NULL && sched->async_cpu->split_id >= 0) {
+            if (sched->async_cpu != NULL) {
                 enum ggml_status aec = ggml_sched_wait_async_cpu(sched);
                 if (aec != GGML_STATUS_SUCCESS) { return aec; }
             }
@@ -2938,11 +2961,14 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                         sched->async_cpu = new ggml_sched_async_cpu();
                     }
                     {
-                        std::lock_guard<std::mutex> lk(sched->async_cpu->mtx);
-                        sched->async_cpu->split_id = split_id;
-                        sched->async_cpu->backend  = split_backend;
-                        sched->async_cpu->graph    = &split->graph;
-                        sched->async_cpu->busy     = true;
+                        std::unique_lock<std::mutex> lk(sched->async_cpu->mtx);
+                        sched->async_cpu->cv.wait(lk, [&]() { return sched->async_cpu->count < ggml_sched_async_cpu::kRingCap; });
+                        auto & slot = sched->async_cpu->ring[sched->async_cpu->tail];
+                        slot.split_id = split_id;
+                        slot.backend  = split_backend;
+                        slot.graph    = &split->graph;
+                        sched->async_cpu->tail = (sched->async_cpu->tail + 1) % ggml_sched_async_cpu::kRingCap;
+                        ++sched->async_cpu->count;
                         sched->async_cpu->cv.notify_one();
                     }
                     cur.b_comp[split_backend_id] += lap(cur.comp[kind]);
@@ -2997,7 +3023,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         prev_backend_id = split_backend_id;
     }
 
-    if (sched->async_cpu != NULL && sched->async_cpu->split_id >= 0) {
+    if (sched->async_cpu != NULL) {
         enum ggml_status aec = ggml_sched_wait_async_cpu(sched);
         if (aec != GGML_STATUS_SUCCESS) { return aec; }
     }

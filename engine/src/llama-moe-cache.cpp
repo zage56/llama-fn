@@ -8440,10 +8440,10 @@ struct llama_moe_cache::impl {
                                  ggml_is_contiguous(wt_t) && wt_t->type == GGML_TYPE_F32 &&
                                  ggml_nelements(wt_t) == (int64_t) ids.size();
         const size_t wt_nb = has_weights ? ggml_nbytes(wt_t) : 0;
-        // i416.1 + i420: Try HIP-graph-safe coherent router mailbox first (zero SDMA D2H, zero KFD ioctl!)
-        // Unwrap RESHAPE/CONT/VIEW so n_tok > 1 (where selected_experts is ggml_cont'd) matches argsort->data published by topk_moe_cuda.
+        // i416.1 + i420 + i468: Try HIP-graph-safe coherent router mailbox first (zero SDMA D2H, zero KFD ioctl!)
+        // Even when has_pred is true, prefer zero-sync mailbox for ids+weights (skipping optional lookahead D2H sync).
         bool used_mailbox = false;
-        if (!has_pred && n_tok <= 16 && devices[g.id].read_router_mailbox_fn != nullptr) {
+        if (n_tok <= 16 && devices[g.id].read_router_mailbox_fn != nullptr) {
             if (has_weights) {
                 weights_buf.resize(ids.size());
             }
@@ -8488,7 +8488,7 @@ struct llama_moe_cache::impl {
             uint8_t * pin_pred = pin_sel ? (pin_sel + GGML_PAD(sel_nb, 64)) : nullptr;
             uint8_t * pin_wt   = pin_pred ? (pin_pred + GGML_PAD(pred_nb, 64)) : nullptr;
             ggml_backend_tensor_get_async(backend, sel, pin_sel ? (void *) pin_sel : (void *) ids.data(), 0, sel_nb);
-            if (has_pred) {
+            if (has_pred && !used_mailbox) {
                 pred_ids_buf.resize(ggml_nelements(pred_t));
                 ggml_backend_tensor_get_async(backend, pred_t, pin_pred ? (void *) pin_pred : (void *) pred_ids_buf.data(), 0, pred_nb);
             }
@@ -9525,7 +9525,7 @@ struct llama_moe_cache::impl {
                     }
                 }
             }
-            if (has_pred) {
+            if (has_pred && !used_mailbox) {
                 const int32_t nl = il + lookahead_dist;
                 const layer & ln = layers[nl];
                 group & gn = groups[ln.ig];
