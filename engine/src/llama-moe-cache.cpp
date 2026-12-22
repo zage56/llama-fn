@@ -2265,10 +2265,11 @@ struct llama_moe_cache::impl {
     // a GPU with its own budget and banks, it caches the layers assigned to it
     using requant_set_fn = bool (*)(ggml_backend_t, ggml_tensor *, const void *, size_t, int, size_t, int64_t);
     using read_router_mailbox_fn_t = bool (*)(ggml_backend_t, const void *, const void *, int32_t *, size_t, float *);
-    using h2d_begin_fn_t = void (*)(ggml_backend_t);
-    using h2d_copy_fn_t  = void (*)(ggml_backend_t, ggml_tensor *, const void *, size_t, size_t);
-    using h2d_wait_fn_t  = void (*)(ggml_backend_t);
-    using h2d_query_fn_t = bool (*)(ggml_backend_t);
+    using h2d_begin_fn_t  = void (*)(ggml_backend_t);
+    using h2d_copy_fn_t   = void (*)(ggml_backend_t, ggml_tensor *, const void *, size_t, size_t);
+    using h2d_wait_fn_t   = void (*)(ggml_backend_t);
+    using h2d_query_fn_t  = bool (*)(ggml_backend_t);
+    using h2d_ev_rec_fn_t = void (*)(ggml_backend_t, ggml_backend_event_t);
 
     struct device {
         ggml_backend_t backend;
@@ -2281,7 +2282,8 @@ struct llama_moe_cache::impl {
         h2d_copy_fn_t  h2d_copy_deferred_fn = nullptr;
         h2d_wait_fn_t  h2d_wait_deferred_fn = nullptr;
         h2d_wait_fn_t  h2d_sync_deferred_fn = nullptr;
-        h2d_query_fn_t h2d_query_deferred_fn = nullptr;
+        h2d_query_fn_t  h2d_query_deferred_fn = nullptr;
+        h2d_ev_rec_fn_t h2d_event_record_fn   = nullptr;
         size_t host_bytes = 0; // host experts of the layers it caches
         double split = 0.0;    // share of the budget
         int numa_node = -1;
@@ -2460,9 +2462,11 @@ struct llama_moe_cache::impl {
             }
 
             bool stream_batch(ggml_backend_t dev_backend, const std::vector<h2d_op> & ops,
-                              h2d_begin_fn_t h2d_begin = nullptr, h2d_copy_fn_t h2d_copy = nullptr) {
+                              h2d_begin_fn_t h2d_begin = nullptr, h2d_copy_fn_t h2d_copy = nullptr,
+                              h2d_ev_rec_fn_t h2d_ev_rec = nullptr) {
                 if (ops.empty()) { return false; }
                 const bool use_async_stream = (h2d_begin != nullptr && h2d_copy != nullptr);
+                const bool use_async_staged = use_async_stream && (h2d_ev_rec != nullptr);
                 bool h2d_started = false;
                 auto ensure_h2d = [&]() {
                     if (use_async_stream && !h2d_started) {
@@ -2508,13 +2512,24 @@ struct llama_moe_cache::impl {
                         ctasks.push_back({ slots[sidx].data, chunks[ci].src, chunks[ci].len });
                     }
                     pool->run_parallel(std::move(ctasks));
+                    if (use_async_staged) {
+                        ensure_h2d();
+                    }
                     for (size_t ci = base_c; ci < end_c; ++ci) {
                         const auto & c = chunks[ci];
-                        ggml_backend_tensor_set_async(dev_backend, c.dst, slots[c.sidx].data, c.dst_off, c.len);
+                        if (use_async_staged) {
+                            h2d_copy(dev_backend, c.dst, slots[c.sidx].data, c.dst_off, c.len);
+                        } else {
+                            ggml_backend_tensor_set_async(dev_backend, c.dst, slots[c.sidx].data, c.dst_off, c.len);
+                        }
                     }
                     const size_t ev_owner = chunks[end_c - 1].sidx;
                     if (slots[ev_owner].event != nullptr) {
-                        ggml_backend_event_record(slots[ev_owner].event, dev_backend);
+                        if (use_async_staged) {
+                            h2d_ev_rec(dev_backend, slots[ev_owner].event);
+                        } else {
+                            ggml_backend_event_record(slots[ev_owner].event, dev_backend);
+                        }
                     }
                     for (size_t ci = base_c; ci < end_c; ++ci) {
                         slots[chunks[ci].sidx].wait_ev_slot = ev_owner;
@@ -4824,6 +4839,7 @@ struct llama_moe_cache::impl {
                     d.h2d_wait_deferred_fn  = (h2d_wait_fn_t)  ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_h2d_wait_deferred_on_compute");
                     d.h2d_sync_deferred_fn  = (h2d_wait_fn_t)  ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_h2d_sync_deferred_host");
                     d.h2d_query_deferred_fn = (h2d_query_fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_h2d_query_deferred");
+                    d.h2d_event_record_fn   = (h2d_ev_rec_fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_h2d_event_record");
                 }
             }
         }
@@ -9187,7 +9203,8 @@ struct llama_moe_cache::impl {
                         }
                         const size_t mat_sz = bank_matrix_bytes(g.banks[ip]);
                         const uint8_t * rsrc = (const uint8_t *) g.ram.banks[ip]->data + (size_t) rs * g.ram.banks[ip]->nb[2];
-                        if (!devices[g.id].ram_ring.is_pinned_dma(rsrc, mat_sz)) {
+                        const bool staged_ok = devices[g.id].ram_ring.ready() && devices[g.id].h2d_event_record_fn != nullptr;
+                        if (!staged_ok && !devices[g.id].ram_ring.is_pinned_dma(rsrc, mat_sz)) {
                             can_defer = false; break;
                         }
                     }
@@ -9749,18 +9766,20 @@ struct llama_moe_cache::impl {
             }
         }
         if (!ram_h2d_ops.empty()) {
-            devices[g.id].ram_ring.stream_batch(backend, ram_h2d_ops, devices[g.id].h2d_begin_fn, devices[g.id].h2d_copy_fn);
+            devices[g.id].ram_ring.stream_batch(backend, ram_h2d_ops, devices[g.id].h2d_begin_fn, devices[g.id].h2d_copy_fn, devices[g.id].h2d_event_record_fn);
         }
-        // i431: Launch deferred-commit async H2D copies onto h2d_stream (zero stream 0 wait on layer il!)
+        // i431 + i464: Launch deferred-commit async H2D copies onto h2d_stream (zero stream 0 wait on layer il!),
+        // supporting both pinned DMA and unpinned Tier-2 RAM via pinned ram_ring staging.
         if (!layer_defer_fills.empty()) {
-            devices[g.id].h2d_begin_fn(backend);
+            decltype(ram_h2d_ops) defer_ops;
+            defer_ops.reserve(layer_defer_fills.size() * l.experts.size());
             for (const auto & df : layer_defer_fills) {
                 for (size_t ip = 0; ip < l.experts.size(); ++ip) {
                     ggml_tensor * bank = g.banks[ip];
                     const size_t dst_sz = bank->nb[2];
                     const size_t mat_sz = bank_matrix_bytes(bank);
                     const uint8_t * rsrc = (const uint8_t *) g.ram.banks[ip]->data + (size_t) df.rs * g.ram.banks[ip]->nb[2];
-                    devices[g.id].h2d_copy_deferred_fn(backend, bank, rsrc, (size_t) df.f.slot * dst_sz, mat_sz);
+                    defer_ops.push_back({ bank, (size_t) df.f.slot * dst_sz, rsrc, mat_sz });
                     bytes += mat_sz;
                     if (ip == 0) { ram_hits_promo++; }
                     for (int k = 0; k < LLAMA_MOE_CACHE_SCALE_COUNT; ++k) {
@@ -9773,6 +9792,9 @@ struct llama_moe_cache::impl {
                     }
                 }
                 g.deferred_h2d.push_back({ il, df.f.expert, df.f.slot, df.rs, df.f.evict_il });
+            }
+            if (!defer_ops.empty()) {
+                devices[g.id].ram_ring.stream_batch(backend, defer_ops, devices[g.id].h2d_begin_fn, devices[g.id].h2d_copy_deferred_fn, devices[g.id].h2d_event_record_fn);
             }
             g.deferred_h2d_tok = tok_gen;
         }

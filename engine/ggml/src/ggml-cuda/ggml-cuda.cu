@@ -5584,6 +5584,13 @@ static void ggml_backend_cuda_h2d_sync_deferred_host(ggml_backend_t backend) {
     s_h2d_deferred_pending[cuda_ctx] = false;
 }
 
+static void ggml_backend_cuda_h2d_event_record(ggml_backend_t backend, ggml_backend_event_t event) {
+    if (backend == nullptr || event == nullptr || !ggml_backend_is_cuda(backend)) { return; }
+    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+    ggml_cuda_set_device(cuda_ctx->device);
+    CUDA_CHECK(cudaEventRecord((cudaEvent_t) event->context, cuda_ctx->ensure_h2d_stream()));
+}
+
 static bool ggml_backend_cuda_h2d_query_deferred(ggml_backend_t backend) {
     if (backend == nullptr || !ggml_backend_is_cuda(backend)) { return true; }
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
@@ -5618,6 +5625,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_cuda_h2d_query_deferred") == 0) {
         return (void *) ggml_backend_cuda_h2d_query_deferred;
+    }
+    if (strcmp(name, "ggml_backend_cuda_h2d_event_record") == 0) {
+        return (void *) ggml_backend_cuda_h2d_event_record;
     }
     if (strcmp(name, "ggml_backend_cuda_try_read_router_mailbox") == 0) {
         return (void *) ggml_backend_cuda_try_read_router_mailbox;
