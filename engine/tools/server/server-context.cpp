@@ -5216,14 +5216,30 @@ private:
                             }
                         }
 
-                        // i419.2: Persistent NVMe CED Prefix Store (LLAMA_CED_CACHE_DIR) — restores 2048-aligned DSV4 kv_raw+kv_csa+kv_hca+states after checkpoint/reuse logic!
+                        // i419.2 + i467 (StrixFold 128-tok + adrienbrault/gufo NVMe L3 KV):
+                        // Persistent NVMe CED Prefix Store (LLAMA_CED_CACHE_DIR, stride via LLAMA_CED_CACHE_STRIDE or LLAMA_STRIXFOLD_CKPT_128=1)
                         {
                             const char * ced_dir = getenv("LLAMA_CED_CACHE_DIR");
+                            static const size_t ced_stride = []() -> size_t {
+                                if (const char * s = getenv("LLAMA_CED_CACHE_STRIDE"); s != nullptr && *s != '\0') {
+                                    const int v = atoi(s);
+                                    if (v >= 128) { return (size_t) v; }
+                                }
+                                if (const char * sf = getenv("LLAMA_STRIXFOLD_CKPT_128"); sf != nullptr && atoi(sf) != 0) {
+                                    return 128u;
+                                }
+                                return 2048u;
+                            }();
                             if (ced_dir != nullptr && *ced_dir != '\0' && !slot.task->tokens.has_mtmd &&
-                                slot.task->tokens.size() > 2048) {
+                                slot.task->tokens.size() > ced_stride) {
                                 const auto & ptoks = slot.task->tokens.get_text_tokens();
-                                const size_t n_chunk = ((ptoks.size() - 1) / 2048) * 2048;
-                                if (n_chunk >= 2048 && n_past < (int) n_chunk) {
+                                const size_t max_chunk = ((ptoks.size() - 1) / ced_stride) * ced_stride;
+                                // Scan longest-prefix down up to 8 stride boundaries for multi-turn warm-hit restore
+                                for (size_t probe = 0; probe < 8 && max_chunk >= ced_stride + probe * ced_stride; ++probe) {
+                                    const size_t n_chunk = max_chunk - probe * ced_stride;
+                                    if (n_past >= (int) n_chunk) {
+                                        break;
+                                    }
                                     uint64_t h1 = 14695981039346656037ULL ^ (uint64_t) llama_vocab_n_tokens(vocab);
                                     uint64_t h2 = 0x9e3779b97f4a7c15ULL ^ (uint64_t) n_chunk;
                                     for (size_t i = 0; i < n_chunk; ++i) {
@@ -5248,12 +5264,13 @@ private:
                                                 slot.prompt.tokens.push_back(tk);
                                             }
                                             n_past = (int) n_chunk;
-                                            SLT_INF(slot, "i419.2 CED NVMe prefix HIT: restored %zu tokens in %.1f ms (%s)\n",
-                                                    n_chunk, (ggml_time_us() - t_ced0) * 1e-3, fname);
+                                            SLT_INF(slot, "i467 CED NVMe prefix HIT (stride=%zu): restored %zu tokens in %.1f ms (%s)\n",
+                                                    ced_stride, n_chunk, (ggml_time_us() - t_ced0) * 1e-3, fname);
+                                            break;
                                         } else {
                                             slot.prompt.clear();
                                             n_past = 0;
-                                            SLT_WRN(slot, "i419.2 CED NVMe prefix load mismatch (nread=%zu n_loaded=%zu want=%zu %s)\n",
+                                            SLT_WRN(slot, "i467 CED NVMe prefix load mismatch (nread=%zu n_loaded=%zu want=%zu %s)\n",
                                                     nread, n_loaded, n_chunk, fname);
                                         }
                                     }
@@ -6656,12 +6673,23 @@ private:
                 if (slot.task->params.stream && slot.task->params.return_progress) {
                     send_partial_response(slot, {}, true);
                 }
-                // i419.2: Save 2048-aligned DSV4 CED prefix state to NVMe right after final full chunk completes
+                // i419.2 + i467 (StrixFold 128-tok + adrienbrault/gufo NVMe L3 KV):
+                // Save stride-aligned DSV4 CED prefix state to NVMe right after final full chunk completes
+                static const size_t ced_save_stride = []() -> size_t {
+                    if (const char * s = getenv("LLAMA_CED_CACHE_STRIDE"); s != nullptr && *s != '\0') {
+                        const int v = atoi(s);
+                        if (v >= 128) { return (size_t) v; }
+                    }
+                    if (const char * sf = getenv("LLAMA_STRIXFOLD_CKPT_128"); sf != nullptr && atoi(sf) != 0) {
+                        return 128u;
+                    }
+                    return 2048u;
+                }();
                 if (slot.state == SLOT_STATE_PROCESSING_PROMPT && !slot.task->tokens.has_mtmd &&
-                    slot.task->tokens.size() > 2048) {
+                    slot.task->tokens.size() > ced_save_stride) {
                     const char * ced_dir = getenv("LLAMA_CED_CACHE_DIR");
-                    const size_t n_chunk = ((slot.task->tokens.size() - 1) / 2048) * 2048;
-                    if (ced_dir != nullptr && *ced_dir != '\0' && n_chunk >= 2048 &&
+                    const size_t n_chunk = ((slot.task->tokens.size() - 1) / ced_save_stride) * ced_save_stride;
+                    if (ced_dir != nullptr && *ced_dir != '\0' && n_chunk >= ced_save_stride &&
                         slot.prompt.tokens.size() == n_chunk) {
                         const auto & ptoks = slot.prompt.tokens.get_text_tokens();
                         uint64_t h1 = 14695981039346656037ULL ^ (uint64_t) llama_vocab_n_tokens(vocab);
