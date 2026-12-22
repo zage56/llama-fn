@@ -9844,7 +9844,8 @@ struct llama_moe_cache::impl {
         // Promote VRAM fills that are already resident in Tier-2 Wired RAM (0.15 ms H2D, 0 SSD reads)
         // and release promoted experts from Tier-2 RAM to keep VRAM ⊔ Wired RAM strictly disjoint.
         std::vector<int32_t> fill_ram_slots;
-        if (ram_active && !fills.empty()) {
+        // i485.1: Include !layer_defer_fills.empty() so Tideway D2H writeback actually runs for deferred H2D promotions!
+        if (ram_active && (!fills.empty() || !layer_defer_fills.empty())) {
             fill_ram_slots.assign(fills.size(), -1);
             for (size_t fi = 0; fi < fills.size(); ++fi) {
                 fill_ram_slots[fi] = g.ram.lookup(il, fills[fi].expert);
