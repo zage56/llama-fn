@@ -12,6 +12,7 @@
 #include <condition_variable>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <exception>
 #include <mutex>
 #include <stdexcept>
@@ -1478,8 +1479,14 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
     cb(out, "attn_derope", il);
 
     out = ggml_permute(ctx0, ggml_reshape_3d(ctx0, out, n_head/n_groups*n_embd_head, n_groups, nt), 0, 2, 1, 3);
-    // i465 (P0 #1 1214 parity): opt-in exact 32-block ue8m0 FP8 E4M3 activation rounding of `o` before `wo_a`
-    static const bool o_fp8_round = dsv41_env_on("LLAMA_DSV41_O_FP8_ROUND");
+    // i465/i503 (P0 #1 1214 parity): truly opt-in (default OFF) exact 32-block ue8m0 FP8 E4M3 rounding of `o` before `wo_a`.
+    // dsv41_env_on() returned true when unset, inserting 40 CPU ggml_map_custom1 splits/graph (CPU=42->82, GPU=82->122),
+    // 8.28-9.82 ms/graph backend-1 fallback sync (27.6-46.9 ms/step gpu.drain, 45-87 ms/step wait_pref), 69 ms/compute prefill
+    // fallback sync, and breaking DEFER_CPU=4 S_gpu_moe || S_cpu_moe overlap on all 40 layers.
+    static const bool o_fp8_round = [] {
+        const char * v = getenv("LLAMA_DSV41_O_FP8_ROUND");
+        return v != nullptr && atoi(v) != 0;
+    }();
     if (o_fp8_round) {
         out = ggml_cont(ctx0, out);
         out = ggml_map_custom1(ctx0, out,
@@ -1614,11 +1621,14 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
     ggml_tensor * engram_dep = ggml_view_1d(ctx0, inp, 1, 0);
     std::vector<ggml_tensor *> engram_all_rows;
 
-    // i370.1 + i432.5 (mHC-exact 1-Layer Async CPU-GPU Expert Deferral):
-    // Track both cpu_moe(il-1) [n_embd, n_tok] and its exact ffn_mix.post(il-1) [hc, n_tok]
-    // so deferred cpu_moe is projected into all 4 mHC streams with exact post-mix weights.
-    ggml_tensor * prev_cpu_sum  = nullptr;
-    ggml_tensor * prev_cpu_post = nullptr;
+    // i370.1 + i432.5 + i504 (mHC-exact Multi-Layer Async CPU-GPU Expert Deferral FIFO Ring):
+    // Decoupled from i492's reverted PCIE_COEXEC DDR4 contention; o_fp8_round is now OFF (CPU=42).
+    // Default depth=1 (matches validated DEFER_CPU=4); LLAMA_MOE_DEFER_DEPTH=2 overlaps 2 GPU layers.
+    static const int32_t defer_depth = [] {
+        const char * v = getenv("LLAMA_MOE_DEFER_DEPTH");
+        return (v != nullptr && *v != '\0') ? std::clamp(atoi(v), 1, 2) : 1;
+    }();
+    std::deque<std::pair<ggml_tensor *, ggml_tensor *>> deferred_cpu_q;
 
     for (int il = 0; il < n_layer; ++il) {
         const auto & layer = model.layers[il];
@@ -1819,22 +1829,30 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
         cb(cur, "ffn_out", il);
 
         inpL = build_hc_post(cur, residual, ffn_mix.post, ffn_mix.comb, il);
-        if (prev_cpu_sum != nullptr && prev_cpu_post != nullptr) {
-            // i432.5: Project deferred cpu_moe(il-1) into the 4-stream mHC residual using ffn_mix.post(il-1)
+        auto flush_one_deferred = [&]() {
+            ggml_tensor * d_sum  = deferred_cpu_q.front().first;
+            ggml_tensor * d_post = deferred_cpu_q.front().second;
+            deferred_cpu_q.pop_front();
             ggml_tensor * def_rep = ggml_repeat_4d(ctx0,
-                ggml_reshape_3d(ctx0, prev_cpu_sum, n_embd, 1, n_tokens), n_embd, hc, n_tokens, 1);
+                ggml_reshape_3d(ctx0, d_sum, n_embd, 1, n_tokens), n_embd, hc, n_tokens, 1);
             ggml_tensor * def_4s = ggml_mul(ctx0, def_rep,
-                ggml_reshape_3d(ctx0, prev_cpu_post, 1, hc, n_tokens));
+                ggml_reshape_3d(ctx0, d_post, 1, hc, n_tokens));
             inpL = ggml_add(ctx0, inpL, def_4s);
-            prev_cpu_sum  = nullptr;
-            prev_cpu_post = nullptr;
+        };
+        if ((int32_t) deferred_cpu_q.size() >= defer_depth) {
+            flush_one_deferred();
         }
         if (moe_cache != nullptr) {
             ggml_tensor * def_sum = nullptr;
             ggml_tensor * def_w   = nullptr;
             if (moe_cache->take_deferred_cpu_info(def_sum, def_w)) {
-                prev_cpu_sum  = def_sum;
-                prev_cpu_post = ffn_mix.post;
+                deferred_cpu_q.push_back({ def_sum, ffn_mix.post });
+            }
+        }
+        // i504: Drain any remaining deferred CPU residuals (incl. DEFER_CPU=5 L38) before build_hc_pre()
+        if (il >= n_layer - 1) {
+            while (!deferred_cpu_q.empty()) {
+                flush_one_deferred();
             }
         }
         inpL = build_cvec(inpL, il);
@@ -1843,7 +1861,6 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
             engram_dep = ggml_view_1d(ctx0, inpL, 1, 0);
         }
     }
-    // Note: L37, L38, L39 are never deferred (il <= 36), so prev_cpu_sum is already flushed before loop end.
 
     // no hc_head: collapse with the last FFN's pre-mix
     if (inp_out_ids) {

@@ -2693,7 +2693,7 @@ private:
         return true;
     }
 
-    static int detect_loop_period(const std::vector<llama_token> & toks, int max_p = 256) {
+    static int detect_loop_period(const std::vector<llama_token> & toks, int max_p = 256, bool allow_nonconsec_12gram = true) {
         const size_t n = toks.size();
         // Require >= 12 identical tokens for period=1 (avoids false positives on markdown rules / indentation / digits)
         if (n >= 12) {
@@ -2750,7 +2750,8 @@ private:
             }
         }
         // i306.1: Catch semi-periodic / paraphrased paragraph loops: trailing 12-gram appearing >= 4 non-overlapping times across loop_recent (default 1024 tok)
-        if (n >= 64) {
+        // Skip for markup/code 12-grams (e.g. SVG <g id="..."> / <line stroke=.../>) which legitimately repeat 4+ times!
+        if (allow_nonconsec_12gram && n >= 64) {
             int hits = 1;
             for (size_t i = 0; i + 12 <= n - 12; ++i) {
                 bool eq = true;
@@ -2965,8 +2966,22 @@ private:
                     LOG_INF("loop_recovery: restored fast mode on slot=%d\n", slot.id);
                 }
             }
+            bool allow_12g = true;
+            if (slot.loop_recent.size() >= 12) {
+                const size_t n_rec_chk = slot.loop_recent.size();
+                for (size_t j = 0; j < 12; ++j) {
+                    const std::string p_str = common_token_to_piece(vocab, slot.loop_recent[n_rec_chk - 12 + j], false);
+                    for (unsigned char ch : p_str) {
+                        if (ch == '<' || ch == '>' || ch == '=' || ch == '{' || ch == '}' || ch == ';') {
+                            allow_12g = false;
+                            break;
+                        }
+                    }
+                    if (!allow_12g) { break; }
+                }
+            }
             const int p = (slot.loop_detect_cooldown == 0)
-                ? detect_loop_period(slot.loop_recent, loop_recovery.max_period)
+                ? detect_loop_period(slot.loop_recent, loop_recovery.max_period, allow_12g)
                 : 0;
             if (p > 0) {
                 const bool already_recovering = slot.loop_recovery_rem > 0;
@@ -2975,7 +2990,13 @@ private:
                 // loop_break_steps (16->32->64->128) in fast mode (~14 t/s) so DSpark cannot bypass 6-gram anti-re-entry.
                 const int32_t esc = std::min<int32_t>(8, 1 << std::min<int32_t>(slot.n_loop_recoveries - 1, 3));
                 slot.loop_recovery_rem    = std::min<int32_t>(loop_recovery.steps, 8);
-                slot.loop_break_steps     = std::min<int32_t>(128, loop_recovery.break_steps * esc);
+                // i504: Cap speculation-disabling loop_break_steps at 16 (vs 128 -> 20.7s 1-tok storm in task 233/273)
+                // while keeping exact Top-6 recovery and syntax-safe word bans intact.
+                static const int32_t loop_break_max = [] {
+                    const char * v = getenv("LLAMA_LOOP_BREAK_MAX");
+                    return (v != nullptr && *v != '\0') ? std::clamp(atoi(v), 4, 128) : 16;
+                }();
+                slot.loop_break_steps     = std::min<int32_t>(loop_break_max, loop_recovery.break_steps * esc);
                 slot.loop_hard_ban_steps  = std::min<int32_t>(loop_recovery.break_steps, 12);
                 slot.loop_detect_cooldown = std::max<int32_t>(32, std::min<int32_t>(p, 128));
                 if (!already_recovering) {
@@ -2983,12 +3004,23 @@ private:
                 }
                 const size_t n_rec = slot.loop_recent.size();
                 auto add_ban = [&](llama_token t) {
-                    // i458: NEVER ban structural syntax/XML/JS/whitespace/numeric tokens (prevents loop_recovery
-                    // from banning '="', '"', '}', ';' on repetitive SVG spokes / HTML5 canvas geometry!).
+                    // i458 + i506: NEVER ban structural syntax/XML/JS/attribute/whitespace/numeric tokens
+                    // (prevents loop_recovery from banning '="', ' x', '-width', '}', ';' on SVG spokes / HTML5 JS!).
                     if (vocab_risk.built() && t >= 0 && (size_t) t < vocab_risk.flags.size()) {
                         const uint16_t tf = vocab_risk.flags[t];
                         if ((tf & (VF_BRACE_OPEN | VF_BRACE_CLOSE | VF_QUOTE | VF_XML_TAG | VF_ATTR_ASSIGN |
                                    VF_SAFE_WS | VF_CODE_FENCE | VF_OP_SIGN_NUM)) != 0) {
+                            return;
+                        }
+                    }
+                    const std::string piece = common_token_to_piece(vocab, t, false);
+                    if (piece.size() <= 2) {
+                        return;
+                    }
+                    for (unsigned char ch : piece) {
+                        if (ch == '=' || ch == '"' || ch == '\'' || ch == '<' || ch == '>' ||
+                            ch == '/' || ch == '{' || ch == '}' || ch == '(' || ch == ')' ||
+                            ch == ';' || ch == ':' || ch == '-' || ch == '\\') {
                             return;
                         }
                     }
@@ -3018,9 +3050,8 @@ private:
                 for (size_t i = n_rec - tail_n; i < n_rec; ++i) {
                     add_ban(slot.loop_recent[i]);
                 }
-                // i490: On the first 2 loop triggers (e.g. legitimate repetitive SVG spokes / HTML canvas geometry),
-                // use exact Top-6 recovery ONLY without banning attribute tokens ('x2', 'y2', etc.); only ban tokens
-                // if the loop persists past 2 exact recoveries!
+                // i490 + i506: First 2 triggers use no-ban exact Top-6 recovery; trigger #3+ bans ONLY non-syntax word tokens
+                // (never XML/JS syntax like '="', ' x', '-width') so real phrase/char loops break without corrupting SVG/HTML!
                 if (slot.n_loop_recoveries <= 2) {
                     llama_set_exact_recovery(slot.ctx_tgt, true);
                     slot.loop_break_steps     = 0;
@@ -6843,6 +6874,27 @@ private:
             }
 
             if (slot.loop_break_steps > 0) {
+                auto can_ban_tok = [&](llama_token t) -> bool {
+                    if (vocab_risk.built() && t >= 0 && (size_t) t < vocab_risk.flags.size()) {
+                        const uint16_t tf = vocab_risk.flags[t];
+                        if ((tf & (VF_BRACE_OPEN | VF_BRACE_CLOSE | VF_QUOTE | VF_XML_TAG | VF_ATTR_ASSIGN |
+                                   VF_SAFE_WS | VF_CODE_FENCE | VF_OP_SIGN_NUM)) != 0) {
+                            return false;
+                        }
+                    }
+                    const std::string piece = common_token_to_piece(vocab, t, false);
+                    if (piece.size() <= 2) {
+                        return false;
+                    }
+                    for (unsigned char ch : piece) {
+                        if (ch == '=' || ch == '"' || ch == '\'' || ch == '<' || ch == '>' ||
+                            ch == '/' || ch == '{' || ch == '}' || ch == '(' || ch == ')' ||
+                            ch == ';' || ch == ':' || ch == '-' || ch == '\\') {
+                            return false;
+                        }
+                    }
+                    return true;
+                };
                 std::vector<llama_token> step_ban;
                 if (slot.loop_hard_ban_steps > 0 && !slot.loop_ban_toks.empty()) {
                     step_ban = slot.loop_ban_toks;
@@ -6860,14 +6912,16 @@ private:
                         }
                         if (eq) {
                             const llama_token next_t = slot.loop_recent[i + 5];
-                            if (std::find(step_ban.begin(), step_ban.end(), next_t) == step_ban.end()) {
+                            if (can_ban_tok(next_t) &&
+                                std::find(step_ban.begin(), step_ban.end(), next_t) == step_ban.end()) {
                                 step_ban.push_back(next_t);
                             }
                         }
                     }
                 }
                 const bool is_immediate_rep = n_rec > 0 && slot.loop_recent.back() == id;
-                if (is_immediate_rep && std::find(step_ban.begin(), step_ban.end(), id) == step_ban.end()) {
+                if (is_immediate_rep && can_ban_tok(id) &&
+                    std::find(step_ban.begin(), step_ban.end(), id) == step_ban.end()) {
                     step_ban.push_back(id);
                 }
                 const bool is_banned = !step_ban.empty() &&

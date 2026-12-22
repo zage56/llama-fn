@@ -1206,6 +1206,7 @@ struct ggml_sched_async_cpu {
         uint64_t seq = 0;
         ggml_backend_t backend = NULL;
         struct ggml_cgraph * graph = NULL;
+        ggml_backend_event_t wait_event = NULL; // i505: deferred D2H prefetch event wait
     };
     std::mutex mtx;
     std::condition_variable cv;
@@ -1227,6 +1228,9 @@ struct ggml_sched_async_cpu {
                 if (stop && count == 0) { break; }
                 item cur = ring[head];
                 lk.unlock();
+                if (cur.wait_event != NULL) {
+                    ggml_backend_event_synchronize(cur.wait_event);
+                }
                 enum ggml_status r = ggml_backend_graph_compute_async(cur.backend, cur.graph);
                 lk.lock();
                 if (ec == GGML_STATUS_SUCCESS && r != GGML_STATUS_SUCCESS) {
@@ -1234,6 +1238,7 @@ struct ggml_sched_async_cpu {
                 }
                 ring[head].split_id = -1;
                 ring[head].seq = 0;
+                ring[head].wait_event = NULL;
                 done_seq = cur.seq;
                 head = (head + 1) % kRingCap;
                 --count;
@@ -1319,6 +1324,10 @@ struct ggml_backend_sched {
     // inputs of the next split read from the backend of the current split before it computes, see ggml_backend_sched_prefetch_inputs
     ggml_backend_event_t prefetch_events[GGML_SCHED_MAX_BACKENDS]; // created on first use, NULL if the backend has no events
     bool                 prefetch_tried [GGML_SCHED_MAX_BACKENDS];
+    static constexpr int kPfEventRing = 8;
+    ggml_backend_event_t prefetch_events_ring[GGML_SCHED_MAX_BACKENDS][kPfEventRing];
+    int                  prefetch_ring_idx   [GGML_SCHED_MAX_BACKENDS];
+    ggml_backend_event_t prefetch_event_cur;
 
     // backends that take host inputs with set_tensor_async, see ggml_backend_dev_caps
     bool fast_async_host_input[GGML_SCHED_MAX_BACKENDS];
@@ -1918,6 +1927,7 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
                             return v && *v ? ((uint64_t) std::clamp<int64_t>(atoll(v), 1, 1048576) << 20) : (256ULL << 20);
                         }();
                         const bool use_chunk = moe_prefill_chunk > 0 &&
+                            !ggml_is_decode_verify_batch() &&
                             !sched->callback_eval && i == split->i_start &&
                             sched->n_copies == 1 && sched->callback_copy != NULL &&
                             node->op == GGML_OP_MUL_MAT_ID && j == 0 && node->ne[2] >= moe_prefill_min_tok &&
@@ -2441,7 +2451,7 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
     if (split == &sched->splits[sched->prefetch_split]) {
         for (int i = 0; i < sched->n_prefetched; i++) {
             if (sched->prefetched[i] == input) {
-                ggml_backend_event_synchronize(sched->prefetch_events[sched->prefetch_backend_id]);
+                ggml_backend_event_synchronize(sched->prefetch_event_cur != NULL ? sched->prefetch_event_cur : sched->prefetch_events[sched->prefetch_backend_id]);
                 if (g_ci_on && sched->prefetch_backend_id == 0) {
                     g_b0_drain_cur += ggml_time_us() - ci_t;
                 }
@@ -2617,6 +2627,7 @@ need_sync_copy:;
 // e.g. a CPU split runs while a GPU split computes, if it reads only the results of the earlier splits
 static void ggml_backend_sched_prefetch_inputs(ggml_backend_sched_t sched, int split_id) {
     sched->n_prefetched = 0;
+    sched->prefetch_event_cur = NULL;
     if (split_id + 1 >= sched->n_splits) {
         return;
     }
@@ -2657,6 +2668,11 @@ static void ggml_backend_sched_prefetch_inputs(ggml_backend_sched_t sched, int s
         if (!sched->prefetch_tried[backend_id]) {
             sched->prefetch_tried[backend_id]  = true;
             sched->prefetch_events[backend_id] = ggml_backend_event_new(backend->device);
+            if (sched->prefetch_events[backend_id] != NULL) {
+                for (int ri = 0; ri < ggml_backend_sched::kPfEventRing; ++ri) {
+                    sched->prefetch_events_ring[backend_id][ri] = ggml_backend_event_new(backend->device);
+                }
+            }
         }
         if (sched->prefetch_events[backend_id] == NULL) {
             return;
@@ -2669,7 +2685,16 @@ static void ggml_backend_sched_prefetch_inputs(ggml_backend_sched_t sched, int s
     if (sched->n_prefetched > 0) {
         sched->prefetch_split      = split_id + 1;
         sched->prefetch_backend_id = backend_id;
-        ggml_backend_event_record(sched->prefetch_events[backend_id], backend);
+        ggml_backend_event_t ev = sched->prefetch_events[backend_id];
+        if (next != NULL && ggml_backend_dev_type(ggml_backend_get_device(sched->backends[next->backend_id])) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+            const int ri = sched->prefetch_ring_idx[backend_id];
+            if (sched->prefetch_events_ring[backend_id][ri] != NULL) {
+                ev = sched->prefetch_events_ring[backend_id][ri];
+                sched->prefetch_ring_idx[backend_id] = (ri + 1) % ggml_backend_sched::kPfEventRing;
+            }
+        }
+        sched->prefetch_event_cur = ev;
+        ggml_backend_event_record(ev, backend);
     }
 }
 
@@ -2842,13 +2867,60 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
             }
         }
 
+        // i505: If this CPU split can run on async_cpu and ALL cross-backend non-weight inputs
+        // were already queued by ggml_backend_sched_prefetch_inputs(), defer the D2H event wait to
+        // the async_cpu worker thread so S_gpu_attn(il+1) launches immediately without stalling.
+        static const bool async_pf_wait_on = [] {
+            const char * v = getenv("LLAMA_ASYNC_PREFETCH_WAIT");
+            return v == NULL || atoi(v) != 0;
+        }();
+        static const bool zero_bypass_pre = [] {
+            const char * v = getenv("GGML_SCHED_ZERO_BYPASS");
+            return v == NULL || atoi(v) != 0;
+        }();
+        bool can_async_cpu_pre = false;
+        if (!sched->callback_eval && kind == 0 && async_cpu_on && split_id + 1 < sched->n_splits) {
+            const struct ggml_backend_sched_split * next_sp = &splits[split_id + 1];
+            can_async_cpu_pre = (next_sp->backend_id != split_backend_id);
+            if (can_async_cpu_pre) {
+                for (int ni = 0; ni < next_sp->n_inputs; ++ni) {
+                    if (ggml_sched_split_produces(split, next_sp->inputs[ni])) {
+                        can_async_cpu_pre = false;
+                        break;
+                    }
+                }
+            }
+        }
+        ggml_backend_event_t defer_pf_ev = NULL;
+        if (async_pf_wait_on && can_async_cpu_pre &&
+            !(zero_bypass_pre && ggml_sched_is_empty_moe_cpu_split(split)) &&
+            sched->prefetch_split == split_id && sched->n_prefetched > 0 &&
+            sched->prefetch_event_cur != NULL) {
+            bool all_pref = true;
+            for (int input_id = 0; input_id < split->n_inputs; input_id++) {
+                struct ggml_tensor * input = split->inputs[input_id];
+                if (ggml_backend_sched_is_host_weight(input) || !sched->hv_tensor_requires_copy[hash_id(input)]) {
+                    continue;
+                }
+                bool found = false;
+                for (int pi = 0; pi < sched->n_prefetched; ++pi) {
+                    if (sched->prefetched[pi] == input) { found = true; break; }
+                }
+                if (!found) { all_pref = false; break; }
+            }
+            if (all_pref) {
+                defer_pf_ev = sched->prefetch_event_cur;
+            }
+        }
         // copy the input tensors to the split backend
         // the weights in host memory are copied last, so that the copy callback can read the other inputs of the split
         bool host_read_pending = false;
-        for (int input_id = 0; input_id < split->n_inputs; input_id++) {
-            struct ggml_tensor * input = split->inputs[input_id];
-            if (!ggml_backend_sched_is_host_weight(input) && sched->hv_tensor_requires_copy[hash_id(input)]) {
-                host_read_pending |= ggml_backend_sched_copy_input(sched, split, input);
+        if (defer_pf_ev == NULL) {
+            for (int input_id = 0; input_id < split->n_inputs; input_id++) {
+                struct ggml_tensor * input = split->inputs[input_id];
+                if (!ggml_backend_sched_is_host_weight(input) && sched->hv_tensor_requires_copy[hash_id(input)]) {
+                    host_read_pending |= ggml_backend_sched_copy_input(sched, split, input);
+                }
             }
         }
         // the host data of async copies can be overwritten by later splits or by the user after this function returns
@@ -2988,8 +3060,9 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                         auto & slot = sched->async_cpu->ring[sched->async_cpu->tail];
                         slot.split_id = split_id;
                         slot.seq      = sched->async_cpu->next_seq++;
-                        slot.backend  = split_backend;
-                        slot.graph    = &split->graph;
+                        slot.backend    = split_backend;
+                        slot.graph      = &split->graph;
+                        slot.wait_event = defer_pf_ev;
                         sched->async_cpu->tail = (sched->async_cpu->tail + 1) % ggml_sched_async_cpu::kRingCap;
                         ++sched->async_cpu->count;
                         sched->async_cpu->cv.notify_one();
@@ -3180,6 +3253,9 @@ void ggml_backend_sched_free(ggml_backend_sched_t sched) {
             ggml_backend_event_free(sched->events[b][c]);
         }
         ggml_backend_event_free(sched->prefetch_events[b]);
+        for (int ri = 0; ri < ggml_backend_sched::kPfEventRing; ++ri) {
+            ggml_backend_event_free(sched->prefetch_events_ring[b][ri]);
+        }
         if (sched->pinned_buf[b] != NULL) {
             ggml_backend_buffer_free(sched->pinned_buf[b]);
         }

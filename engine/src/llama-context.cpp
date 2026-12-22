@@ -2139,10 +2139,14 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         active_sched = ss.get();
     }
 
-    // i405 / i405.1: Tiered Dynamic Prefill <-> Decode VRAM Handoff between sched (-ub 2048 PP) and sched_small (B<=16 decode)
+    // i405 / i405.1 / i502: Tiered Dynamic Prefill <-> Decode VRAM Handoff between sched (-ub 2048 PP) and decode/verify (B<=32).
+    // Never borrow MoE VRAM for B=17..32 speculative verify batches: borrowing sets vram_borrowed=true (get_slot_map=nullptr)
+    // while ggml-cuda.cu:5139 keeps MUL_MAT_ID on CPU, forcing raw mmap of all 40L experts (RssFile=22.2 GiB stall!).
     if (vram_gov.is_enabled() && moe_cache != nullptr && !model.no_alloc() &&
         vram_gov.prefill_bytes() > 0 && !backend_ptrs.empty()) {
-        if (!use_small) {
+        const bool is_verify_b32 = !draft_mode && ggml_is_decode_verify_batch() &&
+            ubatch.n_tokens <= 32 && ubatch.n_seqs_unq == 1 && ubatch.tree_parent == nullptr;
+        if (!use_small && !is_verify_b32) {
             // Regime 1 (17..512 tok): borrow ~2.75 GiB (~157 slots) so ~84% (~14.2+ GiB) warm Tier-1 VRAM stays intact
             // while fitting all <=512-tok PP graphs without falling back to an owned allocation!
             // Regime 2 (>512 tok): borrow full measured -ub 2048 PP compute slice.
@@ -2153,12 +2157,15 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
                 const llama_vram_slice slice = moe_cache->borrow_for_prefill(backend_ptrs[0], tier_bytes);
                 if (slice.valid()) {
                     ggml_backend_sched_set_external_buffer(sched.get(), backend_ptrs[0], slice.buf, slice.base_ptr, slice.size);
+                    gf_res_prev_active = nullptr;
                     vram_gov.set_active_slice(slice);
                 }
             }
         } else {
             if (vram_gov.has_active_slice()) {
                 moe_cache->restore_after_prefill(backend_ptrs[0]);
+                ggml_backend_sched_set_external_buffer(sched.get(), backend_ptrs[0], nullptr, nullptr, 0);
+                gf_res_prev_active = nullptr;
                 vram_gov.clear_active_slice();
             }
         }

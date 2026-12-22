@@ -3022,6 +3022,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     }
 
     ggml_tensor * def_raw_pending = nullptr;
+    ggml_tensor * weights_raw     = weights;
     if (!weight_before_ffn) {
         if (cache.renorm != nullptr) {
             weights = ggml_mul(ctx0, weights, cache.renorm);
@@ -3062,7 +3063,15 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     // i370.1: Reduce deferred CPU experts on CPU (60 KB [n_embd, n_tok] instead of 360 KB [n_embd, 6, n_tok])
     // and expand right after GPU moe_out so Split B (CPU) launches async before hc_post(il) + Attn(il+1) + Router(il+1).
     if (def_raw_pending != nullptr && moe_cache != nullptr) {
-        ggml_tensor * dw = ggml_mul(ctx0, def_raw_pending, weights);
+        // i502 (a2): Multiply deferred CPU experts on CPU by weights_raw * cache.renorm_cpu so S_cpu_moe(il)
+        // has zero dependency on S_gpu_moe(il)'s GPU renorm op (eliminates ggml-backend.cpp:2599 fallback sync).
+        ggml_tensor * w_cpu = weights_raw;
+        if (cache.renorm_cpu != nullptr) {
+            w_cpu = ggml_mul(ctx0, weights_raw, cache.renorm_cpu);
+            ggml_backend_sched_set_tensor_backend(sched, w_cpu,
+                ggml_backend_sched_get_backend(sched, ggml_backend_sched_get_n_backends(sched) - 1));
+        }
+        ggml_tensor * dw = ggml_mul(ctx0, def_raw_pending, w_cpu);
         ggml_tensor * ds = ggml_view_2d(ctx0, dw, n_embd, n_tokens, dw->nb[2], 0);
         for (uint32_t i = 1; i < n_expert_used_il; ++i) {
             ds = ggml_add(ctx0, ds, ggml_view_2d(ctx0, dw, n_embd, n_tokens, dw->nb[2], i * dw->nb[1]));

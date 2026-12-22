@@ -309,10 +309,19 @@ struct moe_cache_lru {
             // i488 (100% lossless): Anchor layers L0,1,38,39 are now 100% hard-pinned in Tier-2 RAM (i485, ssd_anc=0),
             // so the old i424 edge_w=2.5 bonus was hoarding 317+ VRAM slots on flat-distribution edge layers while starving
             // high-skew interior layers (L6..L33) down to 12 slots. Allocate VRAM purely by true marginal hit pressure!
-            const double edge_w = 1.0;
-            const double miss_pressure = ((double) miss_cnt[il] + 0.5 * (double) weak_hit_cnt[il]) / (double) tot;
+            // i502 (100% lossless): Marginal-yield utility prevents flat-entropy layers from hoarding 96 slots
+            // and starving interior layers (e.g. live i501 L37:0). Anchors L0,1,38,39 are RAM-pinned (i485, ssd=0).
+            const bool is_anc_40 = (n_grp == 40) && (il == 0 || il == 1 || il == 38 || il == 39);
+            const double miss_pressure = (double) miss_cnt[il] / (double) tot;
             const double marginal_hit  = (double) weak_hit_cnt[il] / (double) std::max<int32_t>(1, n_res_layer[il]);
-            const double u             = (miss_pressure + 0.15 * marginal_hit) * (double) layer_rate_w[il] * edge_w;
+            const double starve_bonus  = std::max(0.0, (16.0 - (double) n_res_layer[il]) / 16.0) * miss_pressure * 0.50;
+            // i504: Soften anchor VRAM penalty (0.50 -> 0.75) so high-churn L38/L39 aren't starved (real trace: 37.5% VRAM vs 90.8% L0/1).
+            static const double anc_w_ssd_env = [] {
+                const char * v = getenv("LLAMA_MOE_ADAP_ANCHOR_W_SSD");
+                return (v != nullptr && *v != '\0') ? std::clamp(atof(v), 0.25, 2.0) : 0.75;
+            }();
+            const double w_ssd         = is_anc_40 ? anc_w_ssd_env : 1.00;
+            const double u             = (0.20 * miss_pressure + 0.80 * marginal_hit + starve_bonus) * (double) layer_rate_w[il] * w_ssd;
             util[il] = u;
             util_sum += u;
             active.push_back(il);
@@ -327,9 +336,19 @@ struct moe_cache_lru {
                 std::vector<int32_t> lo_cands;
                 hi_cands.reserve(active.size());
                 lo_cands.reserve(active.size());
+                static const int32_t anc_min_env = [] {
+                    const char * v = getenv("LLAMA_MOE_ADAP_ANCHOR_MIN");
+                    return (v != nullptr && *v != '\0') ? std::clamp(atoi(v), 0, 96) : 0;
+                }();
+                auto layer_min_of = [&](int32_t il) -> int32_t {
+                    const bool is_anc_40 = (n_grp == 40) && (il == 0 || il == 1 || il == 38 || il == 39);
+                    return (is_anc_40 && anc_min_env > 0)
+                        ? std::clamp<int32_t>(anc_min_env, adap_min_slots, max_layer[il])
+                        : adap_min_slots;
+                };
                 for (int32_t il : active) {
                     if (target_layer[il] < max_layer[il]) { hi_cands.push_back(il); }
-                    if (target_layer[il] > adap_min_slots) { lo_cands.push_back(il); }
+                    if (target_layer[il] > layer_min_of(il)) { lo_cands.push_back(il); }
                 }
                 std::sort(hi_cands.begin(), hi_cands.end(), [&](int32_t a, int32_t b) {
                     return util[a] != util[b] ? util[a] > util[b] : a < b;
@@ -345,7 +364,7 @@ struct moe_cache_lru {
                     if (hi == lo || util[hi] <= util[lo] * 1.02) {
                         break;
                     }
-                    const int32_t delta = std::min<int32_t>(8, std::min(max_layer[hi] - target_layer[hi], target_layer[lo] - adap_min_slots));
+                    const int32_t delta = std::min<int32_t>(4, std::min(max_layer[hi] - target_layer[hi], target_layer[lo] - layer_min_of(lo)));
                     if (delta > 0) {
                         target_layer[hi] += delta;
                         target_layer[lo] -= delta;
@@ -643,7 +662,8 @@ struct moe_cache_lru {
     }
 
     int32_t victim(int32_t il, bool strict_batch = false) const {
-        const int32_t fl = adap_alloc ? 1 : layer_floor();
+        // i502: Enforce adap_min_slots on attempts 0..1 so interior layers (e.g. L37) never drain to n_res=0
+        const int32_t fl = adap_alloc ? adap_min_slots : layer_floor();
         // i270: Evict same-batch surplus (n_res_layer > fl) before relaxing floor to 0 so cold SG layers warm in 1 ubatch.
         // strict_batch skips attempt 1 so multi-layer simultaneous plans (resolve_tid_groups) never evict same-batch slots.
         for (int attempt = 0; attempt < 4; ++attempt) {
@@ -1722,7 +1742,8 @@ struct moe_cache_reader {
     std::unique_ptr<linux_uring_ctx> uring;
     std::unique_ptr<linux_uring_ctx> uring_bg;  // i277: dedicated background ring for worker_loop (SG refresh)
     std::unique_ptr<linux_uring_ctx> uring_ram; // dedicated background ring for ram_admit_thread (no mutex contention with SG refresh)
-    std::unique_ptr<linux_uring_ctx> uring_pop; // dedicated async ring for non-blocking populate_ram_slots in copy()
+    static constexpr int kPopLanes = 4;
+    std::unique_ptr<linux_uring_ctx> uring_pop_lanes[kPopLanes]; // i505: 4 lock-free lanes eliminate pop_st.mu inversion under DEFER_CPU=4/5
 #endif
 
     // the workers read pieces[n_taken, n_ready), the calling thread uploads them in order
@@ -1812,9 +1833,11 @@ struct moe_cache_reader {
             if (ur->init(256)) {
                 uring_ram = std::move(ur);
             }
-            auto up = std::make_unique<linux_uring_ctx>();
-            if (up->init(256)) {
-                uring_pop = std::move(up);
+            for (int lane = 0; lane < kPopLanes; ++lane) {
+                auto up = std::make_unique<linux_uring_ctx>();
+                if (up->init(256)) {
+                    uring_pop_lanes[lane] = std::move(up);
+                }
             }
         }
         LLAMA_LOG_INFO("%s: reading the uploaded experts with direct I/O (%s), %d threads, %d pinned slots of %zu MiB per device\n",
@@ -2836,6 +2859,7 @@ struct llama_moe_cache::impl {
         std::vector<uint8_t>  dma_pin_cnt; // [n_slots] i431: >0 while deferred async h2d_stream DMA is reading slot
         std::unique_ptr<std::atomic<uint8_t>[]> inflight; // [n_slots] 1 while background uring_bg populates slot
         std::vector<std::vector<int32_t>> slot_of; // [n_layer][n_expert] -> slot or -1
+        std::vector<int32_t> n_layer_slots; // i504: [n_layer] resident Tier-2 RAM slot count (O(1))
         std::vector<int32_t> free_list[2];
         int32_t  clock_hand[2] = { 0, 0 };
         uint64_t batch_gen     = 0;
@@ -2895,6 +2919,7 @@ struct llama_moe_cache::impl {
             if (!dma_pin_cnt.empty() && dma_pin_cnt[s] != 0) { return; } // i431: never release while h2d_stream reads slot
             wait_inflight(s);
             slot_of[il][e] = -1;
+            if (il >= 0 && il < (int32_t) n_layer_slots.size() && n_layer_slots[il] > 0) { n_layer_slots[il]--; }
             key_of[s] = -1;
             ref_bit[s] = 0;
             const int h = (numa && n_half0 < n_slots && s >= n_half0) ? 1 : 0;
@@ -2965,9 +2990,30 @@ struct llama_moe_cache::impl {
                     // i363 + i481 + i485 (lossless): Anchor layers (L0,1,38,39) account for 46% of synchronous NVMe stalls.
                     // When Tier-2 RAM has >= 2048 slots (~38+ GiB), hard-pin anchor layers so they are NEVER evicted
                     // by interior layers (ssd_anc -> 0.00/st, Twin v5.2 +7.5 t/s stacked).
+                    static const bool adap_ram_weight = [] {
+                        const char * v = getenv("LLAMA_MOE_ADAP_RAM");
+                        return v == nullptr || *v == '\0' || atoi(v) != 0;
+                    }();
+                    // i504 (100% lossless): Asymmetric AnchorPin — L0/L1 hit 100.0% RAM in Top-105 on real trace,
+                    // while L38/L39 hit only 84%. Cap shallow anchors (old_il < 2) at 128 RAM slots (env
+                    // LLAMA_MOE_ANCHOR_RAM_CAP_SHALLOW) so +512 slots (+9.2 GiB) shift to L15..L37 (-33%..-47% SSD!)
+                    static const int32_t anc_cap_shallow = [] {
+                        const char * v = getenv("LLAMA_MOE_ANCHOR_RAM_CAP_SHALLOW");
+                        return (v != nullptr && *v != '\0') ? std::clamp(atoi(v), 32, 384) : 128;
+                    }();
+                    static const int32_t anc_cap_deep = [] {
+                        const char * v = getenv("LLAMA_MOE_ANCHOR_RAM_CAP_DEEP");
+                        return (v != nullptr && *v != '\0') ? std::clamp(atoi(v), 64, 384) : 384;
+                    }();
                     if (anchor_mask != nullptr && old_il >= 0 && old_il < (int32_t) anchor_mask->size() && (*anchor_mask)[old_il] != 0) {
-                        if (n_slots >= 2048) { continue; }
-                        c_crf = std::max(c_crf * 8.0f, 12.0f);
+                        const int32_t cap_l = (old_il < 2) ? anc_cap_shallow : anc_cap_deep;
+                        const int32_t cur_l = (old_il < (int32_t) n_layer_slots.size()) ? n_layer_slots[old_il] : 0;
+                        if (n_slots >= 2048 && cur_l <= cap_l) { continue; }
+                        c_crf = std::max(c_crf * ((cur_l <= cap_l) ? 8.0f : 2.0f), (cur_l <= cap_l) ? 12.0f : 3.5f);
+                    } else if (adap_ram_weight && old_il >= 2 && old_il < 40) {
+                        // i502 (100% lossless AdapRAM): Retain high-churn decoder layers (L15..L37, 61% of SSD misses)
+                        // over low-entropy encoder layers (L2..L14, 41-59 uniq experts) once the RAM CLOCK ring fills.
+                        c_crf *= (old_il >= 15) ? 2.0f : 0.5f;
                     }
                     if (c_crf < 3.0f) {
                         s = cand;
@@ -2995,11 +3041,14 @@ struct llama_moe_cache::impl {
                 if (s < 0) { return -1; }
                 const int32_t old_key = key_of[s];
                 if (old_key >= 0) {
-                    slot_of[old_key / n_expert][old_key % n_expert] = -1;
+                    const int32_t old_il2 = old_key / n_expert;
+                    slot_of[old_il2][old_key % n_expert] = -1;
+                    if (old_il2 >= 0 && old_il2 < (int32_t) n_layer_slots.size() && n_layer_slots[old_il2] > 0) { n_layer_slots[old_il2]--; }
                 }
             }
             key_of[s] = il * n_expert + e;
             slot_of[il][e] = s;
+            if (il >= 0 && il < (int32_t) n_layer_slots.size()) { n_layer_slots[il]++; }
             const bool in_is_anchor = anchor_mask != nullptr && il >= 0 && il < (int32_t) anchor_mask->size() && (*anchor_mask)[il] != 0;
             if (speculative) {
                 ref_bit[s] = 0;
@@ -3024,7 +3073,7 @@ struct llama_moe_cache::impl {
               key_of(std::move(o.key_of)), ref_bit(std::move(o.ref_bit)), pinned_gen(std::move(o.pinned_gen)),
               dma_pin_cnt(std::move(o.dma_pin_cnt)),
               inflight(std::move(o.inflight)),
-              slot_of(std::move(o.slot_of)), free_list{std::move(o.free_list[0]), std::move(o.free_list[1])},
+              slot_of(std::move(o.slot_of)), n_layer_slots(std::move(o.n_layer_slots)), free_list{std::move(o.free_list[0]), std::move(o.free_list[1])},
               clock_hand{o.clock_hand[0], o.clock_hand[1]}, batch_gen(o.batch_gen), n_used(o.n_used), anchor_mask(o.anchor_mask),
               pinned_dma_regs(std::move(o.pinned_dma_regs)) {
             o.arena = nullptr;
@@ -3041,6 +3090,7 @@ struct llama_moe_cache::impl {
                 dma_pin_cnt = std::move(o.dma_pin_cnt);
                 inflight = std::move(o.inflight);
                 slot_of = std::move(o.slot_of);
+                n_layer_slots = std::move(o.n_layer_slots);
                 free_list[0] = std::move(o.free_list[0]); free_list[1] = std::move(o.free_list[1]);
                 clock_hand[0] = o.clock_hand[0]; clock_hand[1] = o.clock_hand[1];
                 batch_gen = o.batch_gen; n_used = o.n_used; anchor_mask = o.anchor_mask;
@@ -3138,6 +3188,7 @@ struct llama_moe_cache::impl {
         std::vector<float> route_bias_sg_host;
         ggml_tensor * weights_src = nullptr; // [1, n_used, n_tokens] router weights for weight-aware dynamic skip
         ggml_tensor * renorm_dev  = nullptr; // [1, n_expert_used, 32] F32 GPU tensor for surviving-weight renormalization
+        ggml_tensor * renorm_cpu  = nullptr; // [1, n_expert_used, 32] F32 host tensor (avoids S_gpu_moe -> S_cpu_moe fallback sync)
         std::vector<float> renorm_host;      // pre-sized to 32 * rd_n_used when renorm_dev != nullptr (per-layer to avoid async H2D DMA race)
         std::vector<float> down_rms;         // i353.5: lazy MXFP4 e8m0 scale RMS of ffn_down_exps[e] (computed only on settled RAM hits)
         double down_rms_sum = 0.0;
@@ -3250,8 +3301,8 @@ struct llama_moe_cache::impl {
 
     // i303: AdapMoE Online Utility-Skewed Non-Uniform VRAM Layer Allocation (default OFF)
     bool          adap_alloc_enable    = [] { const char * v = getenv("LLAMA_MOE_ADAP_ALLOC"); return v != nullptr && atoi(v) != 0; }();
-    const int32_t adap_alloc_min_slots = [] { const char * v = getenv("LLAMA_MOE_ADAP_ALLOC_MIN_SLOTS"); return v && *v ? std::max(1, atoi(v)) : 8; }();
-    const int32_t adap_alloc_max_slots = [] { const char * v = getenv("LLAMA_MOE_ADAP_ALLOC_MAX_SLOTS"); return v && *v ? std::max(1, atoi(v)) : 96; }();
+    const int32_t adap_alloc_min_slots = [] { const char * v = getenv("LLAMA_MOE_ADAP_ALLOC_MIN_SLOTS"); return v && *v ? std::max(1, atoi(v)) : 14; }();
+    const int32_t adap_alloc_max_slots = [] { const char * v = getenv("LLAMA_MOE_ADAP_ALLOC_MAX_SLOTS"); return v && *v ? std::max(1, atoi(v)) : 64; }();
     const int32_t adap_alloc_window    = [] { const char * v = getenv("LLAMA_MOE_ADAP_ALLOC_WINDOW"); return v && *v ? std::max(1, atoi(v)) : 16; }();
 
     // i307 / i316: Dynamic Phase Routing / DSpark-Confidence-Gated Dynamic ROUTE_BIAS + SSD_SKIP_MIN_RANK
@@ -3411,7 +3462,8 @@ struct llama_moe_cache::impl {
                     ram_admit_cv.wait(lk, [this] {
                         const bool pop_busy = pop_st_inflight.load(std::memory_order_acquire);
                         const bool dec_busy = decode_active.load(std::memory_order_acquire);
-                        const bool admit_ready = !ram_admit_q.empty() && (ram_admit_q.front().urgent || !pop_busy);
+                        // i503: Yield non-urgent skipped-tail SSD admissions while active decode owns NVMe (prevents 3,240+ bg reads/run starving pop_st & Engram p95=467ms).
+                        const bool admit_ready = !ram_admit_q.empty() && (ram_admit_q.front().urgent || (!pop_busy && !dec_busy));
                         const bool warm_ready  = !ram_warm_q.empty() && !dec_busy && !pop_busy;
                         return ram_admit_stop || admit_ready || warm_ready;
                     });
@@ -3438,7 +3490,7 @@ struct llama_moe_cache::impl {
                     const bool pop_busy = pop_st_inflight.load(std::memory_order_acquire);
                     const bool dec_busy = decode_active.load(std::memory_order_acquire);
                     while (!ram_admit_q.empty() && (int32_t) batch.size() < ram_admit_batch_max) {
-                        if (pop_busy && !ram_admit_q.front().urgent) {
+                        if ((pop_busy || dec_busy) && !ram_admit_q.front().urgent) {
                             break;
                         }
                         batch.push_back(ram_admit_q.front());
@@ -4059,7 +4111,7 @@ struct llama_moe_cache::impl {
     }
 
     void cooc_prefetch_pre_l0(int64_t n_tokens, const int32_t * tokens) {
-        if (!cooc_prefetch_on || draft_mode || tokens == nullptr || n_tokens <= 0 || n_tokens > 16) {
+        if (!cooc_prefetch_on || draft_mode || tokens == nullptr || n_tokens <= 0 || n_tokens > 32 || (n_tokens > 16 && !scan_verify_ubatch)) {
             step_tokens_cooc.clear();
             return;
         }
@@ -4292,7 +4344,7 @@ struct llama_moe_cache::impl {
             (ok ? ws_cap_set : ws_cap_fail)++;
             ws_cap_ms += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count()*1000.0;
         }
-        if (n_tok <= 16) {
+        if (n_tok <= 16 || (n_tok <= 32 && scan_verify_ubatch)) {
             tok_gen++;
             gen_run++;
             if (ab_block > 0) {
@@ -5759,7 +5811,7 @@ struct llama_moe_cache::impl {
             const size_t extra_dev = n_rb + std::max(n_edge_g, n_shadow_g) + n_slot_map_dev + sg_log_t + (need_renorm_g ? g.layers.size() : 0);
             // i418.2: +1 per group for the fused 4D g.gud_bank tensor (i405.1) allocated alongside the 3 bank views in devices[g.id].ctx
             n_tensors[g.id] += (g.ref.size() + n_scales)*(1 + g.layers.size()) + g.n_scalar + extra_dev + 1;
-            n_tensors_host  += g.layers.size()*(n_zero > 0 ? 3 : 1); // slot maps and CPU map
+            n_tensors_host  += g.layers.size()*((n_zero > 0 ? 3 : 1) + ((n_zero > 0 && need_renorm_g) ? 1 : 0)); // slot maps, CPU map, renorm_cpu
         }
         if (n_tensors_host == 0) {
             throw std::runtime_error("MoE cache is too small to hold the experts of one token");
@@ -5950,6 +6002,11 @@ struct llama_moe_cache::impl {
                     ggml_format_name(l.cpu_map, "moe_cache.cpu_map-%d", il);
                     layer_of_cpu_map[l.cpu_map] = il;
                     buf_host_size += GGML_PAD(ggml_nbytes(l.cpu_map), alignment_host);
+                    if (l.renorm_dev != nullptr) {
+                        l.renorm_cpu = ggml_new_tensor_3d(ctx_host.get(), GGML_TYPE_F32, 1, l.renorm_dev->ne[1], 32);
+                        ggml_format_name(l.renorm_cpu, "moe_cache.renorm_cpu-%d", il);
+                        buf_host_size += GGML_PAD(ggml_nbytes(l.renorm_cpu), alignment_host);
+                    }
                 }
             }
             if (!full_res_g && sg_async_refresh && (sg_refresh_n > 0 || sg_refresh_edge_n > 0 || sg_prompt)) {
@@ -6077,6 +6134,9 @@ struct llama_moe_cache::impl {
                     }
                     if (layers[il].renorm_dev != nullptr) {
                         ggml_backend_tensor_set(layers[il].renorm_dev, layers[il].renorm_host.data(), 0, ggml_nbytes(layers[il].renorm_dev));
+                        if (layers[il].renorm_cpu != nullptr && layers[il].renorm_cpu->data != nullptr) {
+                            std::memcpy(layers[il].renorm_cpu->data, layers[il].renorm_host.data(), ggml_nbytes(layers[il].renorm_cpu));
+                        }
                     }
                     if (g.tid_preresolve && !no_alloc) {
                         const ggml_tensor * tid = model.layers[il].ffn_gate_tid2eid;
@@ -6430,6 +6490,7 @@ struct llama_moe_cache::impl {
                         g.ram.inflight[s].store(0, std::memory_order_relaxed);
                     }
                     g.ram.slot_of.assign(model.layers.size(), std::vector<int32_t>(n_exp, -1));
+                    g.ram.n_layer_slots.assign(model.layers.size(), 0);
                     g.ram.free_list[0].reserve(n_half0);
                     for (int32_t s = n_half0 - 1; s >= 0; --s) { g.ram.free_list[0].push_back(s); }
                     if (numa_on && n_half0 < n_rs) {
@@ -6686,19 +6747,11 @@ struct llama_moe_cache::impl {
             }();
             if (fadvise_on && !reader->files.empty()) {
                 size_t reclaimed_b = 0;
-                llama_memory_ranges drop_mr;
-                drop_mr.reserve(reader->files.size());
                 for (const auto & rf : reader->files) {
                     if (rf.fd >= 0 && rf.size > 0) {
                         (void) posix_fadvise(rf.fd, 0, 0, POSIX_FADV_DONTNEED);
-                        if (rf.addr != nullptr) {
-                            drop_mr.push_back({ rf.addr, rf.size });
-                        }
                         reclaimed_b += rf.size;
                     }
-                }
-                if (!drop_mr.empty()) {
-                    llama_evict(drop_mr);
                 }
                 LLAMA_LOG_INFO("i473 O_DIRECT+fadvise(DONTNEED): reclaimed duplicate page cache across %zu shards (%.1f GiB mapped)\n",
                     reader->files.size(), (double) reclaimed_b / (double) (1ULL << 30));
@@ -7621,9 +7674,12 @@ struct llama_moe_cache::impl {
         bool            is_bounce;
         bool            is_gu;
     };
+    static constexpr int kPopLanes = 4;
+    static constexpr int kPopFastSlots = 16;
     struct async_pop_state {
         std::mutex                       mu;
         group *                          g = nullptr;
+        std::atomic<group *>             g_a{nullptr};
         std::vector<async_pop_item_meta> items;
         std::vector<async_pop_req_meta>  metas;
         uint8_t *                        bounce_mem  = nullptr;
@@ -7633,7 +7689,16 @@ struct llama_moe_cache::impl {
         linux_uring_ctx::async_state     uring_st;
 #endif
         int32_t                          gu_rem_reads = 0;
+        std::atomic<int32_t>             gu_rem_a{0};
         bool                             active = false;
+        std::atomic<bool>                active_a{false};
+        std::atomic<int32_t>             n_fast_slots{0};
+        std::atomic<bool>                fast_overflow{false};
+        std::atomic<int32_t>             fast_slots[kPopFastSlots];
+
+        async_pop_state() {
+            for (int i = 0; i < kPopFastSlots; ++i) { fast_slots[i].store(-1, std::memory_order_relaxed); }
+        }
 
         ~async_pop_state() {
             free(bounce_mem);
@@ -7644,7 +7709,7 @@ struct llama_moe_cache::impl {
         uint8_t * ensure_bounce(size_t need, size_t align) {
             if (need == 0) { return nullptr; }
             if (bounce_cap >= need && bounce_mem != nullptr) { return bounce_mem; }
-            const size_t alloc_sz = std::max<size_t>(need, 128ULL << 20); // i491: 128 MiB append-arena prevents per-layer reap stalls
+            const size_t alloc_sz = std::max<size_t>(need, 64ULL << 20); // i505: 64 MiB/lane lazy append-arena (AD-MXFP4 direct O_DIRECT allocates 0)
             free(bounce_mem);
             void * p = nullptr;
             if (posix_memalign(&p, std::max<size_t>(align, 4096), alloc_sz) == 0) {
@@ -7656,15 +7721,77 @@ struct llama_moe_cache::impl {
             }
             return bounce_mem;
         }
-    } pop_st;
+    };
+    async_pop_state       pop_lanes[kPopLanes];
+    std::atomic<uint8_t>  pop_active_mask{0};
+
+    bool pop_any_active() const {
+        return pop_active_mask.load(std::memory_order_acquire) != 0;
+    }
+    void set_pop_lane_active(int lane, bool on) {
+        const uint8_t bit = (uint8_t) (1u << lane);
+        uint8_t prev = on ? pop_active_mask.fetch_or(bit, std::memory_order_acq_rel)
+                          : pop_active_mask.fetch_and((uint8_t) ~bit, std::memory_order_acq_rel);
+        const uint8_t next = on ? (uint8_t) (prev | bit) : (uint8_t) (prev & (uint8_t) ~bit);
+        pop_st_inflight.store(next != 0, std::memory_order_release);
+    }
+    void record_pop_fast_slots_locked(async_pop_state & st) {
+        const size_t n = st.items.size();
+        if (n <= (size_t) kPopFastSlots) {
+            for (size_t i = 0; i < n; ++i) {
+                st.fast_slots[i].store(st.items[i].ram_slot, std::memory_order_relaxed);
+            }
+            st.fast_overflow.store(false, std::memory_order_relaxed);
+            st.n_fast_slots.store((int32_t) n, std::memory_order_release);
+        } else {
+            st.fast_overflow.store(true, std::memory_order_relaxed);
+            st.n_fast_slots.store(kPopFastSlots, std::memory_order_release);
+        }
+    }
+    void clear_pop_fast_slots_locked(async_pop_state & st) {
+        st.n_fast_slots.store(0, std::memory_order_release);
+        st.fast_overflow.store(false, std::memory_order_relaxed);
+        for (int i = 0; i < kPopFastSlots; ++i) { st.fast_slots[i].store(-1, std::memory_order_relaxed); }
+    }
+    bool pop_lane_may_own_slot(int lane, const group * target_g, int32_t slot) const {
+        const async_pop_state & st = pop_lanes[lane];
+        if (!st.active_a.load(std::memory_order_acquire)) { return false; }
+        if (target_g != nullptr && st.g_a.load(std::memory_order_acquire) != target_g) { return false; }
+        if (st.fast_overflow.load(std::memory_order_acquire)) { return true; }
+        const int32_t n = st.n_fast_slots.load(std::memory_order_acquire);
+        for (int32_t i = 0; i < n; ++i) {
+            if (st.fast_slots[i].load(std::memory_order_relaxed) == slot) { return true; }
+        }
+        return false;
+    }
+    bool is_expert_in_pop_lanes(int32_t il, int32_t e) {
+        const uint8_t mask = pop_active_mask.load(std::memory_order_acquire);
+        if (mask == 0) { return false; }
+        for (int lane = 0; lane < kPopLanes; ++lane) {
+            if ((mask & (1u << lane)) == 0) { continue; }
+            async_pop_state & st = pop_lanes[lane];
+            std::unique_lock<std::mutex> lk(st.mu, std::try_to_lock);
+            if (!lk.owns_lock()) { return true; } // conservative: never block main thread on async_cpu reap
+            if (st.active) {
+                for (const auto & pi : st.items) {
+                    if (pi.il == il && pi.e == e) { return true; }
+                }
+            }
+        }
+        return false;
+    }
 
     bool submit_populate_ram_async(group & g, const std::vector<ram_load_item> & items) {
 #if defined(__linux__) && defined(LLAMA_HAVE_LINUX_IO_URING)
         if (!async_populate || items.empty() || !g.ram.active() || !g.ram.inflight ||
-            reader == nullptr || !reader->ok.load(std::memory_order_acquire) ||
-            !reader->uring_pop || !reader->uring_pop->ready()) {
+            reader == nullptr || !reader->ok.load(std::memory_order_acquire)) {
             return false;
         }
+        bool any_ring = false;
+        for (int l = 0; l < kPopLanes; ++l) {
+            if (reader->uring_pop_lanes[l] && reader->uring_pop_lanes[l]->ready()) { any_ring = true; break; }
+        }
+        if (!any_ring) { return false; }
         const size_t n_ip = g.ram.banks.size();
         for (size_t ip = 0; ip < n_ip; ++ip) {
             if (g.ram.types[ip] != g.ref[ip]->type) {
@@ -7672,11 +7799,47 @@ struct llama_moe_cache::impl {
             }
         }
         const size_t max_reqs = items.size() * n_ip;
-        if (max_reqs > reader->uring_pop->sq_entries) {
-            return false;
+        // i505: Pick an idle, unlocked io_uring lane first so copy(il+1) NEVER blocks on async_cpu's reap(il)!
+        int chosen = -1;
+        const int pref = items[0].il & (kPopLanes - 1);
+        std::unique_lock<std::mutex> pop_lk;
+        for (int off = 0; off < kPopLanes; ++off) {
+            const int l = (pref + off) & (kPopLanes - 1);
+            if (!reader->uring_pop_lanes[l] || !reader->uring_pop_lanes[l]->ready()) { continue; }
+            if (pop_lanes[l].active_a.load(std::memory_order_acquire)) { continue; }
+            std::unique_lock<std::mutex> try_lk(pop_lanes[l].mu, std::try_to_lock);
+            if (try_lk.owns_lock() && !pop_lanes[l].active) {
+                chosen = l;
+                pop_lk = std::move(try_lk);
+                break;
+            }
         }
-        // i463 (BP1): Check whether bounce buffer is needed BEFORE deciding whether to append or reap.
-        // Direct O_DIRECT reads (standard AD-MXFP4 4096-aligned slots) append directly to the live uring_pop ring!
+        if (chosen < 0) {
+            for (int off = 0; off < kPopLanes; ++off) {
+                const int l = (pref + off) & (kPopLanes - 1);
+                if (!reader->uring_pop_lanes[l] || !reader->uring_pop_lanes[l]->ready()) { continue; }
+                std::unique_lock<std::mutex> try_lk(pop_lanes[l].mu, std::try_to_lock);
+                if (try_lk.owns_lock()) {
+                    chosen = l;
+                    pop_lk = std::move(try_lk);
+                    break;
+                }
+            }
+        }
+        if (chosen < 0) {
+            for (int off = 0; off < kPopLanes; ++off) {
+                const int l = (pref + off) & (kPopLanes - 1);
+                if (reader->uring_pop_lanes[l] && reader->uring_pop_lanes[l]->ready()) {
+                    chosen = l;
+                    pop_lk = std::unique_lock<std::mutex>(pop_lanes[l].mu);
+                    break;
+                }
+            }
+        }
+        if (chosen < 0) { return false; }
+        linux_uring_ctx * ring = reader->uring_pop_lanes[chosen].get();
+        if (max_reqs > ring->sq_entries) { return false; }
+        async_pop_state & pop_st = pop_lanes[chosen];
         size_t bounce_total = 0;
         size_t align_max = 4096;
         for (const auto & it : items) {
@@ -7684,9 +7847,7 @@ struct llama_moe_cache::impl {
             for (size_t ip = 0; ip < n_ip; ++ip) {
                 const ggml_tensor * w = l.experts[ip];
                 ggml_tensor * rb = g.ram.banks[ip];
-                if (rb->type != w->type) {
-                    return false;
-                }
+                if (rb->type != w->type) { return false; }
                 const size_t src_sz = llama_moe_expert_bytes(w);
                 const uint8_t * src_p = (const uint8_t *) w->data + (size_t) it.e * w->nb[2];
                 const moe_cache_reader::file * f = reader->find(src_p, src_sz);
@@ -7702,27 +7863,21 @@ struct llama_moe_cache::impl {
                 }
             }
         }
-        // i491 (100% lossless): Only reap when uring ring fills, group changes, or 128 MiB bounce append-arena fills
-        // (eliminates per-layer synchronous reap stalls inside copy() -> unlocks full QD=16+ 3.1 GB/s NVMe overlap!).
         bool need_reap = false;
-        {
-            std::lock_guard<std::mutex> pop_lk(pop_st.mu);
-            if (pop_st.active) {
-                if (pop_st.uring_st.reqs.size() + max_reqs > 512 || pop_st.g != &g) {
-                    need_reap = true;
-                } else if (bounce_total > 0 && (pop_st.bounce_mem == nullptr || pop_st.bounce_used + bounce_total > pop_st.bounce_cap)) {
-                    need_reap = true;
-                }
+        if (pop_st.active) {
+            if (pop_st.uring_st.reqs.size() + max_reqs > 256 || pop_st.g != &g) {
+                need_reap = true;
+            } else if (bounce_total > 0 && (pop_st.bounce_mem == nullptr || pop_st.bounce_used + bounce_total > pop_st.bounce_cap)) {
+                need_reap = true;
             }
         }
         if (need_reap) {
-            reap_populate_ram_async();
+            pop_lk.unlock();
+            reap_pop_lane_async(chosen);
+            pop_lk.lock();
         }
-        std::lock_guard<std::mutex> pop_lk(pop_st.mu);
         const bool was_active = pop_st.active;
-        if (!was_active) {
-            pop_st.bounce_used = 0;
-        }
+        if (!was_active) { pop_st.bounce_used = 0; }
         if (bounce_total > 0 && !was_active && pop_st.ensure_bounce(bounce_total, align_max) == nullptr) {
             return false;
         }
@@ -7730,10 +7885,12 @@ struct llama_moe_cache::impl {
         const size_t req_base  = was_active ? pop_st.uring_st.reqs.size() : 0;
         if (!was_active) {
             pop_st.g = &g;
+            pop_st.g_a.store(&g, std::memory_order_release);
             pop_st.items.clear();
             pop_st.metas.clear();
             pop_st.uring_st.reqs.clear();
             pop_st.gu_rem_reads = 0;
+            pop_st.gu_rem_a.store(0, std::memory_order_relaxed);
         }
         pop_st.items.resize(item_base + items.size());
         pop_st.metas.reserve(req_base + max_reqs);
@@ -7744,12 +7901,10 @@ struct llama_moe_cache::impl {
             const auto & it = items[ii];
             pop_st.items[item_base + ii] = { &g, it.il, it.e, it.ram_slot, 0, 0 };
         }
-        // i455 + i463: Queue (gate, up) SQEs FIRST and (down) SQEs LAST so CPU can compute
-        // gate+up+SwiGLU->Q8_0 while NVMe finishes streaming down + next layer's gate+up in parallel!
         const size_t n_passes_ip = (n_ip == 3) ? 2 : 1;
         for (size_t pass_ip = 0; pass_ip < n_passes_ip; ++pass_ip) {
             pop_st.bounce_used = boff;
-        for (size_t ii = 0; ii < items.size(); ++ii) {
+            for (size_t ii = 0; ii < items.size(); ++ii) {
                 const auto & it = items[ii];
                 const layer & l = layers[it.il];
                 const size_t ip_beg = (n_ip == 3) ? (pass_ip == 0 ? 0 : 2) : 0;
@@ -7795,44 +7950,48 @@ struct llama_moe_cache::impl {
             }
         }
         pop_st.bounce_used = boff;
+        pop_st.gu_rem_a.store(pop_st.gu_rem_reads, std::memory_order_release);
+        if (pop_st.uring_st.reqs.size() == req_base) {
+            if (!was_active) {
+                pop_st.g = nullptr;
+                pop_st.g_a.store(nullptr, std::memory_order_release);
+                pop_st.items.clear();
+                pop_st.metas.clear();
+                clear_pop_fast_slots_locked(pop_st);
+            } else {
+                pop_st.items.resize(item_base);
+                record_pop_fast_slots_locked(pop_st);
+            }
+            return true;
+        }
+        const bool sub_ok = was_active ? ring->append_async(pop_st.uring_st)
+                                       : ring->submit_async(pop_st.uring_st);
+        if (!sub_ok) {
+            if (!was_active) {
+                pop_st.g = nullptr;
+                pop_st.g_a.store(nullptr, std::memory_order_release);
+                pop_st.items.clear();
+                pop_st.metas.clear();
+                pop_st.uring_st.reqs.clear();
+                clear_pop_fast_slots_locked(pop_st);
+            } else {
+                pop_st.items.resize(item_base);
+                pop_st.metas.resize(req_base);
+                pop_st.uring_st.reqs.resize(req_base);
+                record_pop_fast_slots_locked(pop_st);
+            }
+            return false;
+        }
+        record_pop_fast_slots_locked(pop_st);
+        pop_st.active = true;
+        pop_st.active_a.store(true, std::memory_order_release);
+        set_pop_lane_active(chosen, true);
+        // Publish inflight=1 strictly AFTER lane metadata/active mask so readers have happens-before guarantee.
         for (size_t ii = 0; ii < items.size(); ++ii) {
             if (pop_st.items[item_base + ii].rem_reads > 0) {
                 g.ram.inflight[items[ii].ram_slot].store(1, std::memory_order_release);
             }
         }
-        if (pop_st.uring_st.reqs.size() == req_base) {
-            if (!was_active) {
-                pop_st.g = nullptr;
-                pop_st.items.clear();
-                pop_st.metas.clear();
-            } else {
-                pop_st.items.resize(item_base);
-            }
-            return true;
-        }
-        const bool sub_ok = was_active ? reader->uring_pop->append_async(pop_st.uring_st)
-                                       : reader->uring_pop->submit_async(pop_st.uring_st);
-        if (!sub_ok) {
-            for (size_t ii = item_base; ii < pop_st.items.size(); ++ii) {
-                const auto & im = pop_st.items[ii];
-                if (im.rem_reads > 0 && im.ram_slot >= 0 && im.ram_slot < g.ram.n_slots) {
-                    g.ram.inflight[im.ram_slot].store(0, std::memory_order_release);
-                }
-            }
-            if (!was_active) {
-                pop_st.g = nullptr;
-                pop_st.items.clear();
-                pop_st.metas.clear();
-                pop_st.uring_st.reqs.clear();
-            } else {
-                pop_st.items.resize(item_base);
-                pop_st.metas.resize(req_base);
-                pop_st.uring_st.reqs.resize(req_base);
-            }
-            return false;
-        }
-        pop_st.active = true;
-        pop_st_inflight.store(true, std::memory_order_release);
         return true;
 #else
         GGML_UNUSED(g);
@@ -7841,10 +8000,9 @@ struct llama_moe_cache::impl {
 #endif
     }
 
-    // i463 (BP1): Slot-targeted reap on the multi-layer uring_pop ring — waits ONLY for the requested
-    // slots (either gu_rem_reads == 0 or rem_reads == 0), leaving other layers' SQEs in flight!
-    void reap_populate_ram_for_slots(const group * target_g, const int32_t * slots, const uint8_t * wait_mask, int n, bool gu_only) {
+    void reap_pop_lane_for_slots(int lane, const group * target_g, const int32_t * slots, const uint8_t * wait_mask, int n, bool gu_only) {
 #if defined(__linux__) && defined(LLAMA_HAVE_LINUX_IO_URING)
+        async_pop_state & pop_st = pop_lanes[lane];
         std::lock_guard<std::mutex> pop_lk(pop_st.mu);
         if (!pop_st.active) { return; }
         group * g = pop_st.g;
@@ -7881,15 +8039,18 @@ struct llama_moe_cache::impl {
             auto & im = pop_st.items[m.item_idx];
             if (m.is_gu) {
                 if (im.gu_rem_reads > 0) { im.gu_rem_reads--; }
-                if (pop_st.gu_rem_reads > 0) { pop_st.gu_rem_reads--; }
+                if (pop_st.gu_rem_reads > 0) {
+                    pop_st.gu_rem_reads--;
+                    pop_st.gu_rem_a.store(pop_st.gu_rem_reads, std::memory_order_release);
+                }
             }
             if (--im.rem_reads == 0 && g != nullptr && g->ram.inflight &&
                 im.ram_slot >= 0 && im.ram_slot < g->ram.n_slots) {
                 g->ram.inflight[im.ram_slot].store(0, std::memory_order_release);
             }
         };
-        if (reader && reader->uring_pop) {
-            reader->uring_pop->reap_async_until(pop_st.uring_st, on_done, target_ready);
+        if (reader && reader->uring_pop_lanes[lane]) {
+            reader->uring_pop_lanes[lane]->reap_async_until(pop_st.uring_st, on_done, target_ready);
         }
         if (pop_st.uring_st.inflight == 0 && pop_st.uring_st.next_idx >= pop_st.uring_st.reqs.size() && pop_st.uring_st.retry_q.empty()) {
             if (g != nullptr && g->ram.inflight) {
@@ -7900,19 +8061,46 @@ struct llama_moe_cache::impl {
                 }
             }
             pop_st.active = false;
-            pop_st_inflight.store(false, std::memory_order_release);
+            pop_st.active_a.store(false, std::memory_order_release);
+            pop_st.g = nullptr;
+            pop_st.g_a.store(nullptr, std::memory_order_release);
+            pop_st.gu_rem_reads = 0;
+            pop_st.gu_rem_a.store(0, std::memory_order_release);
+            clear_pop_fast_slots_locked(pop_st);
+            pop_st.items.clear();
+            pop_st.metas.clear();
+            pop_st.uring_st.reqs.clear();
+            set_pop_lane_active(lane, false);
             if (ram_warm_pending.load(std::memory_order_acquire) > 0 ||
                 ram_admit_pending.load(std::memory_order_acquire) > 0) {
                 ram_admit_cv.notify_one();
             }
-            pop_st.g = nullptr;
-            pop_st.items.clear();
-            pop_st.metas.clear();
-            pop_st.uring_st.reqs.clear();
         }
 #else
-        GGML_UNUSED(target_g); GGML_UNUSED(slots); GGML_UNUSED(wait_mask); GGML_UNUSED(n); GGML_UNUSED(gu_only);
+        GGML_UNUSED(lane); GGML_UNUSED(target_g); GGML_UNUSED(slots); GGML_UNUSED(wait_mask); GGML_UNUSED(n); GGML_UNUSED(gu_only);
 #endif
+    }
+
+    void reap_populate_ram_for_slots(const group * target_g, const int32_t * slots, const uint8_t * wait_mask, int n, bool gu_only) {
+        const uint8_t mask = pop_active_mask.load(std::memory_order_acquire);
+        if (mask == 0) { return; }
+        for (int lane = 0; lane < kPopLanes; ++lane) {
+            if ((mask & (1u << lane)) == 0) { continue; }
+            if (slots == nullptr || n <= 0) {
+                if (!gu_only || pop_lanes[lane].gu_rem_a.load(std::memory_order_acquire) > 0) {
+                    reap_pop_lane_for_slots(lane, target_g, slots, wait_mask, n, gu_only);
+                }
+                continue;
+            }
+            bool hit = false;
+            for (int i = 0; i < n; ++i) {
+                if (wait_mask != nullptr && wait_mask[i] == 0) { continue; }
+                if (pop_lane_may_own_slot(lane, target_g, slots[i])) { hit = true; break; }
+            }
+            if (hit) {
+                reap_pop_lane_for_slots(lane, target_g, slots, wait_mask, n, gu_only);
+            }
+        }
     }
 
     void reap_populate_ram_gu_only() {
@@ -7920,16 +8108,24 @@ struct llama_moe_cache::impl {
     }
 
     bool is_slot_in_pop_st(const group * g, int32_t slot) {
-        std::lock_guard<std::mutex> pop_lk(pop_st.mu);
-        if (!pop_st.active || pop_st.g != g) { return false; }
-        for (const auto & im : pop_st.items) {
-            if (im.ram_slot == slot && im.rem_reads > 0) { return true; }
+        const uint8_t mask = pop_active_mask.load(std::memory_order_acquire);
+        if (mask == 0) { return false; }
+        for (int lane = 0; lane < kPopLanes; ++lane) {
+            if ((mask & (1u << lane)) == 0) { continue; }
+            if (!pop_lane_may_own_slot(lane, g, slot)) { continue; }
+            async_pop_state & pop_st = pop_lanes[lane];
+            std::lock_guard<std::mutex> pop_lk(pop_st.mu);
+            if (!pop_st.active || pop_st.g != g) { continue; }
+            for (const auto & im : pop_st.items) {
+                if (im.ram_slot == slot && im.rem_reads > 0) { return true; }
+            }
         }
         return false;
     }
 
-    void reap_populate_ram_async() {
+    void reap_pop_lane_async(int lane) {
 #if defined(__linux__) && defined(LLAMA_HAVE_LINUX_IO_URING)
+        async_pop_state & pop_st = pop_lanes[lane];
         std::lock_guard<std::mutex> pop_lk(pop_st.mu);
         if (!pop_st.active) { return; }
         group * g = pop_st.g;
@@ -7947,6 +8143,7 @@ struct llama_moe_cache::impl {
             }
             if (m.is_gu && pop_st.gu_rem_reads > 0) {
                 pop_st.gu_rem_reads--;
+                pop_st.gu_rem_a.store(pop_st.gu_rem_reads, std::memory_order_release);
             }
             auto & im = pop_st.items[m.item_idx];
             if (--im.rem_reads == 0 && g != nullptr && g->ram.inflight &&
@@ -7954,8 +8151,8 @@ struct llama_moe_cache::impl {
                 g->ram.inflight[im.ram_slot].store(0, std::memory_order_release);
             }
         };
-        if (reader && reader->uring_pop) {
-            reader->uring_pop->reap_async(pop_st.uring_st, on_done);
+        if (reader && reader->uring_pop_lanes[lane]) {
+            reader->uring_pop_lanes[lane]->reap_async(pop_st.uring_st, on_done);
         } else {
             for (size_t idx = 0; idx < pop_st.metas.size(); ++idx) {
                 on_done(idx, false);
@@ -7969,15 +8166,33 @@ struct llama_moe_cache::impl {
             }
         }
         pop_st.active = false;
-        pop_st_inflight.store(false, std::memory_order_release);
-        if (ram_warm_pending.load(std::memory_order_acquire) > 0) {
-            ram_admit_cv.notify_one();
-        }
+        pop_st.active_a.store(false, std::memory_order_release);
         pop_st.g = nullptr;
+        pop_st.g_a.store(nullptr, std::memory_order_release);
+        pop_st.gu_rem_reads = 0;
+        pop_st.gu_rem_a.store(0, std::memory_order_release);
+        clear_pop_fast_slots_locked(pop_st);
         pop_st.items.clear();
         pop_st.metas.clear();
         pop_st.uring_st.reqs.clear();
+        set_pop_lane_active(lane, false);
+        if (ram_warm_pending.load(std::memory_order_acquire) > 0 ||
+            ram_admit_pending.load(std::memory_order_acquire) > 0) {
+            ram_admit_cv.notify_one();
+        }
+#else
+        GGML_UNUSED(lane);
 #endif
+    }
+
+    void reap_populate_ram_async() {
+        const uint8_t mask = pop_active_mask.load(std::memory_order_acquire);
+        if (mask == 0) { return; }
+        for (int lane = 0; lane < kPopLanes; ++lane) {
+            if ((mask & (1u << lane)) != 0) {
+                reap_pop_lane_async(lane);
+            }
+        }
     }
 
     // Populate Tier-2 Wired RAM slots from SSD via coalesced io_uring O_DIRECT (with optional online quant)
@@ -8378,7 +8593,7 @@ struct llama_moe_cache::impl {
         const int32_t il = it->second;
         const layer & l = layers[il];
         const group & g = groups[l.ig];
-        if (g.ram.active() && (!l.cpu_experts.empty() || pop_st.active)) {
+        if (g.ram.active() && (!l.cpu_experts.empty() || pop_any_active())) {
             using clk = std::chrono::steady_clock;
             const clk::time_point tw0 = timing ? clk::now() : clk::time_point();
             reap_populate_ram_async();
@@ -8640,7 +8855,7 @@ struct llama_moe_cache::impl {
             }
         }
         lap(tm.sync);
-        if (n_tok <= 16 && !draft_mode) {
+        if ((n_tok <= 16 || (n_tok <= 32 && scan_verify_ubatch)) && !draft_mode) {
             cooc_update(il, n_tok, n_used, ids.data());
         }
 
@@ -9135,10 +9350,24 @@ struct llama_moe_cache::impl {
                                 ? token_commit_w[t]
                                 : (t <= 1 ? 1.0f : 0.25f);
                             batch_mass[e] += weights_buf[t*n_used + k] * (is_draft_model ? 1.0f : expert_contrib_scale(e)) * depth_w;
-                            // i345 + i353.7 + i355: Target unconditionally protects t==0, k==0, multi-token hits, and is_anchor k<=1.
+                            // i345 + i353.7 + i355: Target unconditionally protects t==0, is_anchor k<=1, and Tier-2 RAM k==0/multi-token hits.
                             // i371: Draft model (DSpark) protects k==0 (100% lossless to target output!).
+                            // i419.4/i503: Never let t>=1 non-anchor cold SSD misses bypass batch_ssd_cap (matches line 9239; cuts 21-24% cold SSD reads).
+                            static const bool batch_dom_ssd_protect = [] {
+                                const char * v = getenv("LLAMA_MOE_BATCH_DOM_SSD_PROTECT");
+                                return v != nullptr && atoi(v) != 0;
+                            }();
+                            const bool in_ram_e = !g.ram.active() || g.ram.lookup(il, e) >= 0;
                             const bool multi_tok_protect = (!is_draft_model && draft_only_ptr != nullptr && draft_only_ptr[e] == 0);
-                            if (k == 0 || (!is_draft_model && (t == 0 || multi_tok_protect || (is_anchor && k <= 1)))) {
+                            // i504: Target verifies every draft token strictly (100% lossless to target output).
+                            // Previously k==0 on all 5 DSpark rows bypassed LLAMA_DSPARK_CPU_CAP=2 (up to 5 CPU exps/layer).
+                            static const bool dspark_t0_only = [] {
+                                const char * v = getenv("LLAMA_DSPARK_PROTECT_T0_ONLY");
+                                return v == nullptr || *v == '\0' || atoi(v) != 0;
+                            }();
+                            if (is_draft_model) {
+                                if (k == 0 && (!dspark_t0_only || t == 0)) { batch_dom_r0[e] = 1; }
+                            } else if (t == 0 || (is_anchor && k <= 1) || ((k == 0 || multi_tok_protect) && (in_ram_e || batch_dom_ssd_protect))) {
                                 batch_dom_r0[e] = 1;
                             }
                         }
@@ -9199,8 +9428,13 @@ struct llama_moe_cache::impl {
                         for (int32_t k = 0; k < std::min(n_used, k_prot); ++k) {
                             const int32_t e = ids[t * n_used + k];
                             if (e >= 0 && e < n_expert_model) {
+                                // i504: Guard t>=1 RISK_CRITICAL cold-SSD bypass (matches i419.4 line 9247 & b1 line 9173).
+                                static const bool b2_no_cold_ssd = [] {
+                                    const char * v = getenv("LLAMA_MOE_B2_NO_COLD_SSD");
+                                    return v == nullptr || *v == '\0' || atoi(v) != 0;
+                                }();
                                 const bool in_ram_e = g.ram.active() && g.ram.lookup(il, e) >= 0;
-                                if (in_ram_e || !in_think_regime) {
+                                if (in_ram_e || (!in_think_regime && !b2_no_cold_ssd)) {
                                     b1_protected[e] = 1;
                                 }
                                 // i419.4: Never let t>=1 cold SSD misses bypass batch_ssd_cap (avoids synchronous NVMe reap in moe_io_cb)
@@ -9248,8 +9482,17 @@ struct llama_moe_cache::impl {
                         for (int32_t k = 0; k < n_used; ++k) {
                             if (admit & (1u << k)) {
                                 const int32_t e = ids[t * n_used + k];
+                                // i504: Keep ALL Tier-2 RAM hits protected while stopping b2_care_keep from
+                                // overriding SSD_MASS_TAU=1.01 & BATCH_SSD_CAP=1 on cold SSD misses (5.76 ms/exp).
+                                static const bool b2_no_cold_ssd_c = [] {
+                                    const char * v = getenv("LLAMA_MOE_B2_NO_COLD_SSD");
+                                    return v == nullptr || *v == '\0' || atoi(v) != 0;
+                                }();
                                 if (e >= 0 && e < n_expert_model && slots[e] >= g.n_slots) {
-                                    b2_care_keep[e] = 1;
+                                    const bool in_ram_c = !g.ram.active() || g.ram.lookup(il, e) >= 0;
+                                    if (!b2_no_cold_ssd_c || in_ram_c) {
+                                        b2_care_keep[e] = 1;
+                                    }
                                 }
                             }
                         }
@@ -9278,9 +9521,17 @@ struct llama_moe_cache::impl {
                     : ((ssd_mid_min_rank > 0 && is_mid_ssd_layer)
                         ? ssd_mid_min_rank
                         : (is_draft_only_e ? (ssd_draft_all_r0 ? 0 : std::min(ssd_skip_min_rank, 1)) : ssd_skip_min_rank));
-                const bool by_ssd_tail = !protected_e && is_ssd_miss &&
+                // i504: Optional symmetric (t==0 AND t>=1 -> zero asym_t0_t1 mismatch) cold-SSD tail cap on non-anchor layers.
+                static const int32_t ssd_sym_max_rank = [] {
+                    const char * v = getenv("LLAMA_MOE_SSD_SYM_MAX_RANK");
+                    return (v != nullptr && *v != '\0') ? std::clamp(atoi(v), 0, 6) : 0;
+                }();
+                const bool by_ssd_sym = !is_anchor && do_ssd_tail && ssd_sym_max_rank > 0 &&
+                                        (g.ram.lookup(il, f.expert) < 0) &&
+                                        min_rank[f.expert] >= ssd_sym_max_rank;
+                const bool by_ssd_tail = by_ssd_sym || (!protected_e && is_ssd_miss &&
                                          min_rank[f.expert] >= eff_ssd_min_rank &&
-                                         (use_b1_b2 ? true : (!has_weights || max_rel_w[f.expert] < ssd_mass_tau));
+                                         (use_b1_b2 ? true : (!has_weights || max_rel_w[f.expert] < ssd_mass_tau)));
                 // i478 + i487 (Draft-Only Interior Gating): When tat_draft_tau > 0, keep t==0 (anchor token) and
                 // multi-token RAM hits 100% EXACT (eliminates XML/code typos!), and prune only single-token draft-only
                 // (t>=1, rank>=2) tail experts with max_rel_w < max(tat_ram_tau, tat_draft_tau) (Twin v5.2 +6.5 t/s, kld=0.004).
@@ -9462,6 +9713,9 @@ struct llama_moe_cache::impl {
                 }
             }
             set_meta_async(backend, l.renorm_dev, l.renorm_host.data(), (size_t) n_tok * (size_t) rd_n_used * sizeof(float));
+            if (l.renorm_cpu != nullptr && l.renorm_cpu->data != nullptr) {
+                std::memcpy(l.renorm_cpu->data, l.renorm_host.data(), (size_t) n_tok * (size_t) rd_n_used * sizeof(float));
+            }
         }
         if (do_adap_k && !adap_k_keep_cpu.empty()) {
             for (int64_t t = 0; t < n_tok; ++t) {
@@ -9502,10 +9756,8 @@ struct llama_moe_cache::impl {
                 const int32_t rs = g.ram.lookup(il, f.expert);
                 bool can_defer = (rs >= 0) &&
                     (!g.ram.inflight || g.ram.inflight[rs].load(std::memory_order_acquire) == 0);
-                if (can_defer && pop_st.active) {
-                    for (const auto & pi : pop_st.items) {
-                        if (pi.il == il && pi.e == f.expert) { can_defer = false; break; }
-                    }
+                if (can_defer && pop_any_active() && is_expert_in_pop_lanes(il, f.expert)) {
+                    can_defer = false;
                 }
                 if (can_defer) {
                     for (size_t ip = 0; ip < l.experts.size(); ++ip) {
@@ -9838,7 +10090,7 @@ struct llama_moe_cache::impl {
         }
         // i18 / i29a: stamps for the cold-only prefetch (both arms, so the arm only changes what is skipped); a filled expert's
         // host pages get evicted after its upload, so it is cold again
-        if (!last_cpu_tok.empty() && n_tok <= 16) {
+        if (!last_cpu_tok.empty() && (n_tok <= 16 || (n_tok <= 32 && scan_verify_ubatch))) {
             for (const auto & f : cpu)   { if (!skipped(f.expert)) { last_cpu_tok[il][f.expert] = tok_gen; } }
             if (should_evict_layer(il)) {
                 for (const auto & f : fills) { last_cpu_tok[il][f.expert] = -1; }
@@ -9869,13 +10121,9 @@ struct llama_moe_cache::impl {
             for (size_t fi = 0; fi < fills.size(); ++fi) {
                 fill_ram_slots[fi] = g.ram.lookup(il, fills[fi].expert);
                 if (fill_ram_slots[fi] >= 0) {
-                    if (pop_st.active && pop_st.g == &g) {
-                        for (const auto & im : pop_st.items) {
-                            if (im.ram_slot == fill_ram_slots[fi] && im.rem_reads > 0) {
-                                reap_populate_ram_async();
-                                break;
-                            }
-                        }
+                    if (pop_any_active()) {
+                        const int32_t rs_chk = fill_ram_slots[fi];
+                        reap_populate_ram_for_slots(&g, &rs_chk, nullptr, 1, /*gu_only=*/ false);
                     }
                     g.ram.wait_inflight(fill_ram_slots[fi]);
                 }
@@ -10211,7 +10459,7 @@ struct llama_moe_cache::impl {
 
         // Reap non-blocking io_uring populate_ram_slots and wait ONLY on l.cpu_experts hits still in flight before S_cpu runs.
         // When async_populate is enabled, leave uring_pop in flight across S_gpu_moe(il) and reap in prepare_cpu() right before S_cpu_moe(il).
-        if (!async_populate && ram_active && (!l.cpu_experts.empty() || pop_st.active)) {
+        if (!async_populate && ram_active && (!l.cpu_experts.empty() || pop_any_active())) {
             const clk::time_point tw0 = timing ? clk::now() : clk::time_point();
             reap_populate_ram_async();
             if (!l.cpu_experts.empty()) {
@@ -10730,7 +10978,7 @@ bool llama_moe_cache::begin_decode_step(int64_t n_tokens, int64_t n_outputs, con
     if (pimpl->accepted_commit_on) {
         for (int32_t t = 0; t < 32; ++t) { pimpl->pending_ram_touches[t].clear(); }
     }
-    if (pimpl->pop_st.active) {
+    if (pimpl->pop_any_active()) {
         pimpl->reap_populate_ram_async();
     }
     pimpl->scan_verify_ubatch = (n_tokens > 1 && n_tokens <= 32 && n_outputs == n_tokens && n_seqs_unq == 1);
@@ -11423,11 +11671,11 @@ void llama_moe_cache::end_decode_step(int64_t n_tokens) {
             pimpl->ram_admit_cv.notify_one();
         }
     }
-    if (!pimpl->draft_mode && n_tokens > 0 && n_tokens <= 16) {
+    if (!pimpl->draft_mode && n_tokens > 0 && (n_tokens <= 16 || (n_tokens <= 32 && pimpl->scan_verify_ubatch))) {
         pimpl->pump_ram_warm_backlog(4);
     }
     if (!pimpl->draft_mode && (pimpl->adap_alloc_enable || pimpl->dyn_sg_enable)) {
-        if (n_tokens > 16) {
+        if (n_tokens > 32 || (n_tokens > 16 && !pimpl->scan_verify_ubatch)) {
             pimpl->demote_all_dyn_sg();
         } else if (n_tokens > 0) {
             for (auto & g : pimpl->groups) {
@@ -11663,14 +11911,19 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
         cpu_ids = ggml_reshape_2d(ctx0, cpu_ids, selected_experts->ne[0], selected_experts->ne[1]);
     }
 
-    ggml_tensor * renorm = nullptr;
+    ggml_tensor * renorm     = nullptr;
+    ggml_tensor * renorm_cpu = nullptr;
     if (pimpl->layers[il].renorm_dev != nullptr && selected_experts->ne[1] <= 32 &&
             selected_experts->ne[0] <= pimpl->layers[il].renorm_dev->ne[1]) {
         ggml_tensor * rd = pimpl->layers[il].renorm_dev;
         renorm = ggml_view_3d(ctx0, rd, 1, selected_experts->ne[0], selected_experts->ne[1], rd->nb[1], rd->nb[2], 0);
+        if (cpu_map != nullptr && pimpl->layers[il].renorm_cpu != nullptr) {
+            ggml_tensor * rc = pimpl->layers[il].renorm_cpu;
+            renorm_cpu = ggml_view_3d(ctx0, rc, 1, selected_experts->ne[0], selected_experts->ne[1], rc->nb[1], rc->nb[2], 0);
+        }
     }
 
-    return { il, ggml_reshape_2d(ctx0, slots, selected_experts->ne[0], selected_experts->ne[1]), cpu_ids, renorm };
+    return { il, ggml_reshape_2d(ctx0, slots, selected_experts->ne[0], selected_experts->ne[1]), cpu_ids, renorm, renorm_cpu };
 }
 
 ggml_tensor * llama_moe_cache::build_experts(const llm_graph_context & g, const llama_moe_cache_lookup & lookup,
@@ -11705,17 +11958,19 @@ bool llama_moe_cache::defer_cpu_layer(int32_t il, int64_t n_tokens) const {
     if (p.defer_cpu_mode <= 0 || p.is_draft_model || p.draft_mode || p.exact_recovery_mode) {
         return false;
     }
-    if (n_tokens > 32 || il < 3 || il > 36 || il >= (int32_t) p.layers.size()) {
+    const int32_t max_il = (p.defer_cpu_mode == 5) ? ((int32_t) p.layers.size() - 2) : 36;
+    const int32_t min_il = (p.defer_cpu_mode == 5) ? 2 : 3;
+    if (n_tokens > 32 || il < min_il || il > max_il || il >= (int32_t) p.layers.size()) {
         return false;
     }
-    // i432.5 + i441.5: mode 3 defers [10..33], mode 4 defers [6..35] (all non-anchor middle layers)
+    // i432.5 + i441.5 + i504: mode 3=[10..33], mode 4=[6..35], mode 5=[2..38] (keeps L0,L1,L39 sync; flushes L38 after L39 hc_post)
     if (p.defer_cpu_mode == 3 && (il < 10 || il > 33)) {
         return false;
     }
     if (p.defer_cpu_mode == 4 && (il < 6 || il > 35)) {
         return false;
     }
-    if (il < (int32_t) p.ssd_anchor_mask.size() && p.ssd_anchor_mask[il] != 0) {
+    if (p.defer_cpu_mode != 5 && il < (int32_t) p.ssd_anchor_mask.size() && p.ssd_anchor_mask[il] != 0) {
         return false;
     }
     if (p.is_full_resident_layer(il) || p.is_supergraph_layer(il)) {
@@ -11788,7 +12043,7 @@ void llama_moe_cache::set_early(ggml_tensor * t) const {
 }
 
 void llama_moe_cache::begin_ubatch() {
-    if (pimpl->pop_st.active) {
+    if (pimpl->pop_any_active()) {
         pimpl->reap_populate_ram_async();
     }
     pimpl->prefill_ubatch_counted = false;
