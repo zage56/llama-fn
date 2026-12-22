@@ -8747,7 +8747,8 @@ struct llama_moe_cache::impl {
             const int32_t eph_base = (g.n_slots - g.lru.n_ephemeral) + ((il & 1) * bank_cap);
             std::vector<std::pair<int32_t, int32_t>> cands; // {tok_hits, expert}
             cands.reserve(cpu.size());
-            for (int32_t e : cpu) {
+            for (const auto & cf : cpu) {
+                const int32_t e = cf.expert;
                 const int32_t rs = g.ram.lookup(il, e);
                 if (rs < 0 || (g.ram.inflight && g.ram.inflight[rs].load(std::memory_order_acquire) != 0)) {
                     continue;
@@ -8774,7 +8775,7 @@ struct llama_moe_cache::impl {
                     sm[e] = s_eph;
                     l.eph_experts.push_back(e);
                     fills.push_back({ s_eph, e });
-                    auto it_c = std::find(cpu.begin(), cpu.end(), e);
+                    auto it_c = std::find_if(cpu.begin(), cpu.end(), [e](const auto & cf) { return cf.expert == e; });
                     if (it_c != cpu.end()) { cpu.erase(it_c); }
                 }
             }
