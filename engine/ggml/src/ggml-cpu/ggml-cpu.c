@@ -1626,7 +1626,7 @@ static void ggml_compute_forward_mul_mat_id_one_chunk(
             }
             if ((ne00 & 255) == 0 && ne00 <= 8192) {
                 const uint8_t * acts[12];
-                if (strata_cache != NULL && (ne11 == 1 || ir1_end <= 16)) {
+                if (strata_cache != NULL && ((ne11 == 1 && ne12 <= 16) || (ne11 != 1 && ir1_end <= 16))) {
                     for (int k = 0; k < n_y; ++k) {
                         const int64_t slot_idx = (ne11 == 1) ? i12s[k] : (iir1 + k);
                         assert(slot_idx >= 0 && slot_idx < 16);
