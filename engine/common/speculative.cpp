@@ -2971,71 +2971,152 @@ public:
                         }
                     };
 
-                    // i430 + i430.1 + i437: Graft SAM (min_match >= 3, max_draft = 10) as free branch 4 (ids 17..26) into tree (0.0 ms)
+                    const auto is_valid_tok = [&](llama_token tok) {
+                        return tok >= 0 && tok < n_vocab_dft && !llama_vocab_is_eog(vocab_dft, tok);
+                    };
+
+                    // Batch #12 (100% lossless): Unified 1-Pass Hybrid Multi-Cand + Session SAM Graft (ids 17..26, 0.0 ms Pass-2)
+                    // 1) Reuse anchor-aligned ext_sam_cands (per-seq + session) picking best agreement depth with main[0..4].
+                    // 2) Fallback to per-seq SAM (min_match>=3, max_draft=15) then session SAM (min_match>=6, max_draft=15).
+                    // 3) Merge with fork0 (nodes[5..9]) instead of discarding as dup_sib; drop disabled fork1/fork2 dup blocks.
                     int8_t sam_root_nid = -1;
                     bool sam_extended_main4 = false;
-                    if (ext_sams != nullptr && (size_t) seq_id < ext_sams->size() &&
-                        dp.prompt != nullptr && dp.id_last != LLAMA_TOKEN_NULL && dp.prompt->size() + 1 >= 3) {
-                        std::array<llama_token, 64> sam_tail;
-                        const size_t p_take = std::min<size_t>(dp.prompt->size(), 63);
-                        std::memcpy(sam_tail.data(), dp.prompt->data() + (dp.prompt->size() - p_take), p_take * sizeof(llama_token));
-                        sam_tail[p_take] = dp.id_last;
-                        const size_t tail_n = p_take + 1;
+                    bool sam_from_session = false;
+                    int32_t sam_match_len = 0;
+                    int32_t sam_n_added = 0;
+                    {
                         std::vector<llama_token> sam_branch;
-                        int32_t sam_match_len = 0;
-                        if (dsv41_sam_query_branch(&(*ext_sams)[seq_id], sam_tail.data(), tail_n,
-                                /*max_draft=*/ 10, /*min_match=*/ 3, ext_vocab_tgt, sam_match_len, sam_branch) &&
-                            !sam_branch.empty()) {
-                            // Walk against main[0..4] to find first divergence (or m == 5 continuation off main[4]!)
+                        int32_t best_m = -1;
+                        if (ext_sam_cands != nullptr && seq_id >= 0 && (size_t) seq_id < ext_sam_cands->size()) {
+                            for (const auto & cand : (*ext_sam_cands)[seq_id]) {
+                                if (cand.toks.size() < 2) { continue; }
+                                if (cand.from_session && cand.match_len < 6) { continue; }
+                                if (!cand.from_session && cand.match_len < 3) { continue; }
+                                int32_t cm = 0;
+                                while (cm < (int32_t) cand.toks.size() && cm < 5 && cand.toks[(size_t) cm] == nodes[cm].tok) {
+                                    cm++;
+                                }
+                                if (cm >= (int32_t) cand.toks.size()) { continue; }
+                                const bool better =
+                                    sam_branch.empty() ||
+                                    (cm > best_m) ||
+                                    (cm == best_m && !cand.from_session && sam_from_session) ||
+                                    (cm == best_m && cand.from_session == sam_from_session && cand.match_len > sam_match_len) ||
+                                    (cm == best_m && cand.from_session == sam_from_session && cand.match_len == sam_match_len && cand.toks.size() > sam_branch.size());
+                                if (better) {
+                                    best_m = cm;
+                                    sam_branch = cand.toks;
+                                    sam_match_len = cand.match_len;
+                                    sam_from_session = cand.from_session;
+                                }
+                            }
+                        }
+                        if (sam_branch.empty() && dp.prompt != nullptr && dp.id_last != LLAMA_TOKEN_NULL && dp.prompt->size() + 1 >= 3) {
+                            std::array<llama_token, 64> sam_tail;
+                            const size_t p_take = std::min<size_t>(dp.prompt->size(), 63);
+                            std::memcpy(sam_tail.data(), dp.prompt->data() + (dp.prompt->size() - p_take), p_take * sizeof(llama_token));
+                            sam_tail[p_take] = dp.id_last;
+                            const size_t tail_n = p_take + 1;
+                            int32_t ml_q = 0;
+                            if (ext_sams != nullptr && (size_t) seq_id < ext_sams->size() &&
+                                dsv41_sam_query_branch(&(*ext_sams)[seq_id], sam_tail.data(), tail_n,
+                                    /*max_draft=*/ 15, /*min_match=*/ 3, ext_vocab_tgt, ml_q, sam_branch) &&
+                                !sam_branch.empty()) {
+                                sam_match_len = ml_q;
+                                sam_from_session = false;
+                            } else if (ext_session_sam != nullptr && tail_n >= 6 &&
+                                dsv41_sam_query_branch(ext_session_sam, sam_tail.data(), tail_n,
+                                    /*max_draft=*/ 15, /*min_match=*/ 6, ext_vocab_tgt, ml_q, sam_branch) &&
+                                !sam_branch.empty()) {
+                                sam_match_len = ml_q;
+                                sam_from_session = true;
+                            } else {
+                                sam_branch.clear();
+                            }
+                        }
+                        if (!sam_branch.empty()) {
                             int32_t m = 0;
-                            while (m < (int32_t) sam_branch.size() && m < 5 && sam_branch[m] == nodes[m].tok) {
+                            while (m < (int32_t) sam_branch.size() && m < 5 && sam_branch[(size_t) m] == nodes[m].tok) {
                                 m++;
                             }
-                            if (m < (int32_t) sam_branch.size()) {
-                                const int8_t attach_pid = (m == 0) ? (int8_t) -1 : (int8_t) (m - 1);
-                                bool dup_sib = false;
-                                if (attach_pid == -1 && sam_branch[0] == nodes[5].tok) { dup_sib = true; }
-                                if (attach_pid == 0  && sam_branch[1] == nodes[10].tok) { dup_sib = true; }
-                                if (attach_pid == 1  && sam_branch[2] == nodes[14].tok) { dup_sib = true; }
-                                if (!dup_sib) {
-                                    const float w0 = std::clamp(0.32f + 0.12f * (float) (sam_match_len - 3), 0.32f, 0.88f);
-                                    float cur_w = (attach_pid < 0) ? w0 : (nodes[attach_pid].weight * w0);
-                                    const int32_t n_add = std::min<int32_t>(10, (int32_t) sam_branch.size() - m);
+                            if (m < (int32_t) sam_branch.size() && is_valid_tok(sam_branch[(size_t) m])) {
+                                int8_t attach_pid = (m == 0) ? (int8_t) -1 : (int8_t) (m - 1);
+                                int32_t sam_off = m;
+                                bool on_fork0 = false;
+                                // Merge with fork0 (nodes[5..9]) when diverging at root onto fork0[0] instead of discarding SAM
+                                if (attach_pid == -1 && sam_branch[0] == nodes[5].tok && is_valid_tok(nodes[5].tok) &&
+                                    nodes[5].tok != nodes[0].tok) {
+                                    nodes[5].weight = std::max(nodes[5].weight, (1.0f - cal_main[0]) * 0.72f);
+                                    int32_t fk = 1;
+                                    while (fk < (int32_t) sam_branch.size() && fk < 5 &&
+                                           is_valid_tok(nodes[5 + fk].tok) && sam_branch[(size_t) fk] == nodes[5 + fk].tok) {
+                                        nodes[5 + fk].weight = std::max(nodes[5 + fk].weight, nodes[5 + fk - 1].weight * 0.85f);
+                                        fk++;
+                                    }
+                                    attach_pid = (int8_t) (5 + fk - 1);
+                                    sam_off = fk;
+                                    on_fork0 = true;
+                                }
+                                if (sam_off < (int32_t) sam_branch.size() && is_valid_tok(sam_branch[(size_t) sam_off])) {
+                                    const bool verb_m5 = !sam_from_session && sam_match_len >= 12 && attach_pid == 4;
+                                    const float w0 = verb_m5 ? 0.94f :
+                                        std::clamp(((attach_pid == 4 && sam_match_len >= 5) ? 0.48f : 0.36f) +
+                                                   0.10f * (float) std::max<int32_t>(0, sam_match_len - 3),
+                                                   0.36f, sam_from_session ? 0.80f : 0.92f);
+                                    const float decay_sam = verb_m5 ? 0.93f : 0.85f;
+                                    float cur_w = (attach_pid < 0) ? ((1.0f - cal_main[0]) * w0) : (nodes[attach_pid].weight * w0);
+                                    if (attach_pid == 4 && verb_m5) {
+                                        cur_w = std::max(cur_w, 0.85f);
+                                    }
+                                    const int32_t n_add = std::min<int32_t>(10, (int32_t) sam_branch.size() - sam_off);
+                                    int32_t actual = 0;
                                     for (int32_t j = 0; j < n_add; ++j) {
-                                        const int8_t nid = (int8_t) (17 + j);
-                                        const int8_t pid = (j == 0) ? attach_pid : (int8_t) (17 + j - 1);
-                                        if (j > 0) { cur_w *= 0.85f; }
+                                        const llama_token t_s = sam_branch[(size_t) (sam_off + j)];
+                                        if (!is_valid_tok(t_s)) { break; }
+                                        const int8_t nid = (int8_t) (17 + actual);
+                                        const int8_t pid = (actual == 0) ? attach_pid : (int8_t) (17 + actual - 1);
+                                        if (actual > 0) {
+                                            nodes[17 + actual - 1].children[0] = nid;
+                                            cur_w *= decay_sam;
+                                        }
                                         nodes[nid] = {
                                             /* .id       = */ nid,
                                             /* .parent   = */ pid,
-                                            /* .depth    = */ (int8_t) (m + j + 1),
+                                            /* .depth    = */ (int8_t) (sam_off + actual + 1),
                                             /* .branch   = */ 4,
-                                            /* .tok      = */ sam_branch[m + j],
-                                            /* .conf     = */ 0.85f,
+                                            /* .tok      = */ t_s,
+                                            /* .conf     = */ verb_m5 ? 0.93f : 0.85f,
                                             /* .weight   = */ cur_w,
-                                            /* .children = */ { (j + 1 < n_add) ? (int8_t) (nid + 1) : (int8_t) -1, (int8_t) -1, (int8_t) -1 },
+                                            /* .children = */ { (int8_t) -1, (int8_t) -1, (int8_t) -1 },
                                         };
+                                        actual++;
                                     }
-                                    if (attach_pid < 0) {
-                                        sam_root_nid = 17;
-                                    } else {
-                                        nodes[attach_pid].children[2] = 17;
-                                        if (attach_pid == 4) { sam_extended_main4 = true; }
+                                    if (actual > 0) {
+                                        sam_n_added = actual;
+                                        if (attach_pid < 0) {
+                                            sam_root_nid = 17;
+                                        } else if (on_fork0) {
+                                            nodes[attach_pid].children[1] = 17;
+                                        } else {
+                                            nodes[attach_pid].children[2] = 17;
+                                            if (attach_pid == 4) { sam_extended_main4 = true; }
+                                        }
                                     }
                                 }
                             }
                         }
                     }
 
-                    // i437: Conditional Pass-2 Depth-10 Tree Extension (nodes 27..31, children of main[4])
-                    const auto is_valid_tok = [&](llama_token tok) {
-                        return tok >= 0 && tok < n_vocab_dft && !llama_vocab_is_eog(vocab_dft, tok);
-                    };
+                    // Batch #12: Pass-2 inside Tree costs +16.64 ms for <=2 depth nodes and regresses -2.3 t/s; default OFF.
+                    static const bool tree_pass2_env = [] {
+                        const char * v = getenv("LLAMA_DSPARK_TREE_PASS2");
+                        return v != nullptr && *v != '\0' && std::atoi(v) != 0;
+                    }();
                     static const float tree_p2_tail_floor = [] {
                         const char * v = getenv("LLAMA_DSPARK_P2_TAIL_FLOOR");
                         return (v != nullptr && *v != '\0') ? std::clamp((float) std::atof(v), 0.0f, 0.90f) : 0.35f;
                     }();
-                    if (two_pass_enabled && !sam_extended_main4 && nodes[4].weight >= 0.15f &&
+                    if (tree_pass2_env && two_pass_enabled && !sam_extended_main4 && nodes[4].weight >= 0.15f &&
                         cal_main[4] >= tree_p2_tail_floor &&
                         is_valid_tok(nodes[4].tok) && n_draft_req_vec[seq_id] > 5) {
                         const int32_t p2_pos0 = (int32_t) dp.pos0 + 5;
@@ -3101,17 +3182,30 @@ public:
                     }();
                     static const float tree_fork0_min_w = [] {
                         const char * v = getenv("LLAMA_DSPARK_TREE_FORK0_MIN_W");
-                        return (v != nullptr && *v != '\0') ? std::clamp((float) std::atof(v), 0.05f, 0.60f) : 0.20f;
+                        return (v != nullptr && *v != '\0') ? std::clamp((float) std::atof(v), 0.02f, 0.60f) : 0.04f;
                     }();
-                    const float tree_min_w = dspark_gate ? std::clamp((float) g_thr * 0.60f, 0.08f, 0.15f) : 0.10f;
+                    static const float tree_min_w_env = [] {
+                        const char * v = getenv("LLAMA_DSPARK_TREE_MIN_W");
+                        return (v != nullptr && *v != '\0') ? std::clamp((float) std::atof(v), 0.02f, 0.30f) : 0.04f;
+                    }();
+                    static const bool tree_verb_b16 = [] {
+                        const char * v = getenv("LLAMA_DSPARK_TREE_VERB_B16");
+                        return v == nullptr || *v == '\0' || std::atoi(v) != 0;
+                    }();
+                    // B=6 -> B=8 costs ~1.7 ms total (~0.85 ms/node -> break-even survival ~0.033); avoid starving fork0/main[4].
+                    const float tree_min_w = tree_min_w_env;
                     const bool pass2_active = is_valid_tok(nodes[27].tok) && std::isfinite(nodes[27].weight) && nodes[27].weight >= 0.10f;
                     const bool fork0_active = tree_fork0_b8 && !pass2_active &&
                                               is_valid_tok(nodes[5].tok) && nodes[5].tok != nodes[0].tok &&
                                               std::isfinite(nodes[5].weight) && nodes[5].weight >= std::max(tree_fork0_min_w, tree_min_w) &&
                                               (params.p_min <= 0.0f || nodes[5].conf >= params.p_min);
-                    const bool low_conf_b6  = (!pass2_active && !fork0_active && sam_root_nid < 0 &&
+                    // Only cross B>8 cliff when per-seq verbatim SAM (match_len>=12) agrees with ALL 5 main tokens (17+ matched tokens!).
+                    const bool verb_sam_b16 = tree_verb_b16 && !sam_from_session &&
+                                              sam_match_len >= 12 && sam_extended_main4 && sam_n_added >= 2 &&
+                                              n_draft_req_vec[seq_id] >= 8;
+                    const bool low_conf_b6  = (!pass2_active && !fork0_active && sam_root_nid < 0 && sam_n_added == 0 &&
                                                (!std::isfinite(nodes[4].weight) || nodes[4].weight < 0.15f));
-                    const int32_t max_nodes = std::min<int32_t>(low_conf_b6 ? 5 : 7, n_draft_req_vec[seq_id]);
+                    const int32_t max_nodes = std::min<int32_t>(verb_sam_b16 ? 15 : (low_conf_b6 ? 5 : 7), n_draft_req_vec[seq_id]);
                     std::priority_queue<heap_item> pq;
                     std::vector<int8_t> selected;
                     selected.reserve((size_t) std::max<int32_t>(0, max_nodes));
@@ -3192,12 +3286,22 @@ public:
                         tree.depth.push_back(nd.depth);
                     }
 
-                    // i436: Record main-chain raw confidences so DraftCalib updates online on tree steps too
+                    // i436 + Batch #12: Record main-chain raw confidences, SAM extend hits, and tree node count in gate telemetry
+                    if (ext_sam_extends != nullptr && sam_n_added > 0) {
+                        for (int8_t sid : selected) {
+                            if (sid >= 17) {
+                                (*ext_sam_extends)++;
+                                break;
+                            }
+                        }
+                    }
                     if (dspark_gate && (size_t) seq_id < last_conf.size()) {
                         for (int32_t d = 0; d < 5 && d < DraftCalib::kPos; ++d) {
                             last_conf[seq_id][d] = rows[d].conf_main;
                         }
                         last_k_dspark[seq_id] = 5;
+                        gate_sum_k += selected.size();
+                        gate_calls++;
                     }
                     if (tree.tokens.size() < (size_t) params.n_min) {
                         tree.clear();

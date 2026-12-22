@@ -3021,16 +3021,22 @@ struct llama_moe_cache::impl {
                     // LLAMA_MOE_ANCHOR_RAM_CAP_SHALLOW) so +512 slots (+9.2 GiB) shift to L15..L37 (-33%..-47% SSD!)
                     static const int32_t anc_cap_shallow = [] {
                         const char * v = getenv("LLAMA_MOE_ANCHOR_RAM_CAP_SHALLOW");
-                        return (v != nullptr && *v != '\0') ? std::clamp(atoi(v), 32, 384) : 128;
+                        return (v != nullptr && *v != '\0') ? std::clamp(atoi(v), 32, 384) : 96;
                     }();
                     static const int32_t anc_cap_deep = [] {
                         const char * v = getenv("LLAMA_MOE_ANCHOR_RAM_CAP_DEEP");
                         return (v != nullptr && *v != '\0') ? std::clamp(atoi(v), 64, 384) : 384;
                     }();
                     if (anchor_mask != nullptr && old_il >= 0 && old_il < (int32_t) anchor_mask->size() && (*anchor_mask)[old_il] != 0) {
+                        const int32_t n_al = (int32_t) anchor_mask->size();
+                        int32_t n_anc_on = 0;
+                        for (int32_t ai = 0; ai < n_al; ++ai) { n_anc_on += ((*anchor_mask)[ai] != 0) ? 1 : 0; }
+                        // v64: Never hard-pin >4 anchors (10*384=3328 > 58GiB RAM starves L15..L35!); hard-pin only the 4 edges.
+                        const bool is_edge_anc = (old_il < 2 || old_il >= n_al - 2);
+                        const bool hard_pin_ok = (n_slots >= 2048) && (n_anc_on <= 4 || is_edge_anc);
                         const int32_t cap_l = (old_il < 2) ? anc_cap_shallow : anc_cap_deep;
                         const int32_t cur_l = (old_il < (int32_t) n_layer_slots.size()) ? n_layer_slots[old_il] : 0;
-                        if (n_slots >= 2048 && cur_l <= cap_l) { continue; }
+                        if (hard_pin_ok && cur_l <= cap_l) { continue; }
                         c_crf = std::max(c_crf * ((cur_l <= cap_l) ? 8.0f : 2.0f), (cur_l <= cap_l) ? 12.0f : 3.5f);
                     } else if (adap_ram_weight && old_il >= 2 && old_il < 40) {
                         // i502 (100% lossless AdapRAM): Retain high-churn decoder layers (L15..L37, 61% of SSD misses)
@@ -3297,7 +3303,13 @@ struct llama_moe_cache::impl {
     }();
     const int32_t admit_gap_budget_max = [] {
         const char * v = getenv("LLAMA_MOE_ADMIT_GAP_BUDGET");
-        return (v && *v) ? std::clamp(atoi(v), 0, 8) : 1;
+        return (v && *v) ? std::clamp(atoi(v), 0, 8) : 2;
+    }();
+    // v64 (Pillar A, 100% lossless): Defer skipped-tail RAM slot allocation to end_decode_step()
+    // with priority ranking (L15..L39 & lower rank first), eliminating inflight=1 limbo wait_inflight stalls.
+    const bool zero_limbo_admit = [] {
+        const char * v = getenv("LLAMA_MOE_ZERO_LIMBO_ADMIT");
+        return v == nullptr || *v == '\0' || atoi(v) != 0;
     }();
 
     // Phase 4 Policy 1: Opt-in Async Non-Blocking SSD Tail (LLAMA_MOE_SSD_ASYNC_TAIL=1)
@@ -3412,7 +3424,15 @@ struct llama_moe_cache::impl {
     std::atomic<bool>        pop_st_inflight{false};
     std::atomic<bool>        decode_active{false};
     std::atomic<bool>        saw_decode_step{false};
-    std::atomic<int32_t>     admit_gap_budget{1};
+    std::atomic<int32_t>     admit_gap_budget{2};
+    struct tail_cand_t {
+        int32_t ig;
+        int32_t il;
+        int32_t e;
+        float   prio;
+        bool    is_tail;
+    };
+    std::vector<tail_cand_t> tail_cands; // main-thread only, flushed at end_decode_step()
     bool                     ram_admit_cv_reg = false;
     bool                     ram_admit_stop = false;
 
@@ -3676,17 +3696,60 @@ struct llama_moe_cache::impl {
         ram_admit_cv.notify_one();
     }
 
-    // Main-thread caller for ssd_async_tail: allocates slot upfront, marks inflight, enqueues zero-copy read
-    void ram_admit_enqueue(int32_t ig, int32_t il, int32_t e, bool is_tail = true) {
+    // Main-thread caller for ssd_async_tail: when zero_limbo_admit is active during decode,
+    // record priority-scored candidate without allocating an inflight=1 limbo slot;
+    // end_decode_step() allocates and dispatches only the top admit_gap_budget_max items for the DSpark gap.
+    void ram_admit_enqueue(int32_t ig, int32_t il, int32_t e, bool is_tail = true, float prio = 1.0f) {
         if (ig < 0 || ig >= (int32_t) groups.size()) { return; }
         group & g = groups[ig];
         if (!g.ram.active() || !g.ram.inflight) { return; }
         if (g.ram.lookup(il, e) >= 0) { return; }
+        if (zero_limbo_admit && decode_active.load(std::memory_order_relaxed)) {
+            if (tail_cands.size() < 128) {
+                tail_cands.push_back({ ig, il, e, prio, is_tail });
+            }
+            return;
+        }
         if (ram_admit_pending.load(std::memory_order_relaxed) >= ram_admit_max_q) { return; }
         const int32_t rs = g.ram.alloc_slot(il, e, /*speculative=*/!is_tail, &g.lru);
         if (rs < 0) { return; }
         g.ram.inflight[rs].store(1, std::memory_order_release);
         ram_admit_enqueue_batch({ { ig, il, e, rs, is_tail } });
+    }
+
+    void flush_tail_cands_for_gap() {
+        if (tail_cands.empty()) { return; }
+        const int32_t inflight_now = ram_admit_pending.load(std::memory_order_acquire);
+        const int32_t budget = std::max<int32_t>(0, admit_gap_budget_max - inflight_now);
+        if (budget <= 0) {
+            tail_cands.clear();
+            return;
+        }
+        std::sort(tail_cands.begin(), tail_cands.end(), [](const tail_cand_t & a, const tail_cand_t & b) {
+            return a.prio > b.prio;
+        });
+        std::vector<ram_admit_req> reqs;
+        reqs.reserve((size_t) budget);
+        for (const auto & c : tail_cands) {
+            if ((int32_t) reqs.size() >= budget) { break; }
+            if (c.ig < 0 || c.ig >= (int32_t) groups.size() || c.il < 0 || c.il >= (int32_t) layers.size()) { continue; }
+            group & g = groups[c.ig];
+            const layer & l = layers[c.il];
+            if (!g.ram.active() || !g.ram.inflight) { continue; }
+            if (l.slot_map != nullptr && l.slot_map->data != nullptr && c.e >= 0 && c.e < n_expert_model) {
+                const int32_t * sm = (const int32_t *) l.slot_map->data;
+                if (sm[c.e] < g.n_slots) { continue; }
+            }
+            if (g.ram.lookup(c.il, c.e) >= 0) { continue; }
+            const int32_t rs = g.ram.alloc_slot(c.il, c.e, /*speculative=*/!c.is_tail, &g.lru);
+            if (rs < 0) { continue; }
+            g.ram.inflight[rs].store(1, std::memory_order_release);
+            reqs.push_back({ c.ig, c.il, c.e, rs, c.is_tail });
+        }
+        tail_cands.clear();
+        if (!reqs.empty()) {
+            ram_admit_enqueue_batch(std::move(reqs));
+        }
     }
 
     static constexpr int64_t max_batch = 32;
@@ -9655,7 +9718,9 @@ struct llama_moe_cache::impl {
                         adap_k_skipped_cpu_exps++;
                     } else if (by_ssd_tail) {
                         ssd_tail_async_skipped++;
-                        ram_admit_enqueue(l.ig, il, f.expert);
+                        const float prio_w = (float) std::max<int32_t>(1, 7 - (int32_t) min_rank[f.expert]) *
+                            (il >= 38 ? 3.0f : (il >= 15 ? 2.5f : (is_anchor ? 1.5f : 0.5f)));
+                        ram_admit_enqueue(l.ig, il, f.expert, /*is_tail=*/true, prio_w);
                     }
                 }
             }
@@ -9708,7 +9773,11 @@ struct llama_moe_cache::impl {
                                 skip_mark[c.e] = 1;
                                 n_skip_layer++;
                                 batch_cap_skipped++;
-                                if (g.ram.active()) { ram_admit_enqueue(l.ig, il, c.e, /*is_tail=*/false); }
+                                if (g.ram.active()) {
+                                    const float prio_w = (float) std::max<int32_t>(1, 7 - (int32_t) min_rank[c.e]) *
+                                        (il >= 38 ? 3.0f : (il >= 15 ? 2.5f : (is_anchor ? 1.5f : 0.5f)));
+                                    ram_admit_enqueue(l.ig, il, c.e, /*is_tail=*/false, prio_w);
+                                }
                             }
                         }
                     }
@@ -9767,7 +9836,9 @@ struct llama_moe_cache::impl {
                         n_skip_layer++;
                         batch_cap_skipped++;
                         if (g.ram.active() && g.ram.lookup(il, e0) < 0) {
-                            ram_admit_enqueue(l.ig, il, e0, /*is_tail=*/false);
+                            const float prio_w = (float) std::max<int32_t>(1, 7 - (int32_t) min_rank[e0]) *
+                                (il >= 38 ? 3.0f : (il >= 15 ? 2.5f : (is_anchor ? 1.5f : 0.5f)));
+                            ram_admit_enqueue(l.ig, il, e0, /*is_tail=*/false, prio_w);
                         }
                     }
                 }
@@ -11780,6 +11851,14 @@ bool llama_moe_cache::begin_decode_step(int64_t n_tokens, int64_t n_outputs, con
 
 void llama_moe_cache::end_decode_step(int64_t n_tokens) {
     if (!pimpl->draft_mode) {
+        if (pimpl->zero_limbo_admit) {
+            if (n_tokens > 0 && (n_tokens <= 16 || (n_tokens <= 32 && pimpl->scan_verify_ubatch)) &&
+                !g_engram_l1_busy.load(std::memory_order_acquire)) {
+                pimpl->flush_tail_cands_for_gap();
+            } else {
+                pimpl->tail_cands.clear();
+            }
+        }
         pimpl->saw_decode_step.store(true, std::memory_order_release);
         pimpl->admit_gap_budget.store(pimpl->admit_gap_budget_max, std::memory_order_release);
         pimpl->decode_active.store(false, std::memory_order_release);
