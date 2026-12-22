@@ -90,6 +90,12 @@ struct dsv41_engram_reader {
     bool                     stop            = false;
     std::exception_ptr       worker_err;
 
+    // i465 (P1 reap-thor): Engram NVMe contention latency telemetry (p50/p95/max ms)
+    int64_t                  batch_t0_us     = 0;
+    bool                     batch_timed     = false;
+    bool                     p95_warned      = false;
+    std::vector<int64_t>     lat_us_samples;
+
     static float decode_e8m0(uint8_t x) {
         uint32_t bits = (x == 0) ? 0x00400000u : ((uint32_t) x << 23);
         float res;
@@ -224,6 +230,16 @@ struct dsv41_engram_reader {
         try {
             wait_done();
         } catch (...) {
+        }
+        if (!lat_us_samples.empty()) {
+            std::vector<int64_t> s = lat_us_samples;
+            std::sort(s.begin(), s.end());
+            const size_t n = s.size();
+            const double p50 = (double) s[n / 2] / 1000.0;
+            const double p95 = (double) s[(size_t) ((n - 1) * 95 / 100)] / 1000.0;
+            const double mx  = (double) s.back() / 1000.0;
+            LLAMA_LOG_INFO("%s: Engram NVMe latency (reap-thor): n=%zu p50=%.2f ms p95=%.2f ms max=%.2f ms\n",
+                    __func__, n, p50, p95, mx);
         }
         {
             std::lock_guard<std::mutex> lk(mu);
@@ -378,6 +394,25 @@ struct dsv41_engram_reader {
     void wait_done() {
         std::unique_lock<std::mutex> lk(mu);
         cv_done.wait(lk, [&]() { return !in_flight; });
+        if (batch_timed) {
+            const int64_t dt = ggml_time_us() - batch_t0_us;
+            batch_timed = false;
+            if (lat_us_samples.size() < 4096) {
+                lat_us_samples.push_back(dt);
+            } else {
+                lat_us_samples[generation & 4095u] = dt;
+            }
+            if (!p95_warned && lat_us_samples.size() >= 32 && (lat_us_samples.size() & 31u) == 0) {
+                std::vector<int64_t> s = lat_us_samples;
+                std::sort(s.begin(), s.end());
+                const double p95_ms = (double) s[(size_t) ((s.size() - 1) * 95 / 100)] / 1000.0;
+                if (p95_ms > 4.6) {
+                    p95_warned = true;
+                    LLAMA_LOG_WARN("%s: Engram NVMe p95=%.2f ms exceeds 4.6 ms reap-thor contention cliff (concurrent cold-expert streaming?)\n",
+                            __func__, p95_ms);
+                }
+            }
+        }
         if (worker_err) {
             std::exception_ptr e = worker_err;
             worker_err = nullptr;
@@ -444,6 +479,8 @@ struct dsv41_engram_reader {
             std::lock_guard<std::mutex> lk(mu);
             pending_workers = workers.size();
             in_flight = true;
+            batch_t0_us = ggml_time_us();
+            batch_timed = true;
             ++generation;
         }
         cv_work.notify_all();
@@ -1441,6 +1478,57 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
     cb(out, "attn_derope", il);
 
     out = ggml_permute(ctx0, ggml_reshape_3d(ctx0, out, n_head/n_groups*n_embd_head, n_groups, nt), 0, 2, 1, 3);
+    // i465 (P0 #1 1214 parity): opt-in exact 32-block ue8m0 FP8 E4M3 activation rounding of `o` before `wo_a`
+    static const bool o_fp8_round = dsv41_env_on("LLAMA_DSV41_O_FP8_ROUND");
+    if (o_fp8_round) {
+        out = ggml_cont(ctx0, out);
+        out = ggml_map_custom1(ctx0, out,
+            [](struct ggml_tensor * dst, const struct ggml_tensor * src, int ith, int nth, void * /*userdata*/) {
+                const int64_t ne0 = src->ne[0];
+                const int64_t nrows = ggml_nrows(src);
+                const int64_t r0 = (nrows * ith) / nth;
+                const int64_t r1 = (nrows * (ith + 1)) / nth;
+                for (int64_t r = r0; r < r1; ++r) {
+                    const float * s = (const float *) ((const char *) src->data + r * src->nb[1]);
+                    float       * d = (float *)       ((char *)       dst->data + r * dst->nb[1]);
+                    for (int64_t i = 0; i < ne0; i += 32) {
+                        const int64_t blk = std::min<int64_t>(32, ne0 - i);
+                        float amax = 0.0f;
+                        for (int64_t j = 0; j < blk; ++j) {
+                            amax = std::max(amax, std::fabs(s[i + j]));
+                        }
+                        if (amax <= 0.0f) {
+                            for (int64_t j = 0; j < blk; ++j) { d[i + j] = 0.0f; }
+                            continue;
+                        }
+                        // ue8m0 power-of-two scale: ceil(log2(amax / 448.0f))
+                        const float raw_scale = amax / 448.0f;
+                        int exp2 = 0;
+                        const float frac = std::frexp(raw_scale, &exp2);
+                        const int ue8m0_exp = (frac > 0.5f) ? exp2 : (exp2 - 1);
+                        const float scale = std::ldexp(1.0f, ue8m0_exp);
+                        const float inv_scale = 1.0f / scale;
+                        for (int64_t j = 0; j < blk; ++j) {
+                            float v = s[i + j] * inv_scale;
+                            const float sgn = v < 0.0f ? -1.0f : 1.0f;
+                            float av = std::min(std::fabs(v), 448.0f);
+                            if (av < (1.0f / 512.0f)) {
+                                av = std::round(av * 512.0f) * (1.0f / 512.0f);
+                            } else {
+                                int e = 0;
+                                float m = std::frexp(av, &e); // m in [0.5, 1.0)
+                                // E4M3 has 3 mantissa bits (step = 1/16 in [0.5, 1.0))
+                                float mq = std::round(m * 16.0f) * (1.0f / 16.0f);
+                                av = std::ldexp(mq, e);
+                                if (av > 448.0f) { av = 448.0f; }
+                            }
+                            d[i + j] = sgn * av * scale;
+                        }
+                    }
+                }
+            }, GGML_N_TASKS_MAX, nullptr);
+        cb(out, "attn_o_fp8_round", il);
+    }
     ggml_tensor * oa = build_lora_mm(layer.wo_a, out);
     cb(oa, "attn_wo_a", il);
     oa = ggml_cont_2d(ctx0, ggml_permute(ctx0, oa, 0, 2, 1, 3), o_lora_rank*n_groups, nt);

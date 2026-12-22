@@ -1659,6 +1659,48 @@ mtmd_context * mtmd_init_from_file(const char * mmproj_fname,
         const struct llama_model * text_model,
         const struct mtmd_context_params ctx_params) {
     try {
+        // i465 (P0 #3 11_handoff): 1214/1017 mmproj vision collision guard — 3x64 KiB head/mid/tail FNV-1a-64 fingerprint
+        if (mmproj_fname != nullptr && *mmproj_fname != '\0') {
+            FILE * fp_f = std::fopen(mmproj_fname, "rb");
+            if (fp_f != nullptr) {
+                std::fseek(fp_f, 0, SEEK_END);
+                const long fsz_l = std::ftell(fp_f);
+                const size_t fsz = fsz_l > 0 ? (size_t) fsz_l : 0u;
+                uint64_t fp = 14695981039346656037ULL;
+                auto mix_slice = [&](size_t off, size_t len) {
+                    if (len == 0 || off >= fsz) { return; }
+                    if (std::fseek(fp_f, (long) off, SEEK_SET) != 0) { return; }
+                    std::vector<uint8_t> tmp(len);
+                    const size_t rd = std::fread(tmp.data(), 1, len, fp_f);
+                    for (size_t i = 0; i < rd; ++i) {
+                        fp ^= (uint64_t) tmp[i];
+                        fp *= 1099511628211ULL;
+                    }
+                };
+                const size_t slice_b = std::min<size_t>(65536u, fsz);
+                mix_slice(0, slice_b);
+                if (fsz > slice_b * 2) { mix_slice(fsz / 2, slice_b); }
+                if (fsz > slice_b)     { mix_slice(fsz - slice_b, slice_b); }
+                std::fclose(fp_f);
+                char fp_hex[17];
+                std::snprintf(fp_hex, sizeof(fp_hex), "%016" PRIx64, fp);
+                LOG_INF("%s: mmproj fingerprint=%s (%s, %zu bytes)\n", __func__, fp_hex, mmproj_fname, fsz);
+                if (const char * want = std::getenv("LLAMA_DSV41_MMPROJ_HASH"); want != nullptr && *want != '\0') {
+                    bool match = true;
+                    for (int k = 0; k < 16; ++k) {
+                        const char a = want[k];
+                        const char b = fp_hex[k];
+                        if (a == '\0' || std::tolower((unsigned char) a) != std::tolower((unsigned char) b)) {
+                            match = false;
+                            break;
+                        }
+                    }
+                    if (!match || want[16] != '\0') {
+                        throw std::runtime_error(std::string("mmproj fingerprint mismatch (got ") + fp_hex + ", expected " + want + ") — possible 1214/1017 vision file collision!");
+                    }
+                }
+            }
+        }
         return new mtmd_context(mmproj_fname, text_model, ctx_params);
     } catch (const std::exception & e) {
         LOG_ERR("%s: error: %s\n", __func__, e.what());
