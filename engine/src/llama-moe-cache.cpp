@@ -3324,10 +3324,11 @@ struct llama_moe_cache::impl {
     std::atomic<bool>        decode_active{false};
     bool                     ram_admit_stop = false;
 
-    // i456 (Lever B): Zero-stall lazy-trickle pump — keeps <= 16 slots inflight at once so live decode
-    // never suffers inflight=1 priority inversion while filling up to 2,800 Tier-2 RAM slots sequentially!
-    void pump_ram_warm_backlog(size_t max_add = 16) {
-        if (ram_warm_backlog.empty() || ram_warm_pending.load(std::memory_order_acquire) >= 8) {
+    // i456 + i480: Zero-poisoning idle warm pump — never pre-allocate inflight=1 slots while decode is active,
+    // and keep <= 4 slots in ram_warm_q so live decode never spin-yields on poisoned warm slots!
+    void pump_ram_warm_backlog(size_t max_add = 4) {
+        if (ram_warm_backlog.empty() || decode_active.load(std::memory_order_acquire) ||
+            ram_warm_pending.load(std::memory_order_acquire) >= 4) {
             return;
         }
         std::vector<ram_admit_req> batch;
@@ -3435,10 +3436,9 @@ struct llama_moe_cache::impl {
                         batch.push_back(ram_admit_q.front());
                         ram_admit_q.pop_front();
                     }
-                    // i463 (BP1): Gate ram_warm_q strictly to idle/inter-request (!decode_active && !pop_st_inflight)
-                    // and cap batch to 2 experts (37 MB, ~11 ms) so Split-A never suffers a 46 ms 146 MB NVMe hijack!
+                    // i463 + i480: Drain ram_warm_q strictly when idle (!decode_active && !pop_st_inflight) up to 4 experts/burst
                     if (batch.empty() && !ram_warm_q.empty() && !dec_busy && !pop_busy) {
-                        while (!ram_warm_q.empty() && (int32_t) batch.size() < 2) {
+                        while (!ram_warm_q.empty() && (int32_t) batch.size() < 4) {
                             batch.push_back(ram_warm_q.front());
                             ram_warm_q.pop_front();
                             ram_warm_pending.fetch_sub(1, std::memory_order_relaxed);
