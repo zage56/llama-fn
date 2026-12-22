@@ -7485,52 +7485,59 @@ struct llama_moe_cache::impl {
 
     void reap_populate_ram_gu_only() {
 #if defined(__linux__) && defined(LLAMA_HAVE_LINUX_IO_URING)
-        std::lock_guard<std::mutex> pop_lk(pop_st.mu);
-        if (!pop_st.active || pop_st.gu_rem_reads <= 0) { return; }
-        group * g = pop_st.g;
-        auto on_done = [&](size_t idx, bool ok) {
-            const auto & m = pop_st.metas[idx];
-            if (ok) {
-                if (m.is_bounce) {
-                    std::memcpy(m.dst_p, pop_st.uring_st.reqs[idx].buf + m.skew, m.src_sz);
-                }
-                reader->bytes.fetch_add(m.src_sz, std::memory_order_relaxed);
-            } else {
-                if (!reader || !reader->read_to_host(m.src_p, m.src_sz, m.dst_p)) {
-                    std::memcpy(m.dst_p, m.src_p, m.src_sz);
-                }
-            }
-            if (m.is_gu && pop_st.gu_rem_reads > 0) {
-                pop_st.gu_rem_reads--;
-            }
-            auto & im = pop_st.items[m.item_idx];
-            if (--im.rem_reads == 0 && g != nullptr && g->ram.inflight &&
-                im.ram_slot >= 0 && im.ram_slot < g->ram.n_slots) {
-                g->ram.inflight[im.ram_slot].store(0, std::memory_order_release);
-            }
-        };
-        if (reader && reader->uring_pop) {
-            reader->uring_pop->reap_async_until(pop_st.uring_st, on_done, [&]() {
-                return pop_st.gu_rem_reads <= 0;
-            });
-        }
-        if (pop_st.uring_st.inflight == 0 && pop_st.uring_st.next_idx >= pop_st.uring_st.reqs.size() && pop_st.uring_st.retry_q.empty()) {
-            if (g != nullptr && g->ram.inflight) {
-                for (const auto & im : pop_st.items) {
-                    if (im.rem_reads > 0 && im.ram_slot >= 0 && im.ram_slot < g->ram.n_slots) {
-                        g->ram.inflight[im.ram_slot].store(0, std::memory_order_release);
+        bool wake_warm = false;
+        {
+            std::lock_guard<std::mutex> pop_lk(pop_st.mu);
+            if (!pop_st.active || pop_st.gu_rem_reads <= 0) { return; }
+            group * g = pop_st.g;
+            auto on_done = [&](size_t idx, bool ok) {
+                const auto & m = pop_st.metas[idx];
+                if (ok) {
+                    if (m.is_bounce) {
+                        std::memcpy(m.dst_p, pop_st.uring_st.reqs[idx].buf + m.skew, m.src_sz);
+                    }
+                    reader->bytes.fetch_add(m.src_sz, std::memory_order_relaxed);
+                } else {
+                    if (!reader || !reader->read_to_host(m.src_p, m.src_sz, m.dst_p)) {
+                        std::memcpy(m.dst_p, m.src_p, m.src_sz);
                     }
                 }
+                if (m.is_gu && pop_st.gu_rem_reads > 0) {
+                    pop_st.gu_rem_reads--;
+                }
+                auto & im = pop_st.items[m.item_idx];
+                if (--im.rem_reads == 0 && g != nullptr && g->ram.inflight &&
+                    im.ram_slot >= 0 && im.ram_slot < g->ram.n_slots) {
+                    g->ram.inflight[im.ram_slot].store(0, std::memory_order_release);
+                }
+            };
+            if (reader && reader->uring_pop) {
+                reader->uring_pop->reap_async_until(pop_st.uring_st, on_done, [&]() {
+                    return pop_st.gu_rem_reads <= 0;
+                });
             }
-            pop_st.active = false;
+            if (pop_st.uring_st.inflight == 0 && pop_st.uring_st.next_idx >= pop_st.uring_st.reqs.size() && pop_st.uring_st.retry_q.empty()) {
+                if (g != nullptr && g->ram.inflight) {
+                    for (const auto & im : pop_st.items) {
+                        if (im.rem_reads > 0 && im.ram_slot >= 0 && im.ram_slot < g->ram.n_slots) {
+                            g->ram.inflight[im.ram_slot].store(0, std::memory_order_release);
+                        }
+                    }
+                }
+                pop_st.active = false;
+                pop_st.g = nullptr;
+                pop_st.items.clear();
+                pop_st.metas.clear();
+                pop_st.uring_st.reqs.clear();
+                wake_warm = true;
+            }
+        }
+        if (wake_warm) {
+            std::lock_guard<std::mutex> lk(ram_admit_mu);
             pop_st_inflight.store(false, std::memory_order_release);
             if (ram_warm_pending.load(std::memory_order_acquire) > 0) {
                 ram_admit_cv.notify_one();
             }
-            pop_st.g = nullptr;
-            pop_st.items.clear();
-            pop_st.metas.clear();
-            pop_st.uring_st.reqs.clear();
         }
 #endif
     }

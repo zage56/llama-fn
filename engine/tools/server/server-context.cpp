@@ -3018,9 +3018,18 @@ private:
                 for (size_t i = n_rec - tail_n; i < n_rec; ++i) {
                     add_ban(slot.loop_recent[i]);
                 }
-                llama_set_exact_recovery(slot.ctx_tgt, true);
-                LOG_WRN("loop_recovery: detected period=%d loop #%d (tok=%d '%s', banned=%zu, break=%d) on slot=%d -> exact Top-6 recovery for %d tokens\n",
-                        p, slot.n_loop_recoveries, result.tok, token_str.c_str(), slot.loop_ban_toks.size(), slot.loop_break_steps, slot.id, slot.loop_recovery_rem);
+                if (slot.loop_ban_toks.empty()) {
+                    // i458.2: Pure syntax/delimiter repetition (e.g., SVG spokes) — abort loop_recovery instead of
+                    // entering 2 t/s exact_recovery with 0 banned tokens!
+                    slot.loop_recovery_rem    = 0;
+                    slot.loop_break_steps     = 0;
+                    slot.loop_hard_ban_steps  = 0;
+                    slot.loop_detect_cooldown = 64;
+                } else {
+                    llama_set_exact_recovery(slot.ctx_tgt, true);
+                    LOG_WRN("loop_recovery: detected period=%d loop #%d (tok=%d '%s', banned=%zu, break=%d) on slot=%d -> exact Top-6 recovery for %d tokens\n",
+                            p, slot.n_loop_recoveries, result.tok, token_str.c_str(), slot.loop_ban_toks.size(), slot.loop_break_steps, slot.id, slot.loop_recovery_rem);
+                }
             }
         }
 
@@ -7035,10 +7044,11 @@ private:
                             }
                         }
                         slot.n_b3_cuts++;
-                        // i458.1: Force 1-step exact Top-6 (ROUTE_BIAS=0) recovery ONLY on hard structural XML/stray-</think>
-                        // defects (never on routine crit_flip/prose_flip, which would drop speed into 2 t/s NVMe mode).
-                        if (b3_hard_defect && slot.ctx_tgt && slot.loop_recovery_rem == 0) {
-                            slot.loop_recovery_rem = 1;
+                        // i458.1 + i458.2: Force 1-step exact Top-6 (ROUTE_BIAS=0) recovery ONLY on hard structural
+                        // XML/stray-</think> defects. Set rem = accepted.size() + 1 so process_token() for the
+                        // accepted prefix doesn't clear exact_recovery before the next target forward pass runs!
+                        if (b3_hard_defect && loop_recovery.enabled && slot.ctx_tgt && slot.loop_recovery_rem == 0) {
+                            slot.loop_recovery_rem = (int32_t) accepted.size() + 1;
                             llama_set_exact_recovery(slot.ctx_tgt, true);
                         }
                     }

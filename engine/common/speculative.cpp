@@ -208,7 +208,8 @@ static bool common_speculative_dspark_suffix_extend(
         int32_t extend_cap,
         dsv41_sam * sam,
         int32_t min_match = 4,
-        int32_t min_ext = 1);
+        int32_t min_ext = 1,
+        bool sync_sam = true);
 static bool common_speculative_dspark_suffix_extend_enabled();
 
 struct common_speculative_impl {
@@ -3106,7 +3107,7 @@ public:
                 // i328.1/i369/i456: Pre-Pass-2 SAM Rollout with per-seq SAM + persistent cross-turn session_sam (100% lossless)
                 bool sam_ext_ok = (sam_ptr != nullptr && common_speculative_dspark_suffix_extend(dp, ext_vocab_tgt, ext_cap, sam_ptr, 5, 2));
                 if (!sam_ext_ok && ext_session_sam != nullptr) {
-                    sam_ext_ok = common_speculative_dspark_suffix_extend(dp, ext_vocab_tgt, ext_cap, ext_session_sam, 5, 2);
+                    sam_ext_ok = common_speculative_dspark_suffix_extend(dp, ext_vocab_tgt, ext_cap, ext_session_sam, 5, 2, /*sync_sam=*/false);
                 }
                 if (sam_ext_ok) {
                     if (ext_sam_extends) { (*ext_sam_extends)++; }
@@ -6286,7 +6287,8 @@ static bool common_speculative_dspark_suffix_extend(
         int32_t extend_cap,
         dsv41_sam * sam,
         int32_t min_match,
-        int32_t min_ext) {
+        int32_t min_ext,
+        bool sync_sam) {
     if (!dp.result || !dp.prompt) {
         return false;
     }
@@ -6329,7 +6331,11 @@ static bool common_speculative_dspark_suffix_extend(
     };
 
     if (sam != nullptr) {
-        sam->sync(prompt);
+        if (sync_sam) {
+            sam->sync(prompt);
+        } else if (sam->tokens.size() < 16) {
+            return false;
+        }
         std::array<llama_token, 64> tail;
         const size_t tail_len = std::min<size_t>(n_total, tail.size());
         const size_t start = n_total - tail_len;
@@ -6587,7 +6593,7 @@ void common_speculative_draft(common_speculative * spec) {
                             ? &spec->sams[seq_id] : nullptr;
                     bool ext_ok = common_speculative_dspark_suffix_extend(dp, spec->vocab_tgt, spec->dspark_extend_cap, sam);
                     if (!ext_ok && spec->session_sam.tokens.size() >= 16) {
-                        ext_ok = common_speculative_dspark_suffix_extend(dp, spec->vocab_tgt, spec->dspark_extend_cap, &spec->session_sam);
+                        ext_ok = common_speculative_dspark_suffix_extend(dp, spec->vocab_tgt, spec->dspark_extend_cap, &spec->session_sam, 4, 1, /*sync_sam=*/false);
                     }
                     if (ext_ok && sam != nullptr) {
                         spec->sam_extends++;
