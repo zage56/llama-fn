@@ -8905,9 +8905,7 @@ struct llama_moe_cache::impl {
                 std::sort(cands.begin(), cands.end(), [](const auto & a, const auto & b) {
                     return a.first != b.first ? a.first > b.first : a.second < b.second;
                 });
-                // i492 (Twin v5.2.1 adaptive PCIe-Steal): k=2 on B<=11, up to k=3 on B>=12 (Gen3 x16 sweet spot)
-                const int32_t eff_bank_cap = (n_tok >= 12) ? bank_cap : std::min<int32_t>(bank_cap, 2);
-                const int32_t n_steal = std::min<int32_t>(eff_bank_cap, (int32_t) cands.size());
+                const int32_t n_steal = std::min<int32_t>(bank_cap, (int32_t) cands.size());
                 int32_t * sm = g.lru.slot_map[il];
                 for (int32_t k = 0; k < n_steal; ++k) {
                     const int32_t e = cands[k].second;
