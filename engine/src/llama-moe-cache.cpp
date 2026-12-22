@@ -144,7 +144,7 @@ struct moe_cache_lru {
         this->n_slots        = n_slots;
         this->n_ephemeral    = (n_eph > 0 && n_eph < n_slots) ? n_eph : 0;
         const int32_t lru_n  = n_slots - this->n_ephemeral;
-        this->empty          = lru_n;
+        this->empty          = n_slots; // sentinel index for uncached experts (MUST stay n_slots!)
         this->n_group_layers = n_group_layers;
         slot_map.assign(n_layer, nullptr);
         key_of.assign(n_slots, -1);
@@ -9965,8 +9965,9 @@ struct llama_moe_cache::impl {
                             }
                         }
                     }
-                    // i419.4: Never release a pinned direct-DMA slot from g.ram while GPU H2D is still reading it!
-                    if (can_release && !is_direct_dma) {
+                    // i419.4 + i469.3: Never release a pinned direct-DMA slot or ephemeral PCIe-Steal slot from g.ram!
+                    const bool is_eph_fill = (g.lru.n_ephemeral > 0 && fills[fi].slot >= g.n_slots - g.lru.n_ephemeral);
+                    if (can_release && !is_direct_dma && !is_eph_fill) {
                         g.ram.release(il, fills[fi].expert);
                         tideway_ram_releases++;
                     } else {
