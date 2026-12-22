@@ -145,6 +145,11 @@ public:
     // issue the queued uploads, so that the reads of all of them are pipelined with their uploads
     void flush_uploads(ggml_backend_t backend);
 
+    // i466 (ESPA/LUMI Alternating A/B Prefill Waves, 100% lossless):
+    // Asynchronously O_DIRECT-prefetch cold experts of the next prefill chunk [c0, c1) into a
+    // reusable host staging buffer while the GPU computes MUL_MAT_ID on the current chunk.
+    void prefetch_prefill_chunk(const ggml_tensor * w, int64_t c0, int64_t c1, const std::vector<bool> & used);
+
     // i404: Dynamic VRAM handoff — borrow top of Tier-1 MoE VRAM buffer for -ub 2048 prefill scratch,
     // then restore full MoE VRAM capacity immediately on decode (zero hipMalloc, zero HIP graph invalidation).
     llama_vram_slice borrow_for_prefill(ggml_backend_t backend, size_t need_bytes);

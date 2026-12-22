@@ -3899,6 +3899,12 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
         }
         ggml_backend_tensor_set(const_cast<ggml_tensor *>(ids), st.chunk_ids.data(), 0, ggml_nbytes(ids));
         dst->op_params[1] = 1;
+        // i466 (ESPA/LUMI Alternating A/B Prefill Waves, 100% lossless):
+        // Overlap O_DIRECT NVMe reads of next chunk [c1, c2) while GPU runs MUL_MAT_ID on [c0, c1)
+        if (lctx->moe_cache && c1 < n_expert) {
+            const int64_t c2 = std::min<int64_t>(c1 + dst->ne[2], n_expert);
+            lctx->moe_cache->prefetch_prefill_chunk(src, c1, c2, st.used);
+        }
         return true;
     }
 

@@ -4654,6 +4654,77 @@ struct llama_moe_cache::impl {
     std::unique_ptr<moe_cache_reader> reader;
     std::vector<moe_cache_reader::range> uploads;
 
+    // i466 (ESPA/LUMI Alternating A/B Prefill Waves, 100% lossless)
+    struct ab_wave_entry {
+        const uint8_t * src = nullptr;
+        size_t          size = 0;
+        size_t          buf_off = 0;
+        bool            ok = false;
+    };
+    struct prefill_ab_wave {
+        std::mutex              mu;
+        std::condition_variable cv_work;
+        std::condition_variable cv_done;
+        std::thread             worker;
+        bool                    started = false;
+        bool                    stop    = false;
+        bool                    busy    = false;
+        uint64_t                gen     = 0;
+        moe_cache_reader *      rd      = nullptr;
+        std::vector<uint8_t>    buf;
+        std::vector<ab_wave_entry> entries;
+        size_t                  hit_bytes = 0;
+        size_t                  hit_chunks = 0;
+
+        void start_if_needed(moe_cache_reader * reader_ptr) {
+            if (started) { return; }
+            rd = reader_ptr;
+            started = true;
+            worker = std::thread([this]() {
+                uint64_t seen = 0;
+                for (;;) {
+                    {
+                        std::unique_lock<std::mutex> lk(mu);
+                        cv_work.wait(lk, [&]() { return stop || gen != seen; });
+                        if (stop) { return; }
+                        seen = gen;
+                    }
+                    for (auto & e : entries) {
+                        if (stop) { break; }
+                        e.ok = (rd != nullptr) && rd->read_to_host(e.src, e.size, buf.data() + e.buf_off);
+                    }
+                    {
+                        std::lock_guard<std::mutex> lk(mu);
+                        busy = false;
+                    }
+                    cv_done.notify_all();
+                }
+            });
+        }
+
+        void wait() {
+            if (!started) { return; }
+            std::unique_lock<std::mutex> lk(mu);
+            cv_done.wait(lk, [&]() { return !busy; });
+        }
+
+        void shutdown() {
+            if (!started) { return; }
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                stop = true;
+                ++gen;
+            }
+            cv_work.notify_all();
+            if (worker.joinable()) { worker.join(); }
+            started = false;
+            entries.clear();
+            buf.clear();
+            buf.shrink_to_fit();
+        }
+    };
+    prefill_ab_wave ab_wave;
+
     // LLAMA_MOE_CACHE_TRACE: the selected experts of each slot lookup, for a simulator of the cache
     FILE * trace = nullptr;
 
@@ -7328,6 +7399,7 @@ struct llama_moe_cache::impl {
     }
 
     ~impl() {
+        ab_wave.shutdown();
         flush_deferred_h2d(nullptr);
         if (ram_hook_registered && mmid_set_ram_hook) {
             mmid_set_ram_hook(nullptr, nullptr, nullptr);
@@ -11517,9 +11589,122 @@ bool llama_moe_cache::upload_experts_at(const ggml_tensor * w, ggml_tensor * dst
 
 void llama_moe_cache::flush_uploads(ggml_backend_t backend) {
     if (!pimpl->uploads.empty()) {
-        pimpl->reader->upload(backend, pimpl->uploads);
+        pimpl->ab_wave.wait();
+        if (!pimpl->ab_wave.entries.empty()) {
+            std::vector<moe_cache_reader::range> misses;
+            misses.reserve(pimpl->uploads.size());
+            bool any_hit = false;
+            for (const auto & r : pimpl->uploads) {
+                bool hit = false;
+                if (r.requant_fn == nullptr) {
+                    for (const auto & e : pimpl->ab_wave.entries) {
+                        if (e.ok && r.src >= e.src && (size_t) (r.src - e.src) + r.size <= e.size) {
+                            const size_t rel = (size_t) (r.src - e.src);
+                            ggml_backend_tensor_set_async(backend, r.dst,
+                                pimpl->ab_wave.buf.data() + e.buf_off + rel, r.offs, r.size);
+                            pimpl->ab_wave.hit_bytes += r.size;
+                            hit = true;
+                            any_hit = true;
+                            break;
+                        }
+                    }
+                }
+                if (!hit) {
+                    misses.push_back(r);
+                }
+            }
+            if (any_hit) {
+                // Synchronize before ab_wave.buf is overwritten by the next chunk's prefetch
+                ggml_backend_synchronize(backend);
+                pimpl->ab_wave.hit_chunks++;
+            }
+            pimpl->ab_wave.entries.clear();
+            if (!misses.empty()) {
+                pimpl->reader->upload(backend, misses);
+            }
+        } else {
+            pimpl->reader->upload(backend, pimpl->uploads);
+        }
         pimpl->uploads.clear();
     }
+}
+
+void llama_moe_cache::prefetch_prefill_chunk(const ggml_tensor * w, int64_t c0, int64_t c1, const std::vector<bool> & used) {
+    static const int ab_mib = []() {
+        const char * en = getenv("LLAMA_MOE_PREFILL_AB_WAVES");
+        if (en != nullptr && atoi(en) == 0) { return 0; }
+        const char * mv = getenv("LLAMA_MOE_PREFILL_AB_MIB");
+        return (mv != nullptr && *mv != '\0') ? std::max(0, atoi(mv)) : 128;
+    }();
+    if (ab_mib <= 0 || !pimpl->reader || !pimpl->reader->ok || w == nullptr || c0 >= c1) {
+        return;
+    }
+    const auto it = pimpl->bindings.find(w);
+    if (it == pimpl->bindings.end()) {
+        return;
+    }
+    const auto & b = it->second;
+    const auto & g = pimpl->groups[pimpl->layers[b.il].ig];
+    const int32_t * slots = g.lru.slot_map[b.il];
+    const int32_t valid_cap = (pimpl->vram_borrowed && g.gud_bank != nullptr && g.borrowed_from_slot >= 0)
+        ? g.borrowed_from_slot
+        : (pimpl->vram_borrowed ? 0 : g.n_slots);
+    const size_t expert_size = w->nb[2];
+    const size_t cap_bytes   = (size_t) ab_mib * 1024ULL * 1024ULL;
+
+    pimpl->ab_wave.wait();
+    pimpl->ab_wave.entries.clear();
+
+    size_t used_bytes = 0;
+    const int64_t n_expert = w->ne[2];
+    for (int64_t first = c0; first < c1; ) {
+        const bool cold = (first < (int64_t) used.size() && used[first]) &&
+                          !(slots != nullptr && slots[first] < valid_cap) &&
+                          !(g.ram.active() && g.ram.lookup(b.il, first) >= 0);
+        if (!cold) {
+            first++;
+            continue;
+        }
+        int64_t last = first;
+        while (last + 1 < c1) {
+            const int64_t nxt = last + 1;
+            const bool nxt_cold = (nxt < (int64_t) used.size() && used[nxt]) &&
+                                  !(slots != nullptr && slots[nxt] < valid_cap) &&
+                                  !(g.ram.active() && g.ram.lookup(b.il, nxt) >= 0);
+            if (!nxt_cold) { break; }
+            last = nxt;
+        }
+        const size_t padding = (last < n_expert - 1) ? std::min<size_t>(expert_size, 512) : 0;
+        const size_t sz      = (size_t) (last + 1 - first) * expert_size + padding;
+        if (used_bytes + sz > cap_bytes) {
+            // Fit as many whole experts from this run as possible
+            const size_t rem = cap_bytes - used_bytes;
+            if (rem >= expert_size) {
+                const int64_t fit = (int64_t) (rem / expert_size);
+                const size_t fit_sz = (size_t) fit * expert_size;
+                pimpl->ab_wave.entries.push_back({ (const uint8_t *) w->data + (size_t) first * expert_size, fit_sz, used_bytes, false });
+                used_bytes += fit_sz;
+            }
+            break;
+        }
+        pimpl->ab_wave.entries.push_back({ (const uint8_t *) w->data + (size_t) first * expert_size, sz, used_bytes, false });
+        used_bytes += sz;
+        first = last + 1;
+    }
+
+    if (pimpl->ab_wave.entries.empty()) {
+        return;
+    }
+    if (pimpl->ab_wave.buf.size() < used_bytes) {
+        pimpl->ab_wave.buf.resize(std::min(cap_bytes, std::max(used_bytes, (size_t) 32ULL << 20)));
+    }
+    pimpl->ab_wave.start_if_needed(pimpl->reader.get());
+    {
+        std::lock_guard<std::mutex> lk(pimpl->ab_wave.mu);
+        pimpl->ab_wave.busy = true;
+        ++pimpl->ab_wave.gen;
+    }
+    pimpl->ab_wave.cv_work.notify_one();
 }
 
 llama_vram_slice llama_moe_cache::borrow_for_prefill(ggml_backend_t backend, size_t need_bytes) {
