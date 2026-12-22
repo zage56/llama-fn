@@ -1452,20 +1452,22 @@ struct linux_uring_ctx {
         __atomic_store_n(sq_tail, tail + 1, __ATOMIC_RELEASE);
     }
 
-    bool enter(uint32_t submitted, uint32_t min_comp) const {
+    long enter(uint32_t submitted, uint32_t min_comp) const {
         long ret;
         do {
             ret = syscall(__NR_io_uring_enter, ring_fd, submitted, min_comp,
                 min_comp > 0 ? IORING_ENTER_GETEVENTS : 0u, nullptr, 0);
         } while (ret < 0 && errno == EINTR);
-        return ret >= 0;
+        return ret;
     }
 
     template <typename OnDone, typename StopPred>
     bool drive_async_locked(async_state & st, OnDone && on_done, StopPred && should_stop) {
         const uint32_t max_inflight = std::max<uint32_t>(1, std::min<uint32_t>(128, sq_entries / 2));
-        while (st.inflight > 0 || (st.ok && (st.next_idx < st.reqs.size() || !st.retry_q.empty()))) {
-            if (should_stop()) {
+        uint32_t pending_sq = 0;
+        uint32_t zero_submits = 0;
+        while (st.inflight > pending_sq || (st.ok && (pending_sq > 0 || st.next_idx < st.reqs.size() || !st.retry_q.empty()))) {
+            if (pending_sq == 0 && should_stop()) {
                 return st.ok;
             }
             uint32_t submitted = 0;
@@ -1486,13 +1488,34 @@ struct linux_uring_ctx {
             }
             uint32_t head = __atomic_load_n(cq_head, __ATOMIC_RELAXED);
             uint32_t tail = __atomic_load_n(cq_tail, __ATOMIC_ACQUIRE);
-            if (submitted > 0 || (st.inflight > 0 && head == tail)) {
-                const uint32_t min_comp = (st.inflight > 0 && head == tail) ? 1u : 0u;
-                if (!enter(submitted, min_comp)) {
+            if (!st.ok && pending_sq > 0 && ring_fd >= 0) {
+                const uint32_t cur_tail = __atomic_load_n(sq_tail, __ATOMIC_RELAXED);
+                __atomic_store_n(sq_tail, cur_tail - pending_sq, __ATOMIC_RELEASE);
+                st.inflight -= pending_sq;
+                pending_sq = 0;
+            }
+            const uint32_t to_submit = st.ok ? (pending_sq + submitted) : 0u;
+            if (to_submit > 0 || (st.inflight > pending_sq && head == tail)) {
+                const uint32_t min_comp = (st.inflight > pending_sq && head == tail) ? 1u : 0u;
+                const auto te0 = std::chrono::steady_clock::now();
+                const long ret = enter(to_submit, min_comp);
+                const int saved_errno = (ret < 0) ? errno : 0;
+                const double enter_ms = std::chrono::duration<double>(std::chrono::steady_clock::now() - te0).count() * 1000.0;
+                if (enter_ms > 500.0) {
+                    LLAMA_LOG_WARN("moe_cache: io_uring_enter STALL %.1f ms (ring_fd=%d, to_submit=%u, min_comp=%u, inflight=%u, ret=%ld, errno=%d)\n",
+                        enter_ms, ring_fd, to_submit, min_comp, st.inflight, ret, saved_errno);
+                }
+                if (ret < 0) {
                     st.ok = false;
+                    if (pending_sq + submitted > 0 && ring_fd >= 0) {
+                        const uint32_t cur_tail = __atomic_load_n(sq_tail, __ATOMIC_RELAXED);
+                        __atomic_store_n(sq_tail, cur_tail - (pending_sq + submitted), __ATOMIC_RELEASE);
+                        st.inflight -= (pending_sq + submitted);
+                        pending_sq = 0;
+                    }
                     // Drain any previously submitted in-flight CQEs so kernel DMA never writes
                     // into freed/reused buffers and orphaned CQEs never corrupt future batches.
-                    if (st.inflight > 0 && submitted > 0 && enter(0, 1)) {
+                    if (st.inflight > 0 && to_submit > 0 && enter(0, 1) >= 0) {
                         tail = __atomic_load_n(cq_tail, __ATOMIC_ACQUIRE);
                     } else {
                         if (st.inflight > 0) {
@@ -1501,6 +1524,30 @@ struct linux_uring_ctx {
                         break;
                     }
                 } else {
+                    if (to_submit > 0) {
+                        const uint32_t got = std::min<uint32_t>(to_submit, (uint32_t) ret);
+                        if (got < to_submit) {
+                            LLAMA_LOG_WARN("moe_cache: io_uring_enter short submit %u/%u (inflight=%u, min_comp=%u)\n",
+                                got, to_submit, st.inflight, min_comp);
+                        }
+                        pending_sq = to_submit - got;
+                        if (got == 0) {
+                            if (++zero_submits >= 8) {
+                                LLAMA_LOG_WARN("moe_cache: io_uring_enter zero-submit loop abort (pending_sq=%u, inflight=%u)\n",
+                                    pending_sq, st.inflight);
+                                st.ok = false;
+                                if (ring_fd >= 0) {
+                                    const uint32_t cur_tail = __atomic_load_n(sq_tail, __ATOMIC_RELAXED);
+                                    __atomic_store_n(sq_tail, cur_tail - pending_sq, __ATOMIC_RELEASE);
+                                    st.inflight -= pending_sq;
+                                    pending_sq = 0;
+                                }
+                                if (st.inflight == 0) { break; }
+                            }
+                        } else {
+                            zero_submits = 0;
+                        }
+                    }
                     tail = __atomic_load_n(cq_tail, __ATOMIC_ACQUIRE);
                 }
             }
@@ -1543,11 +1590,17 @@ struct linux_uring_ctx {
                 }
             }
             __atomic_store_n(cq_head, head, __ATOMIC_RELEASE);
-            if (should_stop()) {
+            if (pending_sq == 0 && should_stop()) {
                 return st.ok;
             }
         }
         if (!st.ok) {
+            if (pending_sq > 0 && ring_fd >= 0) {
+                const uint32_t cur_tail = __atomic_load_n(sq_tail, __ATOMIC_RELAXED);
+                __atomic_store_n(sq_tail, cur_tail - pending_sq, __ATOMIC_RELEASE);
+                st.inflight -= pending_sq;
+                pending_sq = 0;
+            }
             st.retry_q.clear();
             st.next_idx = st.reqs.size();
             for (size_t idx = 0; idx < st.reqs.size(); ++idx) {
@@ -1596,11 +1649,22 @@ struct linux_uring_ctx {
             st.inflight++;
             submitted++;
         }
-        if (submitted > 0 && !enter(submitted, 0)) {
-            __atomic_store_n(sq_tail, orig_tail, __ATOMIC_RELEASE);
-            st.inflight -= submitted;
-            st.next_idx -= submitted;
-            return false;
+        if (submitted > 0) {
+            const long ret = enter(submitted, 0);
+            if (ret < 0) {
+                __atomic_store_n(sq_tail, orig_tail, __ATOMIC_RELEASE);
+                st.inflight -= submitted;
+                st.next_idx -= submitted;
+                return false;
+            }
+            const uint32_t got = std::min<uint32_t>(submitted, (uint32_t) ret);
+            if (got < submitted) {
+                const uint32_t unsub = submitted - got;
+                LLAMA_LOG_WARN("moe_cache: io_uring append short submit %u/%u\n", got, submitted);
+                __atomic_store_n(sq_tail, orig_tail + got, __ATOMIC_RELEASE);
+                st.inflight -= unsub;
+                st.next_idx -= unsub;
+            }
         }
         return true;
     }
@@ -1625,12 +1689,23 @@ struct linux_uring_ctx {
             st.inflight++;
             submitted++;
         }
-        if (submitted > 0 && !enter(submitted, 0)) {
-            __atomic_store_n(sq_tail, orig_tail, __ATOMIC_RELEASE);
-            st.ok = false;
-            st.inflight = 0;
-            st.next_idx = 0;
-            return false;
+        if (submitted > 0) {
+            const long ret = enter(submitted, 0);
+            if (ret <= 0) {
+                __atomic_store_n(sq_tail, orig_tail, __ATOMIC_RELEASE);
+                st.ok = false;
+                st.inflight = 0;
+                st.next_idx = 0;
+                return false;
+            }
+            const uint32_t got = std::min<uint32_t>(submitted, (uint32_t) ret);
+            if (got < submitted) {
+                const uint32_t unsub = submitted - got;
+                LLAMA_LOG_WARN("moe_cache: io_uring submit short submit %u/%u\n", got, submitted);
+                __atomic_store_n(sq_tail, orig_tail + got, __ATOMIC_RELEASE);
+                st.inflight -= unsub;
+                st.next_idx -= unsub;
+            }
         }
         return true;
     }
@@ -2279,7 +2354,15 @@ struct moe_cache_reader {
                     sbufs[si] = dstp;
                     ureqs.push_back({ s.f->fd, dstp, s.n_read, s.n_need, s.aligned_st, s.f->align });
                 }
+                const auto trb0 = std::chrono::steady_clock::now();
                 const bool uok = uctx->read_batch(ureqs);
+                const double trb_ms = std::chrono::duration<double>(std::chrono::steady_clock::now() - trb0).count() * 1000.0;
+                if (trb_ms > 500.0) {
+                    size_t tot_rb = 0;
+                    for (const auto & ur : ureqs) { tot_rb += ur.size; }
+                    LLAMA_LOG_WARN("moe_cache: read_batch_to_host STALL %.1f ms (ring_sel=%d, stripes=%zu, bytes=%.1f MiB, ok=%d)\n",
+                        trb_ms, ring_sel, ureqs.size(), tot_rb / 1048576.0, uok ? 1 : 0);
+                }
                 if (uok) {
                     for (size_t si = 0; si < stripes.size(); ++si) {
                         const auto & s = stripes[si];
@@ -2927,8 +3010,34 @@ struct llama_moe_cache::impl {
                     if (on_wait_inflight) {
                         on_wait_inflight(s);
                     }
+                    const auto tw0 = std::chrono::steady_clock::now();
+                    bool reboosted = false;
+                    bool warned    = false;
                     while (inflight[s].load(std::memory_order_acquire) != 0) {
                         std::this_thread::yield();
+                        const double ms = std::chrono::duration<double>(std::chrono::steady_clock::now() - tw0).count() * 1000.0;
+                        if (!reboosted && ms >= 10.0) {
+                            reboosted = true;
+                            if (on_wait_inflight) {
+                                on_wait_inflight(s);
+                            }
+                        }
+                        if (!warned && ms >= 500.0) {
+                            warned = true;
+                            const int32_t k = (s < (int32_t) key_of.size()) ? key_of[s] : -1;
+                            const int32_t il_k = (k >= 0 && n_expert > 0) ? (k / n_expert) : -1;
+                            const int32_t e_k  = (k >= 0 && n_expert > 0) ? (k % n_expert) : -1;
+                            LLAMA_LOG_WARN("moe_cache: wait_inflight STALL >500ms (slot=%d, il=%d, e=%d, key=%d)\n",
+                                s, il_k, e_k, k);
+                        }
+                    }
+                    if (warned) {
+                        const double ms = std::chrono::duration<double>(std::chrono::steady_clock::now() - tw0).count() * 1000.0;
+                        const int32_t k = (s < (int32_t) key_of.size()) ? key_of[s] : -1;
+                        const int32_t il_k = (k >= 0 && n_expert > 0) ? (k / n_expert) : -1;
+                        const int32_t e_k  = (k >= 0 && n_expert > 0) ? (k % n_expert) : -1;
+                        LLAMA_LOG_WARN("moe_cache: wait_inflight DONE %.1f ms (slot=%d, il=%d, e=%d)\n",
+                            ms, s, il_k, e_k);
                     }
                 }
             }
@@ -3627,10 +3736,20 @@ struct llama_moe_cache::impl {
                 }
 
                 if (!reqs.empty()) {
+                    const auto tra0 = std::chrono::steady_clock::now();
                     if (reader != nullptr && reader->ok) {
                         reader->read_batch_to_host(reqs, /*ring_sel=*/2);
                     } else {
                         for (const auto & rq : reqs) { memcpy(rq.dst, rq.src, rq.size); }
+                    }
+                    const double tra_ms = std::chrono::duration<double>(std::chrono::steady_clock::now() - tra0).count() * 1000.0;
+                    if (tra_ms > 500.0) {
+                        const int32_t il0 = batch.empty() ? -1 : batch[0].il;
+                        const int32_t e0  = batch.empty() ? -1 : batch[0].e;
+                        const int urg0    = (!batch.empty() && batch[0].urgent) ? 1 : 0;
+                        const int warm0   = (!batch.empty() && batch[0].is_warm) ? 1 : 0;
+                        LLAMA_LOG_WARN("moe_cache: ram_admit STALL %.1f ms (batch=%zu, reqs=%zu, il0=%d, e0=%d, urgent=%d, warm=%d)\n",
+                            tra_ms, batch.size(), reqs.size(), il0, e0, urg0, warm0);
                     }
                 }
 
@@ -4767,9 +4886,15 @@ struct llama_moe_cache::impl {
                 }
                 job.done->store(true, std::memory_order_release);
                 job.outstanding->fetch_sub(1, std::memory_order_release);
+                const auto t1_st = std::chrono::steady_clock::now();
+                const double st_ms = std::chrono::duration<double>(t1_st - t0).count() * 1000.0;
+                if (st_ms > 500.0) {
+                    LLAMA_LOG_WARN("moe_cache: worker stage STALL %.1f ms (n_stage=%zu, n_h2d=%zu, role=%d)\n",
+                        st_ms, job.stage.size(), job.h2d.size(), role);
+                }
                 wk_set(0, 0);
                 std::lock_guard<std::mutex> lock(io_mutex);
-                io_stage_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                io_stage_s += st_ms / 1000.0;
                 io_n_stage++;
                 if (job.arm >= 0) {
                     io_stage_lat_arm_s[job.arm] += std::chrono::duration<double>(std::chrono::steady_clock::now() - job.pushed).count();
@@ -4798,6 +4923,12 @@ struct llama_moe_cache::impl {
                 llama_prefetch(std::move(job.mr));
             }
             const auto t1 = std::chrono::steady_clock::now();
+            const double job_ms = std::chrono::duration<double>(t1 - t0).count() * 1000.0;
+            if (job_ms > 500.0) {
+                LLAMA_LOG_WARN("moe_cache: worker job STALL %.1f ms (kind=%s, bytes=%.1f MiB, role=%d)\n",
+                    job_ms, job.evict ? "evict" : (job.cached ? "cached-read" : "prefetch"),
+                    job_bytes / 1048576.0, role);
+            }
             wk_set(0, 0);
             std::lock_guard<std::mutex> lock(io_mutex);
             (job.evict ? io_evict_s : io_prefetch_s) += std::chrono::duration<double>(t1 - t0).count();
@@ -6631,6 +6762,10 @@ struct llama_moe_cache::impl {
                     for (int32_t s = 0; s < n_rs; ++s) {
                         g.ram.inflight[s].store(0, std::memory_order_relaxed);
                     }
+                    const int32_t ig_cb = (int32_t) gi;
+                    g.ram.on_wait_inflight = [this, ig_cb](int32_t rs) {
+                        this->ram_warm_boost(ig_cb, rs);
+                    };
                     g.ram.slot_of.assign(model.layers.size(), std::vector<int32_t>(n_exp, -1));
                     g.ram.n_layer_slots.assign(model.layers.size(), 0);
                     g.ram.free_list[0].reserve(n_half0);
@@ -8031,6 +8166,10 @@ struct llama_moe_cache::impl {
             pop_lk.unlock();
             reap_pop_lane_async(chosen);
             pop_lk.lock();
+            if (pop_st.active && (pop_st.uring_st.reqs.size() + max_reqs > 256 || pop_st.g != &g ||
+                (bounce_total > 0 && (pop_st.bounce_mem == nullptr || pop_st.bounce_used + bounce_total > pop_st.bounce_cap)))) {
+                return false;
+            }
         }
         const bool was_active = pop_st.active;
         if (!was_active) { pop_st.bounce_used = 0; }
@@ -8208,7 +8347,8 @@ struct llama_moe_cache::impl {
         if (reader && reader->uring_pop_lanes[lane]) {
             reader->uring_pop_lanes[lane]->reap_async_until(pop_st.uring_st, on_done, target_ready);
         }
-        if (pop_st.uring_st.inflight == 0 && pop_st.uring_st.next_idx >= pop_st.uring_st.reqs.size() && pop_st.uring_st.retry_q.empty()) {
+        const bool ring_dead = !pop_st.uring_st.ok || !reader || !reader->uring_pop_lanes[lane] || !reader->uring_pop_lanes[lane]->ready();
+        if (ring_dead || (pop_st.uring_st.inflight == 0 && pop_st.uring_st.next_idx >= pop_st.uring_st.reqs.size() && pop_st.uring_st.retry_q.empty())) {
             if (g != nullptr && g->ram.inflight) {
                 for (const auto & im : pop_st.items) {
                     if (im.rem_reads > 0 && im.ram_slot >= 0 && im.ram_slot < g->ram.n_slots) {
@@ -8825,6 +8965,10 @@ struct llama_moe_cache::impl {
             }
         }
         const double dt = std::chrono::duration<double>(clk::now() - tw0).count();
+        if (dt * 1000.0 > 500.0) {
+            LLAMA_LOG_WARN("moe_cache: ram_hook_wait_slots STALL %.1f ms (n=%d, gu_only=%d, pop_mask=0x%x)\n",
+                dt * 1000.0, n, is_gu_bank ? 1 : 0, (unsigned) self->pop_active_mask.load(std::memory_order_acquire));
+        }
         (self->last_n_tok <= 16 ? self->tm_small : self->tm_large).prefetch += dt;
         self->tm_prepare_cpu_last += dt;
     }
@@ -8840,7 +8984,16 @@ struct llama_moe_cache::impl {
         layer & l = layers[il];
 
         using clk = std::chrono::steady_clock;
-        const clk::time_point t_entry = timing ? clk::now() : clk::time_point();
+        const clk::time_point st_t0 = clk::now();
+        clk::time_point st_mark = st_t0;
+        double st_scan_ms = 0, st_sync_ms = 0, st_plan_ms = 0, st_dspin_ms = 0;
+        double st_pref_ms = 0, st_upload_ms = 0, st_winf_ms = 0, st_evict_ms = 0, st_meta_ms = 0;
+        auto st_lap = [&](double & acc_ms) {
+            const clk::time_point t = clk::now();
+            acc_ms += std::chrono::duration<double>(t - st_mark).count() * 1000.0;
+            st_mark = t;
+        };
+        const clk::time_point t_entry = timing ? st_t0 : clk::time_point();
         clk::time_point t_mark = t_entry;
         auto lap = [&](double & acc) {
             if (timing) {
@@ -8931,6 +9084,7 @@ struct llama_moe_cache::impl {
             tm_last_faults = pf;
         }
         lap(tm.scan);
+        st_lap(st_scan_ms);
 
         ids.resize(ggml_nelements(sel));
         const size_t sel_nb = ggml_nbytes(sel);
@@ -9011,6 +9165,7 @@ struct llama_moe_cache::impl {
             }
         }
         lap(tm.sync);
+        st_lap(st_sync_ms);
         if ((n_tok <= 16 || (n_tok <= 32 && scan_verify_ubatch)) && !draft_mode) {
             cooc_update(il, n_tok, n_used, ids.data());
         }
@@ -9337,7 +9492,9 @@ struct llama_moe_cache::impl {
                 while (ds.outstanding[h].load(std::memory_order_acquire) > 0) {
                     std::this_thread::yield(); // a staging job of two ubatches ago is still copying
                 }
-                defer_spin_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - ts).count();
+                const double ds_dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - ts).count();
+                defer_spin_s += ds_dt;
+                st_dspin_ms  += ds_dt * 1000.0;
                 ds.used[h] = 0;
                 ds.tok[h]  = tok_gen;
             }
@@ -9488,6 +9645,19 @@ struct llama_moe_cache::impl {
                 }
                 return 1.0f;
             };
+            static const bool ssd_sym_own_t0_rank = [] {
+                const char * v = getenv("LLAMA_MOE_SSD_SYM_OWN_T0_RANK");
+                return v != nullptr && atoi(v) != 0;
+            }();
+            static const bool ssd_admit_prio_t0 = [] {
+                const char * v = getenv("LLAMA_MOE_SSD_ADMIT_PRIO_T0");
+                return v != nullptr && atoi(v) != 0;
+            }();
+            const bool track_t0_rank = do_ssd_tail && !is_draft_model && (ssd_sym_own_t0_rank || ssd_admit_prio_t0);
+            std::vector<int8_t> t0_min_rank;
+            if (track_t0_rank) {
+                t0_min_rank.assign(n_expert_model, 127);
+            }
             const int32_t * slots = g.lru.slot_map[il];
             for (int64_t t = 0; t < n_tok; ++t) {
                 float w_max = 0.0f;
@@ -9507,6 +9677,9 @@ struct llama_moe_cache::impl {
                     if (e < 0 || e >= n_expert_model) { continue; }
                     int8_t & r = min_rank[e];
                     r = std::min<int8_t>(r, (int8_t) k);
+                    if (track_t0_rank && t == 0) {
+                        t0_min_rank[e] = std::min<int8_t>(t0_min_rank[e], (int8_t) k);
+                    }
                     if (has_weights && w_max > 1e-8f) {
                         const float rw = weights_buf[t*n_used + k] / w_max;
                         max_rel_w[e] = std::max(max_rel_w[e], rw);
@@ -9684,19 +9857,28 @@ struct llama_moe_cache::impl {
                     const char * v = getenv("LLAMA_MOE_SSD_DRAFT_R0");
                     return v != nullptr && atoi(v) != 0;
                 }();
+                const bool in_t0_e = track_t0_rank && (t0_min_rank[f.expert] < 127);
+                const bool is_mt_draft_e = track_t0_rank && ssd_sym_own_t0_rank && !in_t0_e && !is_draft_only_e;
                 const int32_t eff_ssd_min_rank = is_anchor
                     ? std::max(ssd_skip_min_rank, 2)
                     : ((ssd_mid_min_rank > 0 && is_mid_ssd_layer)
                         ? ssd_mid_min_rank
-                        : (is_draft_only_e ? (ssd_draft_all_r0 ? 0 : std::min(ssd_skip_min_rank, 1)) : ssd_skip_min_rank));
-                // i504: Optional symmetric (t==0 AND t>=1 -> zero asym_t0_t1 mismatch) cold-SSD tail cap on non-anchor layers.
+                        : ((is_draft_only_e || is_mt_draft_e) ? (ssd_draft_all_r0 ? 0 : std::min(ssd_skip_min_rank, 1)) : ssd_skip_min_rank));
+                // i504 + i533 (Pillar B): Symmetric cold-SSD tail skip on non-anchor layers (keeps 100% VRAM, 100% RAM, 100% anchors).
+                // When LLAMA_MOE_SSD_SYM_OWN_T0_RANK=1, check t==0's own min rank (stops t>=1 draft tokens from rescuing
+                // t==0 rank>=sym_max cold tail experts) and apply ssd_draft_all_r0 symmetrically to multi-token draft-only cold misses.
                 static const int32_t ssd_sym_max_rank = [] {
                     const char * v = getenv("LLAMA_MOE_SSD_SYM_MAX_RANK");
                     return (v != nullptr && *v != '\0') ? std::clamp(atoi(v), 0, 6) : 0;
                 }();
-                const bool by_ssd_sym = !is_anchor && do_ssd_tail && ssd_sym_max_rank > 0 &&
-                                        (g.ram.lookup(il, f.expert) < 0) &&
-                                        min_rank[f.expert] >= ssd_sym_max_rank;
+                const int32_t sym_chk_rank = (track_t0_rank && ssd_sym_own_t0_rank && in_t0_e)
+                    ? (int32_t) t0_min_rank[f.expert]
+                    : (int32_t) min_rank[f.expert];
+                const bool is_cold_ssd_e = (g.ram.lookup(il, f.expert) < 0);
+                const bool by_ssd_sym = !is_draft_model && !is_anchor && do_ssd_tail && ssd_sym_max_rank > 0 &&
+                                        is_cold_ssd_e &&
+                                        (sym_chk_rank >= ssd_sym_max_rank ||
+                                         (ssd_sym_own_t0_rank && ssd_draft_all_r0 && is_mt_draft_e));
                 const bool by_ssd_tail = by_ssd_sym || (!protected_e && is_ssd_miss &&
                                          min_rank[f.expert] >= eff_ssd_min_rank &&
                                          (use_b1_b2 ? true : (!has_weights || max_rel_w[f.expert] < ssd_mass_tau)));
@@ -9718,8 +9900,17 @@ struct llama_moe_cache::impl {
                         adap_k_skipped_cpu_exps++;
                     } else if (by_ssd_tail) {
                         ssd_tail_async_skipped++;
-                        const float prio_w = (float) std::max<int32_t>(1, 7 - (int32_t) min_rank[f.expert]) *
+                        float prio_w = (float) std::max<int32_t>(1, 7 - sym_chk_rank) *
                             (il >= 38 ? 3.0f : (il >= 15 ? 2.5f : (is_anchor ? 1.5f : 0.5f)));
+                        if (track_t0_rank && ssd_admit_prio_t0) {
+                            if (in_t0_e) {
+                                prio_w *= (t0_min_rank[f.expert] <= 1) ? 4.0f : 2.5f;
+                            } else if (draft_only_ptr != nullptr && !is_draft_only_e) {
+                                prio_w *= 2.0f;
+                            } else if (min_rank[f.expert] == 0) {
+                                prio_w *= 1.5f;
+                            }
+                        }
                         ram_admit_enqueue(l.ig, il, f.expert, /*is_tail=*/true, prio_w);
                     }
                 }
@@ -10077,6 +10268,7 @@ struct llama_moe_cache::impl {
             }
         }
         lap(tm.plan);
+        st_lap(st_plan_ms);
         if (!ram_loads.empty()) {
             if (timing) {
                 for (const auto & it : ram_loads) {
@@ -10283,6 +10475,7 @@ struct llama_moe_cache::impl {
             }
         }
         lap(tm.prefetch);
+        st_lap(st_pref_ms);
 
         // upload the missing experts, consecutive experts going to consecutive slots are uploaded together
         size_t bytes = 0;
@@ -10307,11 +10500,13 @@ struct llama_moe_cache::impl {
             for (size_t fi = 0; fi < fills.size(); ++fi) {
                 fill_ram_slots[fi] = g.ram.lookup(il, fills[fi].expert);
                 if (fill_ram_slots[fi] >= 0) {
+                    const clk::time_point twi0 = clk::now();
                     if (pop_any_active()) {
                         const int32_t rs_chk = fill_ram_slots[fi];
                         reap_populate_ram_for_slots(&g, &rs_chk, nullptr, 1, /*gu_only=*/ false);
                     }
                     g.ram.wait_inflight(fill_ram_slots[fi]);
+                    st_winf_ms += std::chrono::duration<double>(clk::now() - twi0).count() * 1000.0;
                 }
             }
             // i398 (Tideway): Before H2D overwrites VRAM slot f.slot, async D2H writeback any VRAM-only evicted victim into Tier-2 RAM.
@@ -10582,6 +10777,7 @@ struct llama_moe_cache::impl {
             uploaded = true;
         }
         lap(tm.upload);
+        st_lap(st_upload_ms);
 
         // the uploaded experts now live in VRAM: drop their host pages so RAM holds the CPU-side experts instead of duplicates
         // (cudaMemcpyAsync from pageable memory has copied to staging before returning; a re-touch just faults back in)
@@ -10599,6 +10795,7 @@ struct llama_moe_cache::impl {
             }
         }
         lap(tm.evict);
+        st_lap(st_evict_ms);
 
         if (ids.size() <= (size_t) 8*n_expert_used) {
             for (int32_t e : g.lru.uniq) {
@@ -10659,6 +10856,30 @@ struct llama_moe_cache::impl {
             }
         }
 
+        st_lap(st_meta_ms);
+        const double st_total_ms = std::chrono::duration<double>(st_mark - st_t0).count() * 1000.0;
+        if (st_total_ms > 500.0) {
+            size_t st_io_q = 0;
+            bool st_io_locked = false;
+            {
+                std::unique_lock<std::mutex> lk(io_mutex, std::try_to_lock);
+                if (lk.owns_lock()) {
+                    st_io_q = io_jobs.size();
+                    st_io_locked = true;
+                }
+            }
+            const int st_wk = stall_log ? wk_kind.load(std::memory_order_acquire) : 0;
+            const double st_wk_ms = st_wk ? (clk::now().time_since_epoch().count() - wk_t0.load(std::memory_order_relaxed)) / 1e6 : 0.0;
+            LLAMA_LOG_WARN("moe_io_cb STALL: il=%d n_tok=%lld total=%.1fms {scan=%.1f sync=%.1f (mb=%d) plan=%.1f (dspin=%.1f) pref=%.1f upload=%.1f (winf=%.1f) evict=%.1f meta=%.1f} fills=%zu cpu=%zu ram_loads=%zu pop_mask=0x%x admit_q=%d warm_q=%d l1_busy=%d wk=%d wk_ms=%.1f io_q=%zu%s\n",
+                il, (long long) n_tok, st_total_ms, st_scan_ms, st_sync_ms, used_mailbox ? 1 : 0,
+                st_plan_ms, st_dspin_ms, st_pref_ms, st_upload_ms, st_winf_ms, st_evict_ms, st_meta_ms,
+                fills.size(), cpu.size(), ram_loads.size(),
+                (unsigned) pop_active_mask.load(std::memory_order_acquire),
+                ram_admit_pending.load(std::memory_order_relaxed),
+                ram_warm_pending.load(std::memory_order_relaxed),
+                g_engram_l1_busy.load(std::memory_order_acquire) ? 1 : 0,
+                st_wk, st_wk_ms, st_io_q, st_io_locked ? "" : "?");
+        }
         if (timing) {
             tm_last_il   = il;
             tm_last_exit = clk::now();
