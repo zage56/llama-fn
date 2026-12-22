@@ -6767,9 +6767,12 @@ private:
                 sink_save_smpl_ckpt(slot);
             }
 
-            // i431.5 + i433: Guarantee zero stray </think> after DEER exit, and block immediate EOG for 64 tokens on compositional prompts
-            const bool ban_deer_close_1 = slot.deer_exits > 0 && !slot.deer_in_think && slot.deer_probe_tok != LLAMA_TOKEN_NULL;
-            const bool ban_deer_eos_1   = ban_deer_close_1 && quality_guard_enabled && slot.regime.compositional_prompt &&
+            // i431.5 + i433 + i461: Guarantee zero stray </think> after DEER exit OR whenever outside <think> (mask_think_close),
+            // and block immediate EOG for 64 tokens on compositional prompts after DEER exit
+            const bool deer_post_exit_1 = slot.deer_exits > 0 && !slot.deer_in_think && slot.deer_probe_tok != LLAMA_TOKEN_NULL;
+            const bool ban_deer_close_1 = slot.deer_probe_tok != LLAMA_TOKEN_NULL &&
+                (deer_post_exit_1 || (quality_guard_enabled && slot.regime.active_mod.mask_think_close));
+            const bool ban_deer_eos_1   = deer_post_exit_1 && quality_guard_enabled && slot.regime.compositional_prompt &&
                 slot.stats.n_gen < (uint64_t) std::max<int32_t>(0, slot.deer_think_tokens) + 64ULL;
             const llama_token eos_tok_1 = ban_deer_eos_1 ? llama_vocab_eos(vocab) : LLAMA_TOKEN_NULL;
             if (ban_deer_close_1) {
@@ -6892,7 +6895,9 @@ private:
                     (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_draft > llama_n_rs_seq(ctx_tgt)));
 
                 const bool guard_slot = sink_can_guard(slot);
-                const bool ban_deer_close_s = slot.deer_exits > 0 && !slot.deer_in_think && slot.deer_probe_tok != LLAMA_TOKEN_NULL;
+                const bool deer_post_exit_s = slot.deer_exits > 0 && !slot.deer_in_think && slot.deer_probe_tok != LLAMA_TOKEN_NULL;
+                const bool ban_deer_close_s = slot.deer_probe_tok != LLAMA_TOKEN_NULL &&
+                    (deer_post_exit_s || (quality_guard_enabled && slot.regime.active_mod.mask_think_close));
                 // i429 + i430.1: Keep smpl_save whenever B3 can cut (including xml_defect/bad_close inside <think>)
                 const bool need_b3_clone = quality_guard_enabled && vocab_risk.built() && !is_tree && !slot.spec_is_replay;
                 smpl_save.reset((use_ckpt_tgt || guard_slot || need_b3_clone || ban_deer_close_s) ? common_sampler_clone(slot.smpl.get()) : nullptr);
@@ -6901,8 +6906,9 @@ private:
                 GGML_ASSERT(slot.spec_draft_q.empty() || (slot.spec_draft_q.size() == slot.spec_draft.size()));
                 const auto & synth_probs = common_speculative_get_synth_probs(spec.get());
 
-                // i431.5 + i433: Mask </think> (and early EOG on compositional prompts) across all speculative rows after DEER exit
-                const bool ban_deer_eos_s = ban_deer_close_s && quality_guard_enabled && slot.regime.compositional_prompt &&
+                // i431.5 + i433 + i461: Mask </think> across all speculative rows after DEER exit or whenever mask_think_close is active,
+                // and mask early EOG on compositional prompts after DEER exit
+                const bool ban_deer_eos_s = deer_post_exit_s && quality_guard_enabled && slot.regime.compositional_prompt &&
                     slot.stats.n_gen < (uint64_t) std::max<int32_t>(0, slot.deer_think_tokens) + 64ULL;
                 const llama_token eos_tok_s = ban_deer_eos_s ? llama_vocab_eos(vocab) : LLAMA_TOKEN_NULL;
                 if (ban_deer_close_s) {
