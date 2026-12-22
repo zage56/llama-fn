@@ -5043,7 +5043,7 @@ static int32_t common_speculative_sam_ndraft() {
     static const int32_t ndraft = [] {
         const char * v = getenv("LLAMA_SPEC_SAM_NDRAFT");
         const int n = (v && *v) ? std::atoi(v) : 7;
-        return std::clamp<int32_t>(n, 1, 16);
+        return std::clamp<int32_t>(n, 1, 31);
     }();
     return ndraft;
 }
@@ -6571,7 +6571,7 @@ void common_speculative_draft(common_speculative * spec) {
 
                 int32_t max_draft = (dp.n_max > 0) ? std::min<int32_t>(ndraft, dp.n_max) : ndraft;
                 if (burst_active) {
-                    max_draft = std::min<int32_t>(max_draft, 15);
+                    max_draft = std::min<int32_t>(max_draft, spec->sam_ndraft);
                 }
                 if (max_draft < 3) {
                     continue;

@@ -756,7 +756,7 @@ struct moe_cache_lru {
         // update the CRF of all selected experts and promote hits before choosing victims for misses
         // i337: Prompt eval (n_tokens > 16) does not inflate crf or promote slots out of class 0,
         // so one-off prompt experts rotate in class 0 instead of evicting warm decode-hot experts.
-        const bool skip_crf = (n_tokens > 16);
+        const bool skip_crf = (n_tokens > 32);
         misses.clear();
         size_t n_draft_only_misses = 0;
         for (int32_t e : uniq) {
@@ -774,7 +774,7 @@ struct moe_cache_lru {
                 }
             }
             if (slots[e] < n_slots) {
-                if (adap_alloc && track_adap && n_tokens <= 16 && list_of[slots[e]] >= 0 && list_of[slots[e]] <= 1) {
+                if (adap_alloc && track_adap && n_tokens <= 32 && list_of[slots[e]] >= 0 && list_of[slots[e]] <= 1) {
                     weak_hit_cnt[il]++;
                 }
                 if (!skip_crf) {
@@ -786,7 +786,7 @@ struct moe_cache_lru {
                 if (is_donly_miss) { n_draft_only_misses++; }
             }
         }
-        if ((adap_alloc || dyn_sg_track) && track_adap && n_tokens <= 16) {
+        if ((adap_alloc || dyn_sg_track) && track_adap && n_tokens <= 32) {
             const uint64_t n_miss_total = (uint64_t) misses.size();
             hit_cnt[il]  += (uint64_t) n_hit;
             miss_cnt[il] += n_miss_total;
@@ -3137,8 +3137,8 @@ struct llama_moe_cache::impl {
         ggml_tensor * route_bias_sg = nullptr; // [n_expert] F32 GPU {0,-1} mask for edge layers in self-spec draft_mode
         std::vector<float> route_bias_sg_host;
         ggml_tensor * weights_src = nullptr; // [1, n_used, n_tokens] router weights for weight-aware dynamic skip
-        ggml_tensor * renorm_dev  = nullptr; // [1, n_expert_used, 16] F32 GPU tensor for surviving-weight renormalization
-        std::vector<float> renorm_host;      // pre-sized to 16 * rd_n_used when renorm_dev != nullptr (per-layer to avoid async H2D DMA race)
+        ggml_tensor * renorm_dev  = nullptr; // [1, n_expert_used, 32] F32 GPU tensor for surviving-weight renormalization
+        std::vector<float> renorm_host;      // pre-sized to 32 * rd_n_used when renorm_dev != nullptr (per-layer to avoid async H2D DMA race)
         std::vector<float> down_rms;         // i353.5: lazy MXFP4 e8m0 scale RMS of ffn_down_exps[e] (computed only on settled RAM hits)
         double down_rms_sum = 0.0;
         int32_t down_rms_cnt = 0;
@@ -5933,9 +5933,9 @@ struct llama_moe_cache::impl {
                     ggml_format_name(l.slot_map_dev, "moe_cache.slot_map_dev-%d", il);
                 }
                 if (skip_wt_ratio > 0.0f || ssd_async_tail || tat_ram_tau > 0.0f || adap_k_enable || phase_routing_enable || dyn_sg_enable || batch_cpu_cap > 0) {
-                    l.renorm_dev = ggml_new_tensor_3d(meta_ctx, GGML_TYPE_F32, 1, std::max<int32_t>(1, (int32_t) model.hparams.n_expert_used((uint32_t) il)), 16);
+                    l.renorm_dev = ggml_new_tensor_3d(meta_ctx, GGML_TYPE_F32, 1, std::max<int32_t>(1, (int32_t) model.hparams.n_expert_used((uint32_t) il)), 32);
                     ggml_format_name(l.renorm_dev, "moe_cache.renorm-%d", il);
-                    l.renorm_host.assign((size_t) 16 * (size_t) l.renorm_dev->ne[1], 1.0f);
+                    l.renorm_host.assign((size_t) 32 * (size_t) l.renorm_dev->ne[1], 1.0f);
                 }
                 l.slot_map = ggml_new_tensor_2d(ctx_host.get(), GGML_TYPE_I32, 1, g.ref[0]->ne[2]);
                 ggml_format_name(l.slot_map, "moe_cache.slot_map-%d", il);
@@ -7487,7 +7487,8 @@ struct llama_moe_cache::impl {
                 // i485 (Leak-Free Exclusive Tier-2 RAM for full-pinned arenas): Once h2d_stream completes copying rs -> VRAM,
                 // release the duplicate RAM copy so VRAM + RAM form an exclusive pool (+1,038 free unique RAM experts).
                 if (tideway_exclusive && rs >= 0 && (size_t) rs < g.ram.key_of.size() &&
-                    (g.ram.dma_pin_cnt.empty() || g.ram.dma_pin_cnt[rs] == 0)) {
+                    (g.ram.dma_pin_cnt.empty() || g.ram.dma_pin_cnt[rs] == 0) &&
+                    g.ram.pinned_gen[rs] != g.ram.batch_gen) {
                     const int32_t rk = g.ram.key_of[rs];
                     if (rk >= 0) {
                         const int32_t r_il = rk / g.ram.n_expert;
@@ -8557,7 +8558,7 @@ struct llama_moe_cache::impl {
                               il + lookahead_dist < (int32_t) layers.size() && layers[il + lookahead_dist].ig >= 0;
         const size_t pred_nb = has_pred ? ggml_nbytes(pred_t) : 0;
         const bool is_dyn_sg_layer = dyn_sg_enable && !is_draft_model && il >= 0 && il < (int32_t) dyn_sg_active.size() && dyn_sg_active[il] != 0;
-        const bool has_weights = (skip_wt_ratio > 0.0f || ssd_async_tail || adap_k_enable || is_dyn_sg_layer || batch_cpu_cap > 0) && n_tok <= 16 && wt_t != nullptr && wt_t->buffer != nullptr &&
+        const bool has_weights = (skip_wt_ratio > 0.0f || ssd_async_tail || adap_k_enable || is_dyn_sg_layer || batch_cpu_cap > 0) && n_tok <= 32 && wt_t != nullptr && wt_t->buffer != nullptr &&
                                  ggml_is_contiguous(wt_t) && wt_t->type == GGML_TYPE_F32 &&
                                  ggml_nelements(wt_t) == (int64_t) ids.size();
         const size_t wt_nb = has_weights ? ggml_nbytes(wt_t) : 0;
@@ -8641,7 +8642,7 @@ struct llama_moe_cache::impl {
             l.cpu_acc = acc & 0xffff;
             return (size_t) (acc >> 16);
         };
-        const bool to_worker = async_io && (n_tok <= 16 || prompt_async_on);
+        const bool to_worker = async_io && (n_tok <= 32 || prompt_async_on);
 
         // i16: upload the fills deferred by the last ubatch, before plan() so that they count as hits
         size_t commit_bytes = 0;
@@ -8748,7 +8749,7 @@ struct llama_moe_cache::impl {
             [&](int32_t il_g) { return is_supergraph_layer(il_g); });
         const int32_t g_zero = (g.n_slots >= (int32_t) g.layers.size() * g.lru.n_expert || sg_only_g) ? 0 : n_zero;
         const uint8_t * draft_only_ptr = nullptr;
-        if (scan_resist && scan_verify_ubatch && has_cpu && n_tok > 1 && n_tok <= 16 && g_zero > 0) {
+        if (scan_resist && scan_verify_ubatch && has_cpu && n_tok > 1 && n_tok <= 32 && g_zero > 0) {
             scan_draft_only.assign((size_t) n_expert_model, 1);
             // i313/i324: Exempt anchor token 0 AND any Wired-RAM expert hit by >= 2 tokens in the verify batch (0 heap allocs/layer)
             scan_hit_cnt.assign((size_t) n_expert_model, 0);
@@ -8777,7 +8778,7 @@ struct llama_moe_cache::impl {
         const bool no_ssd_fill = !is_draft_model && ram_active && has_cpu && g_zero > 0 &&
             !is_supergraph_layer(il) && !is_full_resident_layer(il) && n_tok <= 32;
         const bool exact_gating = !is_draft_model && exact_fill_max >= 0 && has_cpu && g_zero > 0 &&
-            !is_supergraph_layer(il) && n_tok <= 16 && g.lru.n_filled == g.lru.capacity();
+            !is_supergraph_layer(il) && n_tok <= 32 && g.lru.n_filled == g.lru.capacity();
         // i333 + i372 + i424: Spread RAM->VRAM promotion across heavy layers; burst-refill up to exact_fill_max+8 (10)
         // via async ram_ring (zero SSD I/O) when post-borrow slots are open or layer il is below its AdapMoE target.
         const bool fast_ram_h2d = ram_active && !g.banks.empty() && !l.experts.empty() &&
@@ -8810,7 +8811,7 @@ struct llama_moe_cache::impl {
             &exact_gate_low_crf,
             &exact_gate_capped,
             no_ssd_fill,
-            (n_tok >= 2 && n_tok <= 16 && !scan_hit_cnt.empty()) ? scan_hit_cnt.data() : nullptr,
+            (n_tok >= 2 && n_tok <= 32 && !scan_hit_cnt.empty()) ? scan_hit_cnt.data() : nullptr,
             apex_part,
             apex_min_tok,
         };
@@ -8841,7 +8842,7 @@ struct llama_moe_cache::impl {
 
         size_t n_hit = 0;
         if (!g.lru.plan(il, ids.data(), ids.size(), n_tok, n_used, g_zero, n_cpu, fills, cpu, n_hit,
-                /*strict_batch=*/false, draft_only_ptr, gate, in_ram, /*track_adap=*/(n_tok <= 16))) {
+                /*strict_batch=*/false, draft_only_ptr, gate, in_ram, /*track_adap=*/(n_tok <= 32))) {
             GGML_ABORT("the MoE cache is too small for the experts selected in layer %d", il);
         }
         if (exact_gating) {
@@ -8849,7 +8850,7 @@ struct llama_moe_cache::impl {
         }
         // i475 (100% lossless Pinned-Only PCIeCoExec): steal up to k=2 heavy multi-token Tier-2 RAM experts
         // ONLY when ALL projections pass is_pinned_dma() (zero CPU copy_pool memcpy, 20 GB/s parallel SDMA || 88 GB/s CPU).
-        if (!is_draft_model && g.lru.n_ephemeral >= 2 && n_tok >= 2 && n_tok <= 16 && has_cpu &&
+        if (!is_draft_model && g.lru.n_ephemeral >= 2 && n_tok >= 2 && n_tok <= 32 && has_cpu &&
             ram_active && fast_ram_h2d && !direct && !vram_borrowed && !cpu.empty() &&
             !is_supergraph_layer(il) && !is_full_resident_layer(il) && !g.tid_preresolve &&
             !devices[g.id].ram_ring.pinned_spans.empty()) {
@@ -9017,13 +9018,13 @@ struct llama_moe_cache::impl {
         const bool do_wt_skip  = !exact_recovery_mode && !do_dyn_sg && (skip_wt_ratio > 0.0f) && has_weights && has_cpu && !cpu.empty();
         // i355: On is_anchor layers (10/40), keep t==0, k<=1, and all multi-token hits 100% exact,
         // while allowing strictly draft_only (t>=1 single-token) rank>=2 cold SSD/CPU tail budgeting.
-        const bool anchor_draft_ok = is_anchor && draft_only_ptr != nullptr && n_tok >= 2 && n_tok <= 16 && !is_draft_model;
-        const bool do_ssd_tail = !exact_recovery_mode && !do_dyn_sg && ssd_async_tail && g.ram.active() && has_cpu && !cpu.empty() && n_tok <= 16 && (!is_anchor || anchor_draft_ok);
+        const bool anchor_draft_ok = is_anchor && draft_only_ptr != nullptr && n_tok >= 2 && n_tok <= 32 && !is_draft_model;
+        const bool do_ssd_tail = !exact_recovery_mode && !do_dyn_sg && ssd_async_tail && g.ram.active() && has_cpu && !cpu.empty() && n_tok <= 32 && (!is_anchor || anchor_draft_ok);
         static const float tat_draft_tau = [] {
             const char * v = getenv("LLAMA_MOE_TAT_DRAFT_TAU");
             return (v && *v) ? std::clamp((float) atof(v), 0.0f, 0.65f) : 0.0f;
         }();
-        const bool do_tat_ram  = !exact_recovery_mode && !do_dyn_sg && (tat_ram_tau > 0.0f || tat_draft_tau > 0.0f) && has_weights && has_cpu && !cpu.empty() && n_tok <= 16 && !is_draft_model && !is_anchor;
+        const bool do_tat_ram  = !exact_recovery_mode && !do_dyn_sg && (tat_ram_tau > 0.0f || tat_draft_tau > 0.0f) && has_weights && has_cpu && !cpu.empty() && n_tok <= 32 && !is_draft_model && !is_anchor;
         const bool is_mid_adap = (il >= 6 && il <= 33);
         const bool do_adap_k   = !exact_recovery_mode && !do_dyn_sg && adap_k_enable && is_mid_adap && has_weights && has_cpu && !cpu.empty() && n_tok <= 16 && !is_draft_model && !is_anchor;
         // i345 + i355 + i371 + i373.5: Anchor-protected draft-only expert budgeting on target (n_tok=2..16),
@@ -9330,7 +9331,7 @@ struct llama_moe_cache::impl {
                 }
             }
             // i412.5 (B3): Record per-token skip counts across layers for surgical 1-token exact re-verify
-            if (n_skip_layer > 0 && !is_draft_model && n_tok <= 16) {
+            if (n_skip_layer > 0 && !is_draft_model && n_tok <= 32) {
                 for (int64_t t = 0; t < n_tok; ++t) {
                     for (int32_t k = 0; k < n_used; ++k) {
                         const int32_t e = ids[t * n_used + k];
@@ -9397,7 +9398,7 @@ struct llama_moe_cache::impl {
                 }
             }
         }
-        if (l.renorm_dev != nullptr && n_tok <= 16) {
+        if (l.renorm_dev != nullptr && n_tok <= 32) {
             const int32_t rd_n_used = (int32_t) l.renorm_dev->ne[1];
             GGML_ASSERT(l.renorm_host.size() >= (size_t) n_tok * (size_t) rd_n_used);
             std::fill_n(l.renorm_host.begin(), (size_t) n_tok * (size_t) rd_n_used, 1.0f);
@@ -9463,7 +9464,7 @@ struct llama_moe_cache::impl {
         // i431: Defer zero-copy pinned RAM->VRAM promotions by 1 ubatch (zero stream 0 H2D stall on layer il!)
         struct defer_fill_entry { moe_cache_lru::fill f; int32_t rs; };
         std::vector<defer_fill_entry> layer_defer_fills;
-        if (h2d_defer_on && !is_draft_model && n_tok <= 16 && has_cpu && g_zero > 0 && ram_active &&
+        if (h2d_defer_on && !is_draft_model && n_tok <= 32 && has_cpu && g_zero > 0 && ram_active &&
             fast_ram_h2d && !direct && !is_supergraph_layer(il) && !is_full_resident_layer(il) &&
             !g.tid_preresolve && !fills.empty() &&
             devices[g.id].h2d_begin_fn != nullptr &&
@@ -9864,7 +9865,7 @@ struct llama_moe_cache::impl {
             // i398 (Tideway): Before H2D overwrites VRAM slot f.slot, async D2H writeback any VRAM-only evicted victim into Tier-2 RAM.
             // Queued on the same HIP stream before ram_h2d_ops/uploads -> 100% race-free with respect to GPU reads and upcoming H2D writes.
             // Guard on !uploaded so upload_direct() cannot have already overwritten f.slot with the new expert.
-            if (!uploaded && tideway_d2h && n_tok <= 16 && devices[g.id].d2h_ring.ready() && l.experts.size() <= 4 && l.experts.size() <= g.ram.banks.size()) {
+            if (!uploaded && tideway_d2h && n_tok <= 32 && devices[g.id].d2h_ring.ready() && l.experts.size() <= 4 && l.experts.size() <= g.ram.banks.size()) {
                 bool d2h_compat = true;
                 size_t total_wb_bytes = 0;
                 for (size_t ip = 0; ip < l.experts.size(); ++ip) {
@@ -11645,7 +11646,7 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
     }
 
     ggml_tensor * renorm = nullptr;
-    if (pimpl->layers[il].renorm_dev != nullptr && selected_experts->ne[1] <= 16 &&
+    if (pimpl->layers[il].renorm_dev != nullptr && selected_experts->ne[1] <= 32 &&
             selected_experts->ne[0] <= pimpl->layers[il].renorm_dev->ne[1]) {
         ggml_tensor * rd = pimpl->layers[il].renorm_dev;
         renorm = ggml_view_3d(ctx0, rd, 1, selected_experts->ne[0], selected_experts->ne[1], rd->nb[1], rd->nb[2], 0);

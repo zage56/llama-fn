@@ -336,7 +336,7 @@ if (( HAS_MULTI_NUMA == 1 )); then
 fi
 
 if [[ -n "${DSPARK_PATH:-}" ]]; then
-    ARGS+=(-md "$DSPARK_PATH" -cmoed -ngld 99 --spec-type ngram-cache,draft-dspark --spec-draft-n-max 15)
+    ARGS+=(-md "$DSPARK_PATH" -cmoed -ngld 99 --spec-type ngram-cache,draft-dspark --spec-draft-n-max "${LLAMA_SPEC_DRAFT_N_MAX:-${LLAMA_SPEC_SAM_NDRAFT:-15}}")
 fi
 
 if [[ -n "${LORA_PATH:-}" ]]; then
