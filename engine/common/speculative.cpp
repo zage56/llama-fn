@@ -17,6 +17,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <iomanip>
 #include <map>
@@ -6190,6 +6191,33 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         }
     }
 
+    // i472 (100% lossless Persistent Cross-Session SAM): restore saved session_sam tokens across restarts
+    if (sam_active) {
+        const char * dis = std::getenv("LLAMA_SAM_PERSIST");
+        if (dis == nullptr || std::atoi(dis) != 0) {
+            std::string spath;
+            if (const char * p = std::getenv("LLAMA_SAM_CACHE_PATH"); p != nullptr && *p != '\0') {
+                spath = p;
+            } else if (const char * h = std::getenv("HOME"); h != nullptr && *h != '\0') {
+                spath = std::string(h) + "/.cache/llama-fn/session_sam.bin";
+            }
+            if (!spath.empty()) {
+                std::ifstream ifs(spath, std::ios::binary);
+                if (ifs.is_open()) {
+                    uint32_t magic = 0, ntok = 0;
+                    if (ifs.read((char *) &magic, sizeof(magic)) && ifs.read((char *) &ntok, sizeof(ntok)) &&
+                        magic == 0x53414D31u && ntok > 0 && ntok <= 65536u) {
+                        llama_tokens saved(ntok);
+                        if (ifs.read((char *) saved.data(), (std::streamsize) (ntok * sizeof(llama_token)))) {
+                            result->session_sam.append_span(saved);
+                            LOG_INF("i472 Persistent SAM: loaded %u tokens from %s\n", ntok, spath.c_str());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     const int32_t n_max_configured = common_speculative_n_max(&params);
     const int32_t n_max_effective  = common_speculative_n_max(result.get());
     const auto rates = common_speculative_synth_rates_resolve(&params, n_max_effective);
@@ -6226,6 +6254,44 @@ void common_speculative_free(common_speculative * spec) {
     if (spec->dspark_burst) {
         LOG_INF("i309 DSpark Burst stats: burst_sam_skips=%zu, burst_steps=%zu\n",
                 spec->burst_sam_skips, spec->burst_steps);
+    }
+
+    // i472 (100% lossless Persistent Cross-Session SAM): save session_sam tokens on shutdown
+    if (spec->sam_active && !spec->session_sam.tokens.empty()) {
+        const char * dis = std::getenv("LLAMA_SAM_PERSIST");
+        if (dis == nullptr || std::atoi(dis) != 0) {
+            std::string spath;
+            if (const char * p = std::getenv("LLAMA_SAM_CACHE_PATH"); p != nullptr && *p != '\0') {
+                spath = p;
+            } else if (const char * h = std::getenv("HOME"); h != nullptr && *h != '\0') {
+                spath = std::string(h) + "/.cache/llama-fn/session_sam.bin";
+            }
+            if (!spath.empty()) {
+                const size_t slash = spath.find_last_of('/');
+                if (slash != std::string::npos) {
+                    std::error_code ec;
+                    std::filesystem::create_directories(spath.substr(0, slash), ec);
+                }
+                const auto & toks = spec->session_sam.tokens;
+                const size_t keep = std::min<size_t>(toks.size(), 65536u);
+                const size_t start = toks.size() - keep;
+                const uint32_t magic = 0x53414D31u;
+                const uint32_t ntok = (uint32_t) keep;
+                const std::string tmp = spath + ".tmp";
+                std::ofstream ofs(tmp, std::ios::binary | std::ios::trunc);
+                if (ofs.is_open()) {
+                    ofs.write((const char *) &magic, sizeof(magic));
+                    ofs.write((const char *) &ntok, sizeof(ntok));
+                    ofs.write((const char *) (toks.data() + start), (std::streamsize) (keep * sizeof(llama_token)));
+                    ofs.close();
+                    std::error_code ec;
+                    std::filesystem::rename(tmp, spath, ec);
+                    if (!ec) {
+                        LOG_INF("i472 Persistent SAM: saved %u tokens to %s\n", ntok, spath.c_str());
+                    }
+                }
+            }
+        }
     }
 
     delete spec;
