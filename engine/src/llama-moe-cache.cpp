@@ -6569,7 +6569,7 @@ struct llama_moe_cache::impl {
                         for (int32_t e = 0; e < n_exp; ++e) {
                             slots[e] = slot + e;
                         }
-                        if (l.slot_map_dev != nullptr) {
+                        if (l.slot_map_dev != nullptr && (draft_mode || is_supergraph_layer(il) || has_sg_edges() || g.pinned_full || g.tid_preresolve)) {
                             ggml_backend_tensor_set(l.slot_map_dev, slots, 0, ggml_nbytes(l.slot_map_dev));
                         }
                         slot += n_exp;
@@ -6846,7 +6846,7 @@ struct llama_moe_cache::impl {
                 set_meta_async(backend(il), l.route_bias, rb, ggml_nbytes(l.route_bias));
             }
         }
-        if (l.route_bias_sg != nullptr) {
+        if (l.route_bias_sg != nullptr && (draft_mode || has_sg_edges())) {
             bool sg_changed = false;
             for (size_t e = 0; e < l.route_bias_sg_host.size(); ++e) {
                 const float v = slots[e] < g.n_slots ? 0.0f : -1e6f;
@@ -6859,7 +6859,7 @@ struct llama_moe_cache::impl {
                 set_meta_async(backend(il), l.route_bias_sg, l.route_bias_sg_host.data(), ggml_nbytes(l.route_bias_sg));
             }
         }
-        if (l.slot_map_dev != nullptr) {
+        if (l.slot_map_dev != nullptr && (draft_mode || is_supergraph_layer(il) || has_sg_edges() || g.pinned_full || g.tid_preresolve)) {
             // Dirty-only flush from pageable shadow so async H2D cannot race with pinned slot_map mutations
             const size_t nb = ggml_nbytes(l.slot_map_dev);
             if (l.slot_map_dev_shadow.size() != ne || std::memcmp(l.slot_map_dev_shadow.data(), slots, nb) != 0) {
