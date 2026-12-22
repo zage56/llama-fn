@@ -90,9 +90,10 @@ struct moe_cache_lru {
     std::vector<int8_t>  list_of; // [n_slots] class list of the slot
     int32_t n_filled = 0;         // slots that hold an expert
     int32_t n_reserved = 0;       // spare slots unlinked by reserve_free
+    int32_t n_ephemeral = 0;      // i469: double-buffered ephemeral PCIe-Steal scratch slots [n_slots - n_ephemeral, n_slots)
     int32_t n_group_layers = 0;   // MoE layers sharing this LRU group
     std::vector<int32_t> n_res_layer; // [n_layer] resident slots per layer
-    int32_t capacity() const { return n_slots - n_reserved; }
+    int32_t capacity() const { return n_slots - n_reserved - n_ephemeral; }
     int32_t layer_floor() const {
         return n_group_layers > 1 ? capacity() / (2 * n_group_layers) : 0;
     }
@@ -137,28 +138,33 @@ struct moe_cache_lru {
 
     void begin_batch() { ++batch_gen; }
 
-    void init(int32_t n_layer, int32_t n_expert, int32_t n_slots, int32_t n_group_layers = 0) {
+    void init(int32_t n_layer, int32_t n_expert, int32_t n_slots, int32_t n_group_layers = 0, int32_t n_eph = 0) {
         GGML_ASSERT(n_class == (int) std::log2(1.0f/(1.0f - std::exp2(-1.0f/crf_half_life))) + 1);
         this->n_expert       = n_expert;
         this->n_slots        = n_slots;
-        this->empty          = n_slots;
+        this->n_ephemeral    = (n_eph > 0 && n_eph < n_slots) ? n_eph : 0;
+        const int32_t lru_n  = n_slots - this->n_ephemeral;
+        this->empty          = lru_n;
         this->n_group_layers = n_group_layers;
         slot_map.assign(n_layer, nullptr);
         key_of.assign(n_slots, -1);
         n_res_layer.assign(n_layer, 0);
-        prev.resize(n_slots);
-        next.resize(n_slots);
-        for (int32_t s = 0; s < n_slots; ++s) {
+        prev.resize(n_slots, -1);
+        next.resize(n_slots, -1);
+        for (int32_t s = 0; s < lru_n; ++s) {
             prev[s] = s - 1;
-            next[s] = s + 1 < n_slots ? s + 1 : -1;
+            next[s] = s + 1 < lru_n ? s + 1 : -1;
         }
         for (int c = 0; c < n_class; ++c) {
             head[c] = -1;
             tail[c] = -1;
         }
         head[0] = 0;
-        tail[0] = n_slots - 1;
+        tail[0] = lru_n - 1;
         list_of.assign(n_slots, 0);
+        for (int32_t s = lru_n; s < n_slots; ++s) {
+            list_of[s] = -1; // unlinked ephemeral PCIe-Steal scratch slots
+        }
         crf.assign((size_t) n_layer*n_expert, 0.0f);
         last_use.assign((size_t) n_layer*n_expert, -1);
         clock.assign(n_layer, 0);
@@ -3072,6 +3078,7 @@ struct llama_moe_cache::impl {
         ggml_tensor * slot_map_cpu = nullptr; // looked up in place of slot_map by the graphs with a CPU part, if cpu_share > 0, its data is not used
         ggml_tensor * cpu_map  = nullptr;   // I32 [1, n_expert] in host memory, if cpu_share > 0
         std::vector<int32_t> cpu_experts;   // experts set in cpu_map
+        std::vector<int32_t> eph_experts;   // i469: ephemeral PCIe-Steal experts mapped in slot_map on previous ubatch
         uint32_t cpu_acc = 0;               // fraction of a miss carried over to the next plan, in 1/65536
         int32_t n_used = 0;                 // experts selected per token by the graph, set by build_lookup
         std::vector<ggml_tensor *> experts; // host expert tensors, in the order of the banks
@@ -5660,7 +5667,15 @@ struct llama_moe_cache::impl {
                 g.n_slots = 0;
                 continue;
             }
-            g.lru.init(model.layers.size(), n_expert, g.n_slots, (int32_t) g.layers.size());
+            // i469 (100% lossless R9700 Ephemeral PCIe-Steal): reserve 2*K double-buffered scratch slots inside existing VRAM pool
+            static const int32_t pcie_steal_per_bank = [] {
+                const char * v = getenv("LLAMA_MOE_PCIE_STEAL_SLOTS");
+                return (v != nullptr && *v != '\0') ? std::clamp(atoi(v), 0, 8) : 4;
+            }();
+            const int32_t n_eph_g = (!is_draft_model && pcie_steal_per_bank > 0 && g.n_slots > 64 &&
+                                     g.n_slots < (int32_t) g.layers.size() * n_expert)
+                ? (pcie_steal_per_bank * 2) : 0;
+            g.lru.init(model.layers.size(), n_expert, g.n_slots, (int32_t) g.layers.size(), n_eph_g);
             size_t n_scales = 0;
             for (const auto & rows : g.scale_rows) {
                 n_scales += std::count_if(rows.begin(), rows.end(), [](int64_t r) { return r > 0; });
@@ -8060,9 +8075,10 @@ struct llama_moe_cache::impl {
 
         // large batches only read the cache, so the experts used in generation stay in it
         const int32_t * slots = g.lru.slot_map[b.il];
-        const int32_t valid_cap = (vram_borrowed && g.gud_bank != nullptr && g.borrowed_from_slot >= 0)
+        const int32_t valid_cap_raw = (vram_borrowed && g.gud_bank != nullptr && g.borrowed_from_slot >= 0)
             ? g.borrowed_from_slot
             : (vram_borrowed ? 0 : g.n_slots);
+        const int32_t valid_cap = std::max<int32_t>(0, valid_cap_raw - g.lru.n_ephemeral);
         if (slots != nullptr && slots[e] < valid_cap) {
             ggml_tensor * bank = g.banks[b.ip];
             const size_t mat_sz = bank_matrix_bytes(bank);
@@ -8697,6 +8713,19 @@ struct llama_moe_cache::impl {
             commit_deferred_h2d_group(g, /*host_sync=*/ false);
         }
 
+        // i469: Clear previous ubatch's ephemeral PCIe-Steal mappings for layer il before planning
+        if (!l.eph_experts.empty()) {
+            int32_t * sm = g.lru.slot_map[il];
+            if (sm != nullptr) {
+                for (int32_t e : l.eph_experts) {
+                    if (e >= 0 && e < n_expert_model && sm[e] >= g.n_slots - g.lru.n_ephemeral && sm[e] < g.n_slots) {
+                        sm[e] = g.n_slots;
+                    }
+                }
+            }
+            l.eph_experts.clear();
+        }
+
         size_t n_hit = 0;
         if (!g.lru.plan(il, ids.data(), ids.size(), n_tok, n_used, g_zero, n_cpu, fills, cpu, n_hit,
                 /*strict_batch=*/false, draft_only_ptr, gate, in_ram, /*track_adap=*/(n_tok <= 16))) {
@@ -8704,6 +8733,51 @@ struct llama_moe_cache::impl {
         }
         if (exact_gating) {
             ubatch_exact_fills += (int32_t) fills.size();
+        }
+        // i469 (100% lossless R9700 Ephemeral PCIe-Steal): offload heaviest multi-token Tier-2 RAM experts from Dual-Xeon CPU
+        // onto idle R9700 via h2d_stream into double-buffered ephemeral scratch slots (zero LRU anchor eviction, zero extra VRAM!)
+        if (!is_draft_model && g.lru.n_ephemeral >= 2 && n_tok >= 2 && n_tok <= 16 && has_cpu &&
+            ram_active && fast_ram_h2d && !direct && !vram_borrowed && !cpu.empty() &&
+            !is_supergraph_layer(il) && !is_full_resident_layer(il) && !g.tid_preresolve) {
+            static const int32_t steal_min_tok = [] {
+                const char * v = getenv("LLAMA_MOE_PCIE_STEAL_MIN_TOK");
+                return (v != nullptr && *v != '\0') ? std::clamp(atoi(v), 1, 16) : 2;
+            }();
+            const int32_t bank_cap = g.lru.n_ephemeral / 2;
+            const int32_t eph_base = (g.n_slots - g.lru.n_ephemeral) + ((il & 1) * bank_cap);
+            std::vector<std::pair<int32_t, int32_t>> cands; // {tok_hits, expert}
+            cands.reserve(cpu.size());
+            for (int32_t e : cpu) {
+                const int32_t rs = g.ram.lookup(il, e);
+                if (rs < 0 || (g.ram.inflight && g.ram.inflight[rs].load(std::memory_order_acquire) != 0)) {
+                    continue;
+                }
+                int32_t hits = 0;
+                for (int64_t t = 0; t < n_tok; ++t) {
+                    for (int32_t k = 0; k < n_used; ++k) {
+                        if (ids[t * n_used + k] == e) { ++hits; break; }
+                    }
+                }
+                if (hits >= steal_min_tok) {
+                    cands.push_back({ hits, e });
+                }
+            }
+            if (!cands.empty()) {
+                std::sort(cands.begin(), cands.end(), [](const auto & a, const auto & b) {
+                    return a.first != b.first ? a.first > b.first : a.second < b.second;
+                });
+                const int32_t n_steal = std::min<int32_t>(bank_cap, (int32_t) cands.size());
+                int32_t * sm = g.lru.slot_map[il];
+                for (int32_t k = 0; k < n_steal; ++k) {
+                    const int32_t e = cands[k].second;
+                    const int32_t s_eph = eph_base + k;
+                    sm[e] = s_eph;
+                    l.eph_experts.push_back(e);
+                    fills.push_back({ s_eph, e });
+                    auto it_c = std::find(cpu.begin(), cpu.end(), e);
+                    if (it_c != cpu.end()) { cpu.erase(it_c); }
+                }
+            }
         }
         if (dyn_sg_enable && !is_draft_model && il >= 0 && il < (int32_t) dyn_sg_active.size() && dyn_sg_active[il] != 0) {
             const uint64_t tot = g.lru.hit_cnt[il] + g.lru.miss_cnt[il];
@@ -9259,6 +9333,10 @@ struct llama_moe_cache::impl {
             keep_fills.reserve(fills.size());
             int32_t * slot_map_l = (int32_t *) l.slot_map->data;
             for (const auto & f : fills) {
+                if (g.lru.n_ephemeral > 0 && f.slot >= g.n_slots - g.lru.n_ephemeral) {
+                    keep_fills.push_back(f);
+                    continue;
+                }
                 const int32_t rs = g.ram.lookup(il, f.expert);
                 bool can_defer = (rs >= 0) &&
                     (!g.ram.inflight || g.ram.inflight[rs].load(std::memory_order_acquire) == 0);
