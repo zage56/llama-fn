@@ -3214,6 +3214,8 @@ struct llama_moe_cache::impl {
     // Phase 4 Policy 1: Opt-in Async Non-Blocking SSD Tail (LLAMA_MOE_SSD_ASYNC_TAIL=1)
     bool          ssd_async_tail    = [] { const char * v = getenv("LLAMA_MOE_SSD_ASYNC_TAIL"); return v != nullptr && atoi(v) != 0; }();
     const float   ssd_mass_tau      = [] { const char * v = getenv("LLAMA_MOE_SSD_MASS_TAU"); return v && *v ? std::max(0.0f, (float) atof(v)) : 0.22f; }();
+    // i478 (Pillar B TAT: Tier-Aware TailDrop): skip tiny-weight non-VRAM RAM tail experts (rank>=2, L2..L37, 100% VRAM & anchors exact + renorm)
+    const float   tat_ram_tau       = [] { const char * v = getenv("LLAMA_MOE_TAT_RAM_TAU"); return v && *v ? std::clamp((float) atof(v), 0.0f, 0.50f) : 0.0f; }();
     int32_t       ssd_skip_min_rank = [] { const char * v = getenv("LLAMA_MOE_SSD_SKIP_MIN_RANK"); return v && *v ? std::max(1, atoi(v)) : 1; }();
     int32_t       base_ssd_skip_min_rank = 1;
     std::vector<uint8_t> ssd_anchor_mask;
@@ -5745,7 +5747,7 @@ struct llama_moe_cache::impl {
             for (int32_t il : g.layers) {
                 if (is_supergraph_layer(il) || route_bias_alpha > 0.0f || base_layer_rb_alpha(il) > 0.0f) { n_rb++; }
             }
-            const bool need_renorm_g = skip_wt_ratio > 0.0f || ssd_async_tail || adap_k_enable || phase_routing_enable || dyn_sg_enable || batch_cpu_cap > 0;
+            const bool need_renorm_g = skip_wt_ratio > 0.0f || ssd_async_tail || tat_ram_tau > 0.0f || adap_k_enable || phase_routing_enable || dyn_sg_enable || batch_cpu_cap > 0;
             const size_t extra_dev = n_rb + std::max(n_edge_g, n_shadow_g) + n_slot_map_dev + sg_log_t + (need_renorm_g ? g.layers.size() : 0);
             // i418.2: +1 per group for the fused 4D g.gud_bank tensor (i405.1) allocated alongside the 3 bank views in devices[g.id].ctx
             n_tensors[g.id] += (g.ref.size() + n_scales)*(1 + g.layers.size()) + g.n_scalar + extra_dev + 1;
@@ -5922,7 +5924,7 @@ struct llama_moe_cache::impl {
                     l.slot_map_dev = ggml_new_tensor_2d(meta_ctx, GGML_TYPE_I32, 1, g.ref[0]->ne[2]);
                     ggml_format_name(l.slot_map_dev, "moe_cache.slot_map_dev-%d", il);
                 }
-                if (skip_wt_ratio > 0.0f || ssd_async_tail || adap_k_enable || phase_routing_enable || dyn_sg_enable || batch_cpu_cap > 0) {
+                if (skip_wt_ratio > 0.0f || ssd_async_tail || tat_ram_tau > 0.0f || adap_k_enable || phase_routing_enable || dyn_sg_enable || batch_cpu_cap > 0) {
                     l.renorm_dev = ggml_new_tensor_3d(meta_ctx, GGML_TYPE_F32, 1, std::max<int32_t>(1, (int32_t) model.hparams.n_expert_used((uint32_t) il)), 16);
                     ggml_format_name(l.renorm_dev, "moe_cache.renorm-%d", il);
                     l.renorm_host.assign((size_t) 16 * (size_t) l.renorm_dev->ne[1], 1.0f);
@@ -8994,6 +8996,7 @@ struct llama_moe_cache::impl {
         // while allowing strictly draft_only (t>=1 single-token) rank>=2 cold SSD/CPU tail budgeting.
         const bool anchor_draft_ok = is_anchor && draft_only_ptr != nullptr && n_tok >= 2 && n_tok <= 16 && !is_draft_model;
         const bool do_ssd_tail = !exact_recovery_mode && !do_dyn_sg && ssd_async_tail && g.ram.active() && has_cpu && !cpu.empty() && n_tok <= 16 && (!is_anchor || anchor_draft_ok);
+        const bool do_tat_ram  = !exact_recovery_mode && !do_dyn_sg && tat_ram_tau > 0.0f && has_weights && has_cpu && !cpu.empty() && n_tok <= 16 && !is_draft_model && !is_anchor;
         const bool is_mid_adap = (il >= 6 && il <= 33);
         const bool do_adap_k   = !exact_recovery_mode && !do_dyn_sg && adap_k_enable && is_mid_adap && has_weights && has_cpu && !cpu.empty() && n_tok <= 16 && !is_draft_model && !is_anchor;
         // i345 + i355 + i371 + i373.5: Anchor-protected draft-only expert budgeting on target (n_tok=2..16),
@@ -9004,7 +9007,7 @@ struct llama_moe_cache::impl {
         const bool do_batch_cap = !exact_recovery_mode && !do_dyn_sg && eff_batch_cpu_cap > 0 && has_weights && has_cpu &&
                                   (int32_t) cpu.size() > eff_batch_cpu_cap && n_tok >= 2 && n_tok <= 16 &&
                                   (is_draft_model || !is_anchor || anchor_draft_ok);
-        if ((skip_on || do_wt_skip || do_ssd_tail || do_adap_k || do_dyn_sg || do_batch_cap) && has_cpu && !cpu.empty()) {
+        if ((skip_on || do_wt_skip || do_ssd_tail || do_tat_ram || do_adap_k || do_dyn_sg || do_batch_cap) && has_cpu && !cpu.empty()) {
             if (min_rank.size() < (size_t) n_expert_model) {
                 min_rank.assign(n_expert_model, 127);
                 skip_mark.assign(n_expert_model, 0);
@@ -9225,9 +9228,11 @@ struct llama_moe_cache::impl {
                 const bool by_ssd_tail = !protected_e && is_ssd_miss &&
                                          min_rank[f.expert] >= eff_ssd_min_rank &&
                                          (use_b1_b2 ? true : (!has_weights || max_rel_w[f.expert] < ssd_mass_tau));
+                const bool by_tat_ram = !protected_e && do_tat_ram && min_rank[f.expert] >= 2 &&
+                                        max_rel_w[f.expert] < tat_ram_tau;
                 const bool by_adap_k = !protected_e && do_adap_k && !adap_k_keep_cpu[f.expert];
                 const bool by_dyn_sg = !protected_e && do_dyn_sg && min_rank[f.expert] > 0;
-                if (by_rank || by_wt || by_ssd_tail || by_adap_k || by_dyn_sg) {
+                if (by_rank || by_wt || by_ssd_tail || by_tat_ram || by_adap_k || by_dyn_sg) {
                     skip_mark[f.expert] = 1;
                     n_skip_layer++;
                     if (by_dyn_sg) {
