@@ -6257,7 +6257,7 @@ void common_speculative_free(common_speculative * spec) {
     }
 
     // i472 (100% lossless Persistent Cross-Session SAM): save session_sam tokens on shutdown
-    if (spec->sam_active && !spec->session_sam.tokens.empty()) {
+    if (!spec->session_sam.tokens.empty()) {
         const char * dis = std::getenv("LLAMA_SAM_PERSIST");
         if (dis == nullptr || std::atoi(dis) != 0) {
             std::string spath;
