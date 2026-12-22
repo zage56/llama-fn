@@ -3999,10 +3999,10 @@ struct llama_moe_cache::impl {
     // i394 (Survivor 3B): Post-verify accepted-only Tier-2 RAM LRU commit (LLAMA_MOE_ACCEPTED_COMMIT=1, default OFF)
     bool          accepted_commit_on   = [] { const char * v = getenv("LLAMA_MOE_ACCEPTED_COMMIT"); return v && atoi(v) != 0; }();
     struct pending_ram_touch { int32_t ig; int32_t rs; };
-    std::vector<pending_ram_touch> pending_ram_touches[16];
+    std::vector<pending_ram_touch> pending_ram_touches[32];
     // i395 (Survivor 4): Calibrated per-token survival weights + DSpark extract-layer exemption (LLAMA_MOE_COMMIT_WEIGHT=1, default OFF)
     bool          commit_weight_on     = [] { const char * v = getenv("LLAMA_MOE_COMMIT_WEIGHT"); return v && atoi(v) != 0; }();
-    float         token_commit_w[16]   = { 1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1 };
+    float         token_commit_w[32]   = { 1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1 };
     int32_t       token_commit_n       = 0;
     // i417: Online (token_id, il) co-occurrence pre-L0 SSD->RAM prefetcher (30 MiB packed table, lazy-allocated)
     bool cooc_prefetch_on = [] {
@@ -4093,10 +4093,10 @@ struct llama_moe_cache::impl {
     }
 
     // i409.5/i411.5/i412.5 (Phase 2 B1/B2/B3): Per-token structural risk mask + CARE tau_mass + step skip counts
-    uint8_t       token_risk_mask[16]  = {};
+    uint8_t       token_risk_mask[32]  = {};
     int32_t       token_risk_n         = 0;
     float         token_tau_mass_base  = 0.85f;
-    int32_t       step_tok_skips[16]   = {};
+    int32_t       step_tok_skips[32]   = {};
     std::vector<uint8_t> dspark_extract_mask;
     std::vector<uint8_t> rb_zero_mask;
     std::vector<uint8_t> rb_mid_mask;
@@ -5189,7 +5189,7 @@ struct llama_moe_cache::impl {
         // Keep default n_zero <= 16 so extra zero slots do not consume >100 MiB VRAM per exact group; overridable via env.
         const int32_t default_n_zero = std::min<int32_t>(std::max<int32_t>(n_expert_used * 2, std::min<int32_t>(n_expert_used * 3, 16)), 64);
         const char * n_zero_env = getenv("LLAMA_MOE_CACHE_N_ZERO");
-        const int32_t cfg_n_zero = (n_zero_env != nullptr && *n_zero_env != '\0')
+        const int32_t cfg_n_zero = (!is_draft_model && n_zero_env != nullptr && *n_zero_env != '\0')
             ? std::clamp<int32_t>(atoi(n_zero_env), 1, 64)
             : default_n_zero;
         n_zero = cpu_share > 0.0f ? cfg_n_zero : 0;
@@ -9040,14 +9040,14 @@ struct llama_moe_cache::impl {
         }();
         const bool do_tat_ram  = !exact_recovery_mode && !do_dyn_sg && (tat_ram_tau > 0.0f || tat_draft_tau > 0.0f) && has_weights && has_cpu && !cpu.empty() && n_tok <= 32 && !is_draft_model && !is_anchor;
         const bool is_mid_adap = (il >= 6 && il <= 33);
-        const bool do_adap_k   = !exact_recovery_mode && !do_dyn_sg && adap_k_enable && is_mid_adap && has_weights && has_cpu && !cpu.empty() && n_tok <= 16 && !is_draft_model && !is_anchor;
-        // i345 + i355 + i371 + i373.5: Anchor-protected draft-only expert budgeting on target (n_tok=2..16),
+        const bool do_adap_k   = !exact_recovery_mode && !do_dyn_sg && adap_k_enable && is_mid_adap && has_weights && has_cpu && !cpu.empty() && n_tok <= 32 && !is_draft_model && !is_anchor;
+        // i345 + i355 + i371 + i373.5 + i501: Anchor-protected draft-only expert budgeting on target (n_tok=2..32),
         // plus opt-in draft-model (DSpark) CPU cap (100% lossless to target accuracy!) and mid-layer cap (L10..33 !is_anchor).
         const int32_t eff_batch_cpu_cap = is_draft_model
             ? dspark_cpu_cap
             : ((!is_anchor && mid_cpu_cap > 0 && il >= 10 && il <= 33) ? mid_cpu_cap : batch_cpu_cap);
         const bool do_batch_cap = !exact_recovery_mode && !do_dyn_sg && eff_batch_cpu_cap > 0 && has_weights && has_cpu &&
-                                  (int32_t) cpu.size() > eff_batch_cpu_cap && n_tok >= 2 && n_tok <= 16 &&
+                                  (int32_t) cpu.size() > eff_batch_cpu_cap && n_tok >= 2 && n_tok <= 32 &&
                                   (is_draft_model || !is_anchor || anchor_draft_ok);
         if ((skip_on || do_wt_skip || do_ssd_tail || do_tat_ram || do_adap_k || do_dyn_sg || do_batch_cap) && has_cpu && !cpu.empty()) {
             if (min_rank.size() < (size_t) n_expert_model) {
@@ -9229,7 +9229,7 @@ struct llama_moe_cache::impl {
                         const float risk_delta = (risk == 0u) ? -0.05f : 0.0f;
                         const float think_delta = in_think_regime ? -0.12f : 0.0f;
                         // i426.5 + i427 (B6): Modulate per-token CARE tau_eff by DSpark survival weight sv[t] when active
-                        const float sv_t = (commit_weight_on && !is_draft_model && t >= 0 && t < 16 && t < token_commit_n && token_commit_w[t] >= 0.0f)
+                        const float sv_t = (commit_weight_on && !is_draft_model && t >= 0 && t < 32 && t < token_commit_n && token_commit_w[t] >= 0.0f)
                             ? token_commit_w[t] : 1.0f;
                         const float sv_delta = -0.15f * std::clamp(1.0f - sv_t, 0.0f, 1.0f);
                         const float tau_eff = std::clamp(token_tau_mass_base + risk_delta + think_delta + sv_delta + depth_ramp, 0.50f, 0.88f);
@@ -9359,8 +9359,8 @@ struct llama_moe_cache::impl {
                     }
                 }
             }
-            // i357.5 + i361.5 + i371 + i373.5: ZERO_BYPASS low-miss elimination (target + opt-in DSpark draft model)
-            if (!exact_recovery_mode && has_weights && n_tok >= 2 && n_tok <= 16 &&
+            // i357.5 + i361.5 + i371 + i373.5 + i501: ZERO_BYPASS low-miss elimination (target + opt-in DSpark draft model)
+            if (!exact_recovery_mode && has_weights && n_tok >= 2 && n_tok <= 32 &&
                 ((is_draft_model && dspark_cpu_cap > 0) ||
                  (!is_draft_model && (!is_anchor || anchor_draft_ok) && draft_only_ptr != nullptr))) {
                 int32_t kept_cnt = 0;
@@ -9576,8 +9576,8 @@ struct llama_moe_cache::impl {
                         if (g.ram.inflight && g.ram.inflight[rs].load(std::memory_order_acquire) != 0) {
                             ram_warm_boost(l.ig, rs);
                         }
-                        // i394 (Survivor 3B): Defer Tier-2 RAM LRU touch for draft-only tokens until post-verify commit_accepted_tokens()
-                        if (accepted_commit_on && !is_draft_model && n_tok >= 2 && n_tok <= 16) {
+                        // i394 + i501 (Survivor 3B): Defer Tier-2 RAM LRU touch for draft-only tokens until post-verify commit_accepted_tokens()
+                        if (accepted_commit_on && !is_draft_model && n_tok >= 2 && n_tok <= 32) {
                             int32_t min_t = (int32_t) n_tok;
                             for (int32_t tt = 0; tt < (int32_t) n_tok && min_t > 0; ++tt) {
                                 for (int32_t kk = 0; kk < n_used; ++kk) {
@@ -9589,7 +9589,7 @@ struct llama_moe_cache::impl {
                             }
                             if (min_t == 0) {
                                 g.ram.touch(rs);
-                            } else if (min_t < 16) {
+                            } else if (min_t < 32) {
                                 // Pin slot for this batch without advancing LRU ref_bit so later alloc_slot() in copy() cannot evict it before CPU split reads it
                                 g.ram.pinned_gen[rs] = g.ram.batch_gen;
                                 pending_ram_touches[min_t].push_back({ l.ig, rs });
@@ -10648,7 +10648,7 @@ void llama_moe_cache::commit_accepted_tokens(int32_t n_accepted) {
     if (!pimpl->accepted_commit_on || pimpl->is_draft_model) {
         return;
     }
-    const int32_t hi = std::clamp<int32_t>(n_accepted, 0, 15);
+    const int32_t hi = std::clamp<int32_t>(n_accepted, 0, 31);
     for (int32_t t = 1; t <= hi; ++t) {
         for (const auto & item : pimpl->pending_ram_touches[t]) {
             if (item.ig >= 0 && item.ig < (int32_t) pimpl->groups.size()) {
@@ -10656,7 +10656,7 @@ void llama_moe_cache::commit_accepted_tokens(int32_t n_accepted) {
             }
         }
     }
-    for (int32_t t = 0; t < 16; ++t) {
+    for (int32_t t = 0; t < 32; ++t) {
         pimpl->pending_ram_touches[t].clear();
     }
 }
@@ -10665,7 +10665,7 @@ void llama_moe_cache::set_token_commit_weights(const float * sv, int32_t n_tok) 
     if (!pimpl->commit_weight_on || pimpl->is_draft_model) {
         return;
     }
-    const int32_t n = std::clamp<int32_t>(n_tok, 0, 16);
+    const int32_t n = std::clamp<int32_t>(n_tok, 0, 32);
     pimpl->token_commit_n = n;
     for (int32_t i = 0; i < n; ++i) {
         pimpl->token_commit_w[i] = (sv != nullptr && std::isfinite(sv[i])) ? std::clamp(sv[i], 0.0f, 1.0f) : 1.0f;
@@ -10691,13 +10691,13 @@ void llama_moe_cache::set_token_risk_mask(const uint8_t * risk, int32_t n_tok, f
     if (pimpl->is_draft_model) {
         return;
     }
-    const int32_t n = std::clamp<int32_t>(n_tok, 0, 16);
+    const int32_t n = std::clamp<int32_t>(n_tok, 0, 32);
     pimpl->token_risk_n = n;
     pimpl->token_tau_mass_base = std::clamp(tau_mass_base, 0.65f, 1.00f);
     for (int32_t i = 0; i < n; ++i) {
         pimpl->token_risk_mask[i] = risk ? risk[i] : (i == 0 ? 2u : 1u);
     }
-    for (int32_t i = 0; i < 16; ++i) {
+    for (int32_t i = 0; i < 32; ++i) {
         pimpl->step_tok_skips[i] = 0;
     }
 }
@@ -10706,7 +10706,7 @@ void llama_moe_cache::get_step_skips(int32_t * out_skips, int32_t max_tok) const
     if (!out_skips || max_tok <= 0) {
         return;
     }
-    const int32_t n = std::min<int32_t>(max_tok, 16);
+    const int32_t n = std::min<int32_t>(max_tok, 32);
     for (int32_t i = 0; i < n; ++i) {
         out_skips[i] = pimpl->step_tok_skips[i];
     }
@@ -10724,17 +10724,17 @@ bool llama_moe_cache::sg_decode_refresh_enabled() const {
 }
 
 bool llama_moe_cache::begin_decode_step(int64_t n_tokens, int64_t n_outputs, const int32_t * tokens, uint32_t n_seqs_unq) {
-    if (!pimpl->draft_mode && n_tokens > 0 && n_tokens <= 16) {
+    if (!pimpl->draft_mode && n_tokens > 0 && n_tokens <= 32) {
         pimpl->decode_active.store(true, std::memory_order_release);
     }
     if (pimpl->accepted_commit_on) {
-        for (int32_t t = 0; t < 16; ++t) { pimpl->pending_ram_touches[t].clear(); }
+        for (int32_t t = 0; t < 32; ++t) { pimpl->pending_ram_touches[t].clear(); }
     }
     if (pimpl->pop_st.active) {
         pimpl->reap_populate_ram_async();
     }
-    pimpl->scan_verify_ubatch = (n_tokens > 1 && n_tokens <= 16 && n_outputs == n_tokens && n_seqs_unq == 1);
-    if (pimpl->dyn_sg_enable && n_tokens > 16) {
+    pimpl->scan_verify_ubatch = (n_tokens > 1 && n_tokens <= 32 && n_outputs == n_tokens && n_seqs_unq == 1);
+    if (pimpl->dyn_sg_enable && n_tokens > 32) {
         pimpl->demote_all_dyn_sg();
     }
     for (auto & g : pimpl->groups) {

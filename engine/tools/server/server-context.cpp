@@ -5701,9 +5701,9 @@ private:
         }
         llama_set_ced_tail_tokens(ctx_tgt, ced_tail);
 
-        // Phase 2 (i409.5/i411.5): Push per-token structural risk mask & CARE tau_mass_base for decode/verify ubatches
-        if (quality_guard_enabled && vocab_risk.built() && !has_prompt && batch.view.size() >= 1 && batch.view.size() <= 16) {
-            uint8_t risk_buf[16];
+        // Phase 2 (i409.5/i411.5/i501): Push per-token structural risk mask & CARE tau_mass_base for decode/verify ubatches (B<=32)
+        if (quality_guard_enabled && vocab_risk.built() && !has_prompt && batch.view.size() >= 1 && batch.view.size() <= 32) {
+            uint8_t risk_buf[32];
             float tau_base = 0.85f;
             const int32_t n_v = (int32_t) batch.view.size();
             for (int32_t i = 0; i < n_v; ++i) {

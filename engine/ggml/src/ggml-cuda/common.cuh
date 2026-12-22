@@ -1481,7 +1481,7 @@ struct ggml_cuda_stream_context;
 
 // i416.1: Fine-grained coherent mapped-memory router mailbox (eliminates 40x/step SDMA D2H + sync)
 struct alignas(64) ggml_cuda_router_mailbox {
-    static constexpr int MAX_ROWS = 16;
+    static constexpr int MAX_ROWS = 32;
     static constexpr int MAX_USED = 32;
     static constexpr int MAX_ELEM = MAX_ROWS * MAX_USED;
 
