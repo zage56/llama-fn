@@ -244,11 +244,6 @@ struct moe_cache_lru {
                 } else {
                     rw = 1.00f; mc = std::min(adap_max_slots, 96); // Full-rate decoder core
                 }
-            } else if ((int32_t) floor_layer.size() == 40 && (il <= 1 || il >= 38)) {
-                // i490 (100% lossless): Anchor layers L0, L1, L38, L39 are 100% hard-pinned in Tier-2 RAM (i485, ssd_anc=0)
-                // and have flat routing distributions. Cap their VRAM ceiling at 32 slots (instead of 96) so AdapMoE shifts
-                // +195 VRAM slots to high-skew interior layers L2..L37 (pushes live VRAM hit 78.3% -> 85%+ W88!).
-                mc = std::min(adap_max_slots, 32);
             }
             layer_rate_w[il] = rw;
             max_layer[il]    = std::clamp<int32_t>(mc, adap_min_slots, n_expert);
