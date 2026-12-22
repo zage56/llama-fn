@@ -5855,13 +5855,16 @@ struct llama_moe_cache::impl {
                         ggml_backend_tensor_get(l.exp_probs_b_src, l.exp_probs_b_host.data(), 0, ggml_nbytes(l.exp_probs_b_src));
                     }
                 }
-                if (edge_draft) {
+                // i474 (100% lossless Shadow40L unlock): allocate 60 KiB route_bias_sg & slot_map_dev unconditionally
+                // for cached target MoE layers so GPU-only draft_mode works even in strict lossless mode (ROUTE_BIAS=0).
+                const bool shadow_draft_ready = !is_draft_model && g.n_slots > 0;
+                if (edge_draft || shadow_draft_ready) {
                     l.route_bias_sg = ggml_new_tensor_1d(meta_ctx, GGML_TYPE_F32, g.ref[0]->ne[2]);
                     ggml_format_name(l.route_bias_sg, "moe_cache.route_bias_sg-%d", il);
                     l.route_bias_sg_host.assign((size_t) g.ref[0]->ne[2], -1e6f);
                 }
                 const bool full_res_g_il = g.pinned_full || (g.n_slots >= (int32_t) g.layers.size() * (int32_t) g.ref[0]->ne[2]);
-                if (sg || edge_draft || full_res_g_il || g.tid_preresolve) {
+                if (sg || edge_draft || full_res_g_il || g.tid_preresolve || shadow_draft_ready) {
                     l.slot_map_dev = ggml_new_tensor_2d(meta_ctx, GGML_TYPE_I32, 1, g.ref[0]->ne[2]);
                     ggml_format_name(l.slot_map_dev, "moe_cache.slot_map_dev-%d", il);
                 }
@@ -6605,6 +6608,36 @@ struct llama_moe_cache::impl {
                 }
             }
         }
+
+        // i473 (100% lossless O_DIRECT + fadvise(DONTNEED) duplicate page-cache reclaim):
+        // Drop OS page cache on expert GGUF shards so Tier-2 RAM can safely expand from 52 -> 64+ GiB inside 84G cgroup.
+#ifdef __linux__
+        if (reader != nullptr && reader->ok && !is_draft_model) {
+            static const bool fadvise_on = [] {
+                const char * v = getenv("LLAMA_MOE_FADVISE_DONTNEED");
+                return v == nullptr || atoi(v) != 0;
+            }();
+            if (fadvise_on && !reader->files.empty()) {
+                size_t reclaimed_b = 0;
+                llama_memory_ranges drop_mr;
+                drop_mr.reserve(reader->files.size());
+                for (const auto & rf : reader->files) {
+                    if (rf.fd >= 0 && rf.size > 0) {
+                        (void) posix_fadvise(rf.fd, 0, 0, POSIX_FADV_DONTNEED);
+                        if (rf.addr != nullptr) {
+                            drop_mr.push_back({ rf.addr, rf.size });
+                        }
+                        reclaimed_b += rf.size;
+                    }
+                }
+                if (!drop_mr.empty()) {
+                    llama_evict(drop_mr);
+                }
+                LLAMA_LOG_INFO("i473 O_DIRECT+fadvise(DONTNEED): reclaimed duplicate page cache across %zu shards (%.1f GiB mapped)\n",
+                    reader->files.size(), (double) reclaimed_b / (double) (1ULL << 30));
+            }
+        }
+#endif
 
         // as weights, the ops that read the banks run on the device and the slot maps are copied with the copy callback
         for (device & d : devices) {
