@@ -191,6 +191,16 @@ export LLAMA_MOE_CACHE_DIRECT_IO="${LLAMA_MOE_CACHE_DIRECT_IO:-1}"
 export LLAMA_DRAFT_MLOCK="${LLAMA_DRAFT_MLOCK:-0}"
 export LLAMA_MOE_CACHE_LOOKAHEAD="${LLAMA_MOE_CACHE_LOOKAHEAD:-0}"
 export LLAMA_MOE_ASYNC_POPULATE="${LLAMA_MOE_ASYNC_POPULATE:-1}"
+# i479 (100% lossless Persistent Tier-1 VRAM + Tier-2 RAM Warm-Set): auto-load/accumulate MoE profile across sessions
+if [[ "${LLAMA_MOE_PROFILE_PERSIST:-1}" != "0" ]]; then
+    _MOE_PROF_DIR="${HOME:-/tmp}/.cache/llama-fn"
+    mkdir -p "$_MOE_PROF_DIR" 2>/dev/null || true
+    _MOE_PROF_FILE="${LLAMA_MOE_PROFILE_PATH:-$_MOE_PROF_DIR/moe_profile.bin}"
+    export LLAMA_MOE_CACHE_PROFILE_OUT="${LLAMA_MOE_CACHE_PROFILE_OUT:-$_MOE_PROF_FILE}"
+    if [[ -f "$_MOE_PROF_FILE" && -z "${LLAMA_MOE_CACHE_PROFILE_IN:-}" ]]; then
+        export LLAMA_MOE_CACHE_PROFILE_IN="$_MOE_PROF_FILE"
+    fi
+fi
 
 # Lossless DSpark + SAM-Decoding + AdapMoE + Live E[tok]/ms Draft Gate
 # i421.1 + i454: Set DSpark cpu_share=1.0 (eliminates 16.82 ms/ubatch PCIe upload thrash) and shrink DSpark
