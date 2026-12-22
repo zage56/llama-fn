@@ -69,7 +69,7 @@ PORT="${PORT:-8080}"
 CTX="${CTX:-131072}"
 BATCH_SIZE="${BATCH_SIZE:-2048}"
 UBATCH_SIZE="${UBATCH_SIZE:-2048}"
-VRAM_RESERVE_MIB="${VRAM_RESERVE_MIB:-3200}"
+VRAM_RESERVE_MIB="${VRAM_RESERVE_MIB:-2500}"
 RAM_RESERVE_MIB="${RAM_RESERVE_MIB:-16384}"
 export LLAMA_VRAM_DYNAMIC="${LLAMA_VRAM_DYNAMIC:-1}"
 if (( VRAM_RESERVE_MIB < 2400 )); then
@@ -131,9 +131,10 @@ if [[ -z "${MOE_CACHE_MIB:-}" ]]; then
     if [[ -n "${MOE_OVERHEAD_MIB:-}" ]]; then
         OVERHEAD_MIB="$MOE_OVERHEAD_MIB"
     elif [[ "${LLAMA_VRAM_DYNAMIC}" == "1" ]]; then
-        # i407 + i445.1 + i453.1: Keep >=3200 MiB free VRAM for desktop/GDM + amdgpu command submission safety.
-        OVERHEAD_MIB=9600
-        if (( CTX <= 32768 )); then OVERHEAD_MIB=9000; fi
+        # i407 + i445.1 + i454: Tuned to measured VRAM (desktop+Antigravity=399 MiB, runtime HIP graph growth=+825 MiB,
+        # amdgpu cmd-submission margin=1000 MiB -> ~2450-2550 MiB post-boot free, ~1500+ MiB warm free).
+        OVERHEAD_MIB=8800
+        if (( CTX <= 32768 )); then OVERHEAD_MIB=8200; fi
         if [[ -n "${DSPARK_PATH:-}" ]]; then
             OVERHEAD_MIB=$((OVERHEAD_MIB + ${LLAMA_DSPARK_MOE_CACHE_MIB:-1200} + 1600))
         fi
@@ -192,10 +193,10 @@ export LLAMA_MOE_CACHE_LOOKAHEAD="${LLAMA_MOE_CACHE_LOOKAHEAD:-0}"
 export LLAMA_MOE_ASYNC_POPULATE="${LLAMA_MOE_ASYNC_POPULATE:-1}"
 
 # Lossless DSpark + SAM-Decoding + AdapMoE + Live E[tok]/ms Draft Gate
-# i421.1: Keep full target MOE_CACHE_MIB (17000 MiB) by holding DSpark at 1200 MiB / cpu_share=0.98 / route_bias=0,
-# while keeping unblocked GateCost floors (MIN_DC=3.0, MIN_THR=0.16, NO_FAST_SPLIT=0) for warm Tier-2/Tideway.
-export LLAMA_DSPARK_MOE_CACHE_MIB="${LLAMA_DSPARK_MOE_CACHE_MIB:-1200}"
-export LLAMA_DSPARK_MOE_CACHE_CPU_SHARE="${LLAMA_DSPARK_MOE_CACHE_CPU_SHARE:-0.98}"
+# i421.1 + i454: Set DSpark cpu_share=1.0 (eliminates 16.82 ms/ubatch PCIe upload thrash) and shrink DSpark
+# VRAM cache 1200 -> 256 MiB, reclaiming +944 MiB (+52 hot target experts) directly into the target VRAM cache.
+export LLAMA_DSPARK_MOE_CACHE_MIB="${LLAMA_DSPARK_MOE_CACHE_MIB:-256}"
+export LLAMA_DSPARK_MOE_CACHE_CPU_SHARE="${LLAMA_DSPARK_MOE_CACHE_CPU_SHARE:-1.0}"
 export LLAMA_DSPARK_ROUTE_BIAS="${LLAMA_DSPARK_ROUTE_BIAS:-0}"
 export LLAMA_SPEC_CONF_SKIP_TIER3="${LLAMA_SPEC_CONF_SKIP_TIER3:-1}"
 export LLAMA_SPEC_CONF_MIN_L="${LLAMA_SPEC_CONF_MIN_L:-6}"
