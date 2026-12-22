@@ -2193,18 +2193,6 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
     size_t                                           gate_verif = 0;
     uint64_t                                         gate_sum_k = 0;
 
-    // i477 (100% lossless Pillar A): Cascade Speculative Decoding (DSpark -> Shadow40L GPU-only 40L -> Full Target)
-    bool                                             cascade_shadow40l = false;
-    int32_t                                          cascade_min_k     = 3;
-    llama_batch                                      shadow_batch      = {};
-    uint64_t                                         cascade_steps     = 0;
-    uint64_t                                         cascade_calls     = 0;
-    uint64_t                                         cascade_checked   = 0;
-    uint64_t                                         cascade_agreed    = 0;
-    uint64_t                                         cascade_fixed     = 0;
-    uint64_t                                         cascade_bonus     = 0;
-    double                                           cascade_ms_sum    = 0.0;
-
     common_speculative_impl_draft_dspark(const common_params_speculative & params, uint32_t n_seq)
         : common_speculative_impl_draft_dflash(params, n_seq, COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK)
     {
@@ -2308,20 +2296,6 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
                     n_draft_max);
         }
 
-        // i477: Cascade DSpark -> Shadow40L (default ON when ctx_tgt != nullptr, LLAMA_CASCADE_SHADOW40L=0 disables)
-        if (this->params.ctx_tgt != nullptr) {
-            const char * ce = getenv("LLAMA_CASCADE_SHADOW40L");
-            cascade_shadow40l = (ce == nullptr || *ce == '\0' || atoi(ce) != 0);
-            const char * mk = getenv("LLAMA_CASCADE_SHADOW40L_MIN_K");
-            if (mk != nullptr && *mk != '\0') {
-                cascade_min_k = std::clamp(atoi(mk), 2, 15);
-            }
-            if (cascade_shadow40l) {
-                shadow_batch = llama_batch_init(16, 0, 1);
-                LOG_INF("i477 Cascade DSpark -> Shadow40L enabled (min_k=%d, 100%% lossless)\n", cascade_min_k);
-            }
-        }
-
         // anchor-first DSpark yields a full block_size draft tokens (or +2 with bounded 2-pass)
         // the context state is read back from h_nextn at every injected row
         init({
@@ -2343,18 +2317,6 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
             LOG_WRN("dspark timers: dspark_draft_ms=%.2f (%zu calls, %zu exec, %.1f ms total, %zu gen_tokens)\n",
                     (double) t_draft_us * 1e-3 / (double) n_call_draft,
                     n_call_draft, n_draft_exec, (double) t_draft_us * 1e-3, n_gen_tokens);
-        }
-        if (shadow_batch.token != nullptr) {
-            llama_batch_free(shadow_batch);
-            shadow_batch = {};
-        }
-        if (cascade_calls > 0) {
-            const double avg_ms = cascade_ms_sum / (double) cascade_calls;
-            const double agr = cascade_checked > 0 ? 100.0 * (double) cascade_agreed / (double) cascade_checked : 0.0;
-            LOG_INF("i477 Cascade Shadow40L summary: calls=%llu avg=%.2fms agree=%.1f%% (%llu/%llu) fixed=%llu bonus=%llu\n",
-                    (unsigned long long) cascade_calls, avg_ms, agr,
-                    (unsigned long long) cascade_agreed, (unsigned long long) cascade_checked,
-                    (unsigned long long) cascade_fixed, (unsigned long long) cascade_bonus);
         }
         if (dspark_gate && (gate_calls > 0 || gate_verif > 0)) {
             const double avg_k = gate_calls > 0 ? (double) gate_sum_k / (double) gate_calls : 0.0;
@@ -3465,92 +3427,6 @@ public:
                         gate_sum_k += result.size();
                         gate_calls++;
                     }
-                }
-            }
-        }
-
-        // i477 (100% lossless Pillar A): Cascade Stage-2 Shadow40L GPU-only 40-layer verification & correction
-        // Runs 1 parallel GPU-only pass on [id_last, d_0..d_{K-1}] (0 CPU MoE, 0 SSD) to prune doomed DSpark tails,
-        // replace first mismatch with 40L VRAM-hot prediction, or append +1 free bonus token on full match.
-        if (cascade_shadow40l && this->params.ctx_tgt != nullptr && n_seq == 1 &&
-            !tree_linear_mode[0] && dparams[0].result != nullptr && dparams[0].result_q == nullptr &&
-            shadow_batch.token != nullptr) {
-            cascade_steps++;
-            auto & dp0 = dparams[0];
-            auto & res0 = *dp0.result;
-            const int32_t K = (int32_t) res0.size();
-            auto * mem_tgt = llama_get_memory(this->params.ctx_tgt);
-            const llama_vocab * vocab_tgt = llama_model_get_vocab(llama_get_model(this->params.ctx_tgt));
-            if (cascade_steps >= 6 && mem_tgt != nullptr && vocab_tgt != nullptr &&
-                K >= cascade_min_k && K <= 15 && dp0.id_last != LLAMA_TOKEN_NULL) {
-                const int32_t n_vocab_tgt = llama_vocab_n_tokens(vocab_tgt);
-                shadow_batch.n_tokens     = K + 1;
-                shadow_batch.token[0]     = dp0.id_last;
-                shadow_batch.pos[0]       = dp0.pos0;
-                shadow_batch.n_seq_id[0]  = 1;
-                shadow_batch.seq_id[0][0] = 0;
-                shadow_batch.logits[0]    = true;
-                for (int32_t j = 0; j < K; ++j) {
-                    shadow_batch.token[j + 1]     = res0[j];
-                    shadow_batch.pos[j + 1]       = dp0.pos0 + j + 1;
-                    shadow_batch.n_seq_id[j + 1]  = 1;
-                    shadow_batch.seq_id[j + 1][0] = 0;
-                    shadow_batch.logits[j + 1]    = true;
-                }
-                const int64_t t_sh0 = ggml_time_us();
-                llama_set_draft_mode(this->params.ctx_tgt, true);
-                const int sret = llama_decode(this->params.ctx_tgt, shadow_batch);
-                if (sret == 0) {
-                    std::array<llama_token, 16> s_tok;
-                    bool ok_logits = true;
-                    for (int32_t j = 0; j <= K; ++j) {
-                        const float * lg = llama_get_logits_ith(this->params.ctx_tgt, j);
-                        if (lg == nullptr) { ok_logits = false; break; }
-                        llama_token best_id = 0;
-                        float best_val = lg[0];
-                        for (int32_t v = 1; v < n_vocab_tgt; ++v) {
-                            if (lg[v] > best_val) {
-                                best_val = lg[v];
-                                best_id  = v;
-                            }
-                        }
-                        s_tok[j] = best_id;
-                    }
-                    if (ok_logits) {
-                        int32_t agreed = 0;
-                        for (int32_t j = 0; j < K; ++j) {
-                            cascade_checked++;
-                            if (s_tok[j] == res0[j]) {
-                                agreed++;
-                                cascade_agreed++;
-                            } else {
-                                if (s_tok[j] >= 0 && s_tok[j] < n_vocab_tgt && !llama_vocab_is_eog(vocab_tgt, s_tok[j])) {
-                                    res0[j] = s_tok[j];
-                                    res0.resize((size_t) (j + 1));
-                                } else {
-                                    res0.resize((size_t) j);
-                                }
-                                cascade_fixed++;
-                                break;
-                            }
-                        }
-                        if (agreed == K && K < 15 && s_tok[K] >= 0 && s_tok[K] < n_vocab_tgt &&
-                            !llama_vocab_is_eog(vocab_tgt, s_tok[K])) {
-                            res0.push_back(s_tok[K]);
-                            cascade_bonus++;
-                        }
-                    }
-                }
-                llama_set_draft_mode(this->params.ctx_tgt, false);
-                llama_memory_seq_rm(mem_tgt, 0, dp0.pos0, -1);
-                cascade_calls++;
-                cascade_ms_sum += (double) (ggml_time_us() - t_sh0) * 1e-3;
-                if ((cascade_calls & 31ULL) == 0ULL) {
-                    const double avg_ms = cascade_ms_sum / (double) cascade_calls;
-                    const double agr = cascade_checked > 0 ? 100.0 * (double) cascade_agreed / (double) cascade_checked : 0.0;
-                    LOG_INF("i477 Cascade Shadow40L: calls=%llu avg=%.2fms agree=%.1f%% fixed=%llu bonus=%llu\n",
-                            (unsigned long long) cascade_calls, avg_ms, agr,
-                            (unsigned long long) cascade_fixed, (unsigned long long) cascade_bonus);
                 }
             }
         }
