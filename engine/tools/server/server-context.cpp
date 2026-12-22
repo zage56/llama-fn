@@ -3018,7 +3018,17 @@ private:
                 for (size_t i = n_rec - tail_n; i < n_rec; ++i) {
                     add_ban(slot.loop_recent[i]);
                 }
-                if (slot.loop_ban_toks.empty()) {
+                // i490: On the first 2 loop triggers (e.g. legitimate repetitive SVG spokes / HTML canvas geometry),
+                // use exact Top-6 recovery ONLY without banning attribute tokens ('x2', 'y2', etc.); only ban tokens
+                // if the loop persists past 2 exact recoveries!
+                if (slot.n_loop_recoveries <= 2) {
+                    llama_set_exact_recovery(slot.ctx_tgt, true);
+                    slot.loop_break_steps     = 0;
+                    slot.loop_hard_ban_steps  = 0;
+                    slot.loop_detect_cooldown = 64;
+                    LOG_WRN("loop_recovery: detected period=%d loop #%d (tok=%d '%s', no-ban exact recovery) on slot=%d for %d tokens\n",
+                            p, slot.n_loop_recoveries, result.tok, token_str.c_str(), slot.id, slot.loop_recovery_rem);
+                } else if (slot.loop_ban_toks.empty()) {
                     // i458.2: Pure syntax/delimiter repetition (e.g., SVG spokes) — abort loop_recovery instead of
                     // entering 2 t/s exact_recovery with 0 banned tokens!
                     slot.loop_recovery_rem    = 0;
