@@ -5668,11 +5668,10 @@ struct llama_moe_cache::impl {
                 g.n_slots = 0;
                 continue;
             }
-            // i475 (100% lossless Pinned-Only PCIeCoExec(k=2)): reserve 2*k double-buffered ephemeral scratch slots
-            // Strictly gated on is_pinned_dma() across all projections (0 CPU memcpy, 0 DDR4 contention; lights up with numa_balancing=0!)
+            // i475.4: Disable ephemeral PCIeCoExec by default (Gen3 x16 PCIe is 8x slower than Dual-Xeon DDR4; opt-in via LLAMA_MOE_PCIE_COEXEC_K)
             static const int32_t pcie_coexec_k = [] {
                 const char * v = getenv("LLAMA_MOE_PCIE_COEXEC_K");
-                return (v != nullptr && *v != '\0') ? std::clamp(atoi(v), 0, 4) : 2;
+                return (v != nullptr && *v != '\0') ? std::clamp(atoi(v), 0, 4) : 0;
             }();
             const int32_t n_eph_g = (!is_draft_model && pcie_coexec_k > 0 && g.n_slots > 64 &&
                                      g.n_slots < (int32_t) g.layers.size() * n_expert)
@@ -6432,14 +6431,16 @@ struct llama_moe_cache::impl {
                                 fclose(f);
                                 return (uint64_t) v;
                             };
-                            // i475.1: If /sys/module/ttm/parameters/pages_limit is absent on this kernel, do not artificially block hipHostRegister
+                            // i475.4: Gate full-arena hipHostRegister behind LLAMA_MOE_RAM_PIN_FULL=1 (default 0: safe GPU-local NUMA-0 pinning, zero Engram/page-cache starvation)
+                            const char * pin_full_env = getenv("LLAMA_MOE_RAM_PIN_FULL");
+                            const bool pin_full_req = (pin_full_env != nullptr && *pin_full_env != '\0' && atoi(pin_full_env) != 0);
                             const uint64_t ttm_lim = read_u64("/sys/module/ttm/parameters/pages_limit", UINT64_MAX);
                             const uint64_t numa_bal = read_u64("/proc/sys/kernel/numa_balancing", 1ULL);
                             constexpr unsigned int kHipHostRegisterMapped = 0x03u; // hipHostRegisterPortable | hipHostRegisterMapped
                             const int gpu_node = devices[g.id].numa_node;
                             size_t pinned_tot = 0;
                             bool full_pinned = false;
-                            if (ttm_lim >= 18874368ULL && numa_bal == 0 && hip_reg(arena, total_arena, kHipHostRegisterMapped) == 0) {
+                            if (pin_full_req && ttm_lim >= 18874368ULL && numa_bal == 0 && hip_reg(arena, total_arena, kHipHostRegisterMapped) == 0) {
                                 g.ram.pinned_dma_regs.push_back({ arena, total_arena });
                                 devices[g.id].ram_ring.pinned_spans.push_back({ (const uint8_t *) arena, (const uint8_t *) arena + total_arena });
                                 pinned_tot = total_arena;

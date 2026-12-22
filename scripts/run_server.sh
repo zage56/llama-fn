@@ -266,7 +266,7 @@ if [[ "$PRESET" == "lossless" ]]; then
     export LLAMA_MOE_BATCH_CPU_CAP=0
     export LLAMA_MOE_BATCH_SSD_CAP=0
     export LLAMA_MOE_MID_CPU_CAP=0
-    export LLAMA_MOE_DEFER_CPU=0
+    export LLAMA_MOE_DEFER_CPU="${LLAMA_MOE_DEFER_CPU:-4}"
     export LLAMA_MOE_PREFILL_SSD_KEEP=0
     export LLAMA_MOE_PREFILL_SSD_ADAPTIVE=0
     export LLAMA_MOE_CACHE_RAM_BIAS=0
