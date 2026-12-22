@@ -8077,7 +8077,10 @@ struct llama_moe_cache::impl {
                         ggml_backend_tensor_memset(g.gud_bank, 0, z_off, z_bytes);
                     }
                     if (g.borrowed_from_slot >= 0) {
-                        g.lru.restore_slot_range(g.borrowed_from_slot, g.n_slots);
+                        const int32_t lru_end = g.n_slots - g.lru.n_ephemeral;
+                        if (g.borrowed_from_slot < lru_end) {
+                            g.lru.restore_slot_range(g.borrowed_from_slot, lru_end);
+                        }
                         g.borrowed_from_slot = -1;
                     }
                 } else {
