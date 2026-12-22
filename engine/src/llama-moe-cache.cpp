@@ -2633,7 +2633,7 @@ struct llama_moe_cache::impl {
 
         // i398 (Tideway): Dedicated async pinned D2H ring + reaper thread for VRAM-only victim writeback into Tier-2 RAM
         struct ram_d2h_ring {
-            static constexpr size_t N_SLOTS  = 6;
+            static constexpr size_t N_SLOTS  = 12;
             static constexpr size_t SLOT_CAP = 24ULL << 20; // 24 MiB/slot (> 18.8 MiB AD-MXFP4 expert)
             struct slot {
                 uint8_t *            data  = nullptr;
@@ -2957,9 +2957,11 @@ struct llama_moe_cache::impl {
                     float c_crf = (old_il >= 0 && old_il < (int32_t) lru->clock.size() && lkey >= 0 && lkey < (int32_t) lru->crf.size() &&
                                          lru->last_use[lkey] >= 0 && lru->crf[lkey] > 0.0f)
                         ? lru->decayed_crf(old_il, lkey) : 0.0f;
-                    // i363 + i481 (lossless): Anchor layers (L0,1,38,39) account for 46% of synchronous NVMe stalls;
-                    // protect them 8.0x in Tier-2 RAM so anchor working sets stay permanently resident!
+                    // i363 + i481 + i485 (lossless): Anchor layers (L0,1,38,39) account for 46% of synchronous NVMe stalls.
+                    // When Tier-2 RAM has >= 2048 slots (~38+ GiB), hard-pin anchor layers so they are NEVER evicted
+                    // by interior layers (ssd_anc -> 0.00/st, Twin v5.2 +7.5 t/s stacked).
                     if (anchor_mask != nullptr && old_il >= 0 && old_il < (int32_t) anchor_mask->size() && (*anchor_mask)[old_il] != 0) {
+                        if (n_slots >= 2048) { continue; }
                         c_crf = std::max(c_crf * 8.0f, 12.0f);
                     }
                     if (c_crf < 3.0f) {
@@ -7476,6 +7478,21 @@ struct llama_moe_cache::impl {
             for (int32_t rs : g.pending_ram_unpins) {
                 if (rs >= 0 && (size_t) rs < g.ram.dma_pin_cnt.size() && g.ram.dma_pin_cnt[rs] > 0) {
                     g.ram.dma_pin_cnt[rs]--;
+                }
+                // i485 (Leak-Free Exclusive Tier-2 RAM for full-pinned arenas): Once h2d_stream completes copying rs -> VRAM,
+                // release the duplicate RAM copy so VRAM + RAM form an exclusive pool (+1,038 free unique RAM experts).
+                if (tideway_exclusive && rs >= 0 && (size_t) rs < g.ram.key_of.size() &&
+                    (g.ram.dma_pin_cnt.empty() || g.ram.dma_pin_cnt[rs] == 0)) {
+                    const int32_t rk = g.ram.key_of[rs];
+                    if (rk >= 0) {
+                        const int32_t r_il = rk / g.ram.n_expert;
+                        const int32_t r_e  = rk % g.ram.n_expert;
+                        if (r_il >= 0 && r_il < (int32_t) g.lru.slot_map.size() &&
+                            g.lru.slot_map[r_il] != nullptr && g.lru.slot_map[r_il][r_e] < g.n_slots) {
+                            g.ram.release(r_il, r_e);
+                            tideway_ram_releases++;
+                        }
+                    }
                 }
             }
             g.pending_ram_unpins.clear();
