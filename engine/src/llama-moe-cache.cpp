@@ -9019,7 +9019,11 @@ struct llama_moe_cache::impl {
         // while allowing strictly draft_only (t>=1 single-token) rank>=2 cold SSD/CPU tail budgeting.
         const bool anchor_draft_ok = is_anchor && draft_only_ptr != nullptr && n_tok >= 2 && n_tok <= 16 && !is_draft_model;
         const bool do_ssd_tail = !exact_recovery_mode && !do_dyn_sg && ssd_async_tail && g.ram.active() && has_cpu && !cpu.empty() && n_tok <= 16 && (!is_anchor || anchor_draft_ok);
-        const bool do_tat_ram  = !exact_recovery_mode && !do_dyn_sg && tat_ram_tau > 0.0f && has_weights && has_cpu && !cpu.empty() && n_tok <= 16 && !is_draft_model && !is_anchor;
+        static const float tat_draft_tau = [] {
+            const char * v = getenv("LLAMA_MOE_TAT_DRAFT_TAU");
+            return (v && *v) ? std::clamp((float) atof(v), 0.0f, 0.65f) : 0.0f;
+        }();
+        const bool do_tat_ram  = !exact_recovery_mode && !do_dyn_sg && (tat_ram_tau > 0.0f || tat_draft_tau > 0.0f) && has_weights && has_cpu && !cpu.empty() && n_tok <= 16 && !is_draft_model && !is_anchor;
         const bool is_mid_adap = (il >= 6 && il <= 33);
         const bool do_adap_k   = !exact_recovery_mode && !do_dyn_sg && adap_k_enable && is_mid_adap && has_weights && has_cpu && !cpu.empty() && n_tok <= 16 && !is_draft_model && !is_anchor;
         // i345 + i355 + i371 + i373.5: Anchor-protected draft-only expert budgeting on target (n_tok=2..16),
@@ -9258,8 +9262,13 @@ struct llama_moe_cache::impl {
                 const bool by_ssd_tail = !protected_e && is_ssd_miss &&
                                          min_rank[f.expert] >= eff_ssd_min_rank &&
                                          (use_b1_b2 ? true : (!has_weights || max_rel_w[f.expert] < ssd_mass_tau));
+                // i478 + i487 (Draft-Only Interior Gating): When tat_draft_tau > 0, keep t==0 (anchor token) and
+                // multi-token RAM hits 100% EXACT (eliminates XML/code typos!), and prune only single-token draft-only
+                // (t>=1, rank>=2) tail experts with max_rel_w < max(tat_ram_tau, tat_draft_tau) (Twin v5.2 +6.5 t/s, kld=0.004).
                 const bool by_tat_ram = !protected_e && do_tat_ram && min_rank[f.expert] >= 2 &&
-                                        max_rel_w[f.expert] < tat_ram_tau;
+                                        (is_draft_only_e
+                                            ? (max_rel_w[f.expert] < std::max(tat_ram_tau, tat_draft_tau))
+                                            : (tat_draft_tau <= 0.0f && max_rel_w[f.expert] < tat_ram_tau));
                 const bool by_adap_k = !protected_e && do_adap_k && !adap_k_keep_cpu[f.expert];
                 const bool by_dyn_sg = !protected_e && do_dyn_sg && min_rank[f.expert] > 0;
                 if (by_rank || by_wt || by_ssd_tail || by_tat_ram || by_adap_k || by_dyn_sg) {
