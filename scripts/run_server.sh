@@ -69,7 +69,7 @@ PORT="${PORT:-8080}"
 CTX="${CTX:-131072}"
 BATCH_SIZE="${BATCH_SIZE:-2048}"
 UBATCH_SIZE="${UBATCH_SIZE:-2048}"
-VRAM_RESERVE_MIB="${VRAM_RESERVE_MIB:-2600}"
+VRAM_RESERVE_MIB="${VRAM_RESERVE_MIB:-3200}"
 RAM_RESERVE_MIB="${RAM_RESERVE_MIB:-16384}"
 export LLAMA_VRAM_DYNAMIC="${LLAMA_VRAM_DYNAMIC:-1}"
 if (( VRAM_RESERVE_MIB < 2400 )); then
@@ -131,10 +131,9 @@ if [[ -z "${MOE_CACHE_MIB:-}" ]]; then
     if [[ -n "${MOE_OVERHEAD_MIB:-}" ]]; then
         OVERHEAD_MIB="$MOE_OVERHEAD_MIB"
     elif [[ "${LLAMA_VRAM_DYNAMIC}" == "1" ]]; then
-        # i407 + i445.1 (Project Maya): Under LLAMA_VRAM_DYNAMIC=1, -ub 2048 PP scratch aliases inside d.buf and DSpark n_ubatch is capped to 256;
-        # reclaim ~0.9 GiB of measured idle decode VRAM into resident MoE experts while keeping boot_free_vram >= 2550 MiB (> 2400 MiB floor).
-        OVERHEAD_MIB=8600
-        if (( CTX <= 32768 )); then OVERHEAD_MIB=8100; fi
+        # i407 + i445.1 + i453.1: Keep >=3200 MiB free VRAM for desktop/GDM + amdgpu command submission safety.
+        OVERHEAD_MIB=9600
+        if (( CTX <= 32768 )); then OVERHEAD_MIB=9000; fi
         if [[ -n "${DSPARK_PATH:-}" ]]; then
             OVERHEAD_MIB=$((OVERHEAD_MIB + ${LLAMA_DSPARK_MOE_CACHE_MIB:-1200} + 1600))
         fi
