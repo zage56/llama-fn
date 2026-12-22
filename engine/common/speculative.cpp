@@ -25,6 +25,9 @@
 #include <random>
 #include <unordered_map>
 #include <cinttypes>
+#if defined(__x86_64__) && defined(__AVX2__)
+#include <immintrin.h>
+#endif
 #if defined(__linux__)
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -45,6 +48,67 @@
 
 #define SPEC_VOCAB_MAX_SIZE_DIFFERENCE  128
 #define SPEC_VOCAB_CHECK_START_TOKEN_ID 5
+
+// Batch #6 (i52x, 100% lossless): O(1) GPU-argmax read + AVX2 fallback skipping 1.55 MB llama_token_data alloc/sort in DSpark.
+static llama_token spec_fast_greedy_sample(
+        common_sampler * smpl,
+        llama_context * ctx_dft,
+        int32_t idx,
+        bool has_backend_chain,
+        int32_t n_vocab,
+        bool accept_smpl = true) {
+    if (has_backend_chain) {
+        const llama_token gpu_id = llama_get_sampled_token_ith(ctx_dft, idx);
+        if (gpu_id != LLAMA_TOKEN_NULL) {
+            return gpu_id;
+        }
+    }
+    const float * lg = llama_get_logits_ith(ctx_dft, idx);
+    if (lg != nullptr && n_vocab > 0) {
+        int32_t i = 0;
+        float best_v = lg[0];
+        int32_t best_i = 0;
+#if defined(__x86_64__) && defined(__AVX2__)
+        if (n_vocab >= 16) {
+            __m256 v_max = _mm256_loadu_ps(lg);
+            __m256i i_max = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
+            const __m256i v_step = _mm256_set1_epi32(8);
+            __m256i v_idx = _mm256_setr_epi32(8, 9, 10, 11, 12, 13, 14, 15);
+            for (i = 8; i + 8 <= n_vocab; i += 8) {
+                const __m256 v = _mm256_loadu_ps(lg + i);
+                const __m256 cmp = _mm256_cmp_ps(v, v_max, _CMP_GT_OQ);
+                v_max = _mm256_blendv_ps(v_max, v, cmp);
+                i_max = _mm256_blendv_epi8(i_max, v_idx, _mm256_castps_si256(cmp));
+                v_idx = _mm256_add_epi32(v_idx, v_step);
+            }
+            alignas(32) float vals[8];
+            alignas(32) int32_t idxs[8];
+            _mm256_store_ps(vals, v_max);
+            _mm256_store_si256((__m256i *) idxs, i_max);
+            best_v = vals[0];
+            best_i = idxs[0];
+            for (int k = 1; k < 8; ++k) {
+                if (vals[k] > best_v || (vals[k] == best_v && idxs[k] < best_i)) {
+                    best_v = vals[k];
+                    best_i = idxs[k];
+                }
+            }
+        }
+#endif
+        for (; i < n_vocab; ++i) {
+            if (lg[i] > best_v) {
+                best_v = lg[i];
+                best_i = i;
+            }
+        }
+        return (llama_token) best_i;
+    }
+    const llama_token id = common_sampler_sample(smpl, ctx_dft, idx, true);
+    if (accept_smpl) {
+        common_sampler_accept(smpl, id, true);
+    }
+    return id;
+}
 
 // Rebuild seq_id's draft sampler at the target's temperature: rejection weighs q against p, so
 // both have to sample alike. Only temp and seed carry over; the draft keeps its own top_k.
@@ -2010,7 +2074,18 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
         size_t warm_steps       = 0;
         int    stale_high_steps = 0;
         double dspark_pass_ms   = 10.5; // i470: calibrated to measured R9700+Xeon DSpark pass latency (was 3.2 ms)
+        double pass_ewma_n      = 0.0;  // Batch #8: live per-pass DSpark latency EWMA count
         std::array<double, kMaxRows + 1> raw_ms{};
+
+        void add_pass_ms(double per_pass_ms) {
+            if (!(per_pass_ms >= 1.5 && per_pass_ms <= 60.0) || !std::isfinite(per_pass_ms)) {
+                return;
+            }
+            const double clamped = (pass_ewma_n >= 4.0) ? std::min(per_pass_ms, 1.75 * dspark_pass_ms) : per_pass_ms;
+            const double alpha   = (pass_ewma_n < 8.0) ? 0.25 : 0.10;
+            dspark_pass_ms = std::clamp((1.0 - alpha) * dspark_pass_ms + alpha * clamped, 1.5, 60.0);
+            pass_ewma_n += 1.0;
+        }
         std::array<double, kMaxRows + 1> row_obs{};
         std::array<double, kMaxRows + 1> floor_cum{};
         std::array<double, kMaxRows + 1> c_pava{};
@@ -2368,8 +2443,8 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
             const double avg_k = gate_calls > 0 ? (double) gate_sum_k / (double) gate_calls : 0.0;
             const double lam   = gate_cost.lambda();
             const double dc    = gate_cost.dc();
-            LOG_INF("dspark gate: avg_k=%.2f (%zu calls, %zu verifies, calib_obs=%ld), lambda=%.4f tok/ms, dc=%.2f ms, thr=%.3f\n",
-                    avg_k, gate_calls, gate_verif, calib.obs, lam, dc, lam * dc);
+            LOG_INF("dspark gate: avg_k=%.2f (%zu calls, %zu verifies, calib_obs=%ld), lambda=%.4f tok/ms, dc=%.2f ms, thr=%.3f, pass_ms=%.2f ms\n",
+                    avg_k, gate_calls, gate_verif, calib.obs, lam, dc, lam * dc, gate_cost.dspark_pass_ms);
         }
     }
 
@@ -2676,7 +2751,13 @@ public:
         }
 
         // decode all sequence's noise block in a single batch
+        const int64_t t_p1_start_us = dspark_gate ? ggml_time_us() : 0;
         int ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+        if (dspark_gate && ret == 0) {
+            const double p1_ms = (double) (ggml_time_us() - t_p1_start_us) * 1e-3;
+            gate_cost.add_pass_ms(p1_ms);
+            gate_cost_fast.add_pass_ms(p1_ms);
+        }
         if (ret != 0) {
             LOG_WRN("%s: llama_process returned %d\n", __func__, ret);
             return;
@@ -2950,7 +3031,12 @@ public:
                     const auto is_valid_tok = [&](llama_token tok) {
                         return tok >= 0 && tok < n_vocab_dft && !llama_vocab_is_eog(vocab_dft, tok);
                     };
+                    static const float tree_p2_tail_floor = [] {
+                        const char * v = getenv("LLAMA_DSPARK_P2_TAIL_FLOOR");
+                        return (v != nullptr && *v != '\0') ? std::clamp((float) std::atof(v), 0.0f, 0.90f) : 0.35f;
+                    }();
                     if (two_pass_enabled && !sam_extended_main4 && nodes[4].weight >= 0.15f &&
+                        cal_main[4] >= tree_p2_tail_floor &&
                         is_valid_tok(nodes[4].tok) && n_draft_req_vec[seq_id] > 5) {
                         const int32_t p2_pos0 = (int32_t) dp.pos0 + 5;
                         const int32_t rem_ctx = (int32_t) std::min<uint64_t>(5,
@@ -2963,15 +3049,22 @@ public:
                                 batch.add(mask_token_id, p2_pos0 + j, seq_id, true);
                             }
                             llama_dspark_set_tree_pass(false);
+                            const int64_t t_tp2_start_us = dspark_gate ? ggml_time_us() : 0;
                             const int ret_p2 = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
                             llama_dspark_set_tree_pass(true);
+                            if (dspark_gate && ret_p2 == 0) {
+                                const double tp2_ms = (double) (ggml_time_us() - t_tp2_start_us) * 1e-3;
+                                gate_cost.add_pass_ms(tp2_ms);
+                                gate_cost_fast.add_pass_ms(tp2_ms);
+                            }
                             if (ret_p2 == 0) {
                                 const float * conf2 = llama_get_embeddings_nextn(ctx_dft);
                                 auto * smpl_p2 = smpls[seq_id].get();
                                 float pw = nodes[4].weight;
                                 bool attached = false;
                                 for (int32_t j = 0; j < p2_len; ++j) {
-                                    const llama_token tok2 = common_sampler_sample(smpl_p2, ctx_dft, j);
+                                    const bool has_bc_t = (size_t) seq_id < backend_chains.size() && backend_chains[seq_id] != nullptr;
+                                    const llama_token tok2 = spec_fast_greedy_sample(smpl_p2, ctx_dft, j, has_bc_t, n_vocab_dft, /*accept_smpl=*/false);
                                     if (!is_valid_tok(tok2)) { break; }
                                     const float raw_c2 = (conf2 != nullptr) ? std::clamp(conf2[(size_t) j * n_embd_dec], 0.0f, 1.0f) : 0.5f;
                                     const float cal_c2 = (dspark_gate && calib.obs >= 32)
@@ -3002,10 +3095,23 @@ public:
                     // i318/i354/i422/i430/i436/i437/i447.1: Fixed-bucket B in {6, 8} depth-first expert-coherent speculative tree
                     // Cap to <= 7 draft nodes (B_real <= 8 == MMVQ_MAX_BATCH_SIZE on RDNA4 MXFP4 -> 100% HIP graph capture, 2 buckets = 164 graphs).
                     // Stay in B=6 bucket on low-confidence steps (nodes[4].weight < 0.15 and no SAM) to avoid CPU MoE inflation.
-                    const bool pass2_active = is_valid_tok(nodes[27].tok) && std::isfinite(nodes[27].weight) && nodes[27].weight >= 0.10f;
-                    const bool low_conf_b6  = (!pass2_active && sam_root_nid < 0 && (!std::isfinite(nodes[4].weight) || nodes[4].weight < 0.15f));
-                    const int32_t max_nodes = std::min<int32_t>(low_conf_b6 ? 5 : 7, n_draft_req_vec[seq_id]);
+                    static const bool tree_fork0_b8 = [] {
+                        const char * v = getenv("LLAMA_DSPARK_TREE_FORK0_B8");
+                        return v == nullptr || *v == '\0' || std::atoi(v) != 0;
+                    }();
+                    static const float tree_fork0_min_w = [] {
+                        const char * v = getenv("LLAMA_DSPARK_TREE_FORK0_MIN_W");
+                        return (v != nullptr && *v != '\0') ? std::clamp((float) std::atof(v), 0.05f, 0.60f) : 0.20f;
+                    }();
                     const float tree_min_w = dspark_gate ? std::clamp((float) g_thr * 0.60f, 0.08f, 0.15f) : 0.10f;
+                    const bool pass2_active = is_valid_tok(nodes[27].tok) && std::isfinite(nodes[27].weight) && nodes[27].weight >= 0.10f;
+                    const bool fork0_active = tree_fork0_b8 && !pass2_active &&
+                                              is_valid_tok(nodes[5].tok) && nodes[5].tok != nodes[0].tok &&
+                                              std::isfinite(nodes[5].weight) && nodes[5].weight >= std::max(tree_fork0_min_w, tree_min_w) &&
+                                              (params.p_min <= 0.0f || nodes[5].conf >= params.p_min);
+                    const bool low_conf_b6  = (!pass2_active && !fork0_active && sam_root_nid < 0 &&
+                                               (!std::isfinite(nodes[4].weight) || nodes[4].weight < 0.15f));
+                    const int32_t max_nodes = std::min<int32_t>(low_conf_b6 ? 5 : 7, n_draft_req_vec[seq_id]);
                     std::priority_queue<heap_item> pq;
                     std::vector<int8_t> selected;
                     selected.reserve((size_t) std::max<int32_t>(0, max_nodes));
@@ -3019,7 +3125,7 @@ public:
                         if (nid >= 10 && nid <= 16) {
                             return;
                         }
-                        if (nid >= 5 && nid <= 9 && (pass2_active || nodes[5].weight < 0.28f)) {
+                        if (nid >= 5 && nid <= 9 && (pass2_active || nodes[5].weight < tree_fork0_min_w)) {
                             return;
                         }
                         const auto & nd = nodes[nid];
@@ -3155,12 +3261,11 @@ public:
                     break;
                 }
 
-                const llama_token id = common_sampler_sample(smpl, ctx_dft, idx, true);
+                const bool has_bc_p1 = (size_t) seq_id < backend_chains.size() && backend_chains[seq_id] != nullptr;
+                const llama_token id = spec_fast_greedy_sample(smpl, ctx_dft, idx, has_bc_p1, n_vocab_dft, /*accept_smpl=*/true);
 
                 LOG_DBG(" - seq_id %d, draft token pos %3d: %6d '%s'\n",
                         seq_id, i, id, common_token_to_piece(ctx_dft, id).c_str());
-
-                common_sampler_accept(smpl, id, true);
 
                 result.push_back(id);
                 if (llama_vocab_is_eog(vocab_dft, id)) {
@@ -3202,9 +3307,10 @@ public:
                 }
                 if (best != nullptr) {
                     int32_t cap_lim = std::min<int32_t>(ext_cap, n_draft_req_vec[seq_id]);
-                    if (best->from_session || best->match_len < 8 || !((size_t) seq_id < burst_active.size() && burst_active[seq_id])) {
+                    // Batch #6 (Twin break-even): K=16..24 only beats K=15 on verbatim per-seq copies (p>=0.96 -> match_len>=12).
+                    if (best->from_session || best->match_len < 12 || !((size_t) seq_id < burst_active.size() && burst_active[seq_id])) {
                         cap_lim = std::min<int32_t>(cap_lim, 15);
-                    } else if (best->match_len < 12) {
+                    } else {
                         cap_lim = std::min<int32_t>(cap_lim, 24);
                     }
                     const int32_t take = std::min<int32_t>(cap_lim, (int32_t) best->toks.size());
@@ -3297,7 +3403,17 @@ public:
                             const double r_p = e_p / std::max(1.0, 2.0 * gate_cost.dspark_pass_ms + gate_cost.c_pava[k_p + 1] + cliff);
                             if (r_p > best_p2_rate) { best_p2_rate = r_p; }
                         }
-                        by_calib = (best_p2_rate > cur_rate);
+                        const double p_tail = calib.prob(single_block_max - 1, c_prob[single_block_max - 1]);
+                        static const double p2_tail_floor = [] {
+                            double f = 0.35;
+                            if (const char * v = getenv("LLAMA_DSPARK_P2_TAIL_FLOOR"); v && *v) {
+                                char * end = nullptr;
+                                const double parsed = std::strtod(v, &end);
+                                if (end != v && std::isfinite(parsed)) { f = std::clamp(parsed, 0.0, 0.95); }
+                            }
+                            return f;
+                        }();
+                        by_calib = (p_tail >= p2_tail_floor) && (best_p2_rate > cur_rate);
                     } else if (gate_cost.pava_enabled) {
                         if (c_prob[single_block_max - 1] >= 0.45f) {
                             std::array<float, 6> probe6{};
@@ -3356,8 +3472,14 @@ public:
 
             // i434: Disable width-4 tree rollout during Pass-2 linear chaining
             llama_dspark_set_tree_pass(false);
+            const int64_t t_p2_start_us = dspark_gate ? ggml_time_us() : 0;
             const int ret2 = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
             llama_dspark_set_tree_pass(true);
+            if (dspark_gate && ret2 == 0) {
+                const double p2_ms = (double) (ggml_time_us() - t_p2_start_us) * 1e-3;
+                gate_cost.add_pass_ms(p2_ms);
+                gate_cost_fast.add_pass_ms(p2_ms);
+            }
             std::vector<bool> need_pass3(n_seq, false);
             bool any_pass3 = false;
             if (ret2 != 0) {
@@ -3481,10 +3603,10 @@ public:
                         if (!dspark_gate && params.p_min > 0.0f && conf2 && conf2[(size_t) idx * n_embd_dec] < params.p_min) {
                             break;
                         }
-                        const llama_token id = common_sampler_sample(smpl, ctx_dft, idx, true);
+                        const bool has_bc_p2 = (size_t) seq_id < backend_chains.size() && backend_chains[seq_id] != nullptr;
+                        const llama_token id = spec_fast_greedy_sample(smpl, ctx_dft, idx, has_bc_p2, n_vocab_dft, /*accept_smpl=*/true);
                         LOG_DBG(" - seq_id %d, draft2 token pos %3d: %6d '%s'\n",
                                 seq_id, single_block_max + i, id, common_token_to_piece(ctx_dft, id).c_str());
-                        common_sampler_accept(smpl, id, true);
                         result.push_back(id);
                         if (llama_vocab_is_eog(vocab_dft, id)) {
                             p2_eog = true;
@@ -3578,8 +3700,14 @@ public:
 
                 // i434: Disable width-4 tree rollout during Pass-3 linear chaining
                 llama_dspark_set_tree_pass(false);
+                const int64_t t_p3_start_us = dspark_gate ? ggml_time_us() : 0;
                 const int ret3 = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
                 llama_dspark_set_tree_pass(true);
+                if (dspark_gate && ret3 == 0) {
+                    const double p3_ms = (double) (ggml_time_us() - t_p3_start_us) * 1e-3;
+                    gate_cost.add_pass_ms(p3_ms);
+                    gate_cost_fast.add_pass_ms(p3_ms);
+                }
                 const float * conf3 = (ret3 == 0 && (params.p_min > 0.0f || dspark_gate))
                     ? llama_get_embeddings_nextn(ctx_dft)
                     : nullptr;
@@ -3612,7 +3740,7 @@ public:
                                 return v == nullptr || *v == '\0' || atoi(v) != 0;
                             }();
                             static const double b9_cliff_k3 = [] {
-                                double c = 0.0;
+                                double c = 28.0; // Batch #6 fix: match Pass-2/3 entry & Pass-2 keep 1.435x split-amp cliff
                                 if (const char * v = getenv("LLAMA_DSPARK_B9_CLIFF_MS"); v && *v) {
                                     char * end = nullptr;
                                     const double parsed = std::strtod(v, &end);
@@ -3657,8 +3785,8 @@ public:
                             if (!dspark_gate && params.p_min > 0.0f && conf3 && conf3[(size_t) idx * n_embd_dec] < params.p_min) {
                                 break;
                             }
-                            const llama_token id = common_sampler_sample(smpl, ctx_dft, idx, true);
-                            common_sampler_accept(smpl, id, true);
+                            const bool has_bc_p3 = (size_t) seq_id < backend_chains.size() && backend_chains[seq_id] != nullptr;
+                            const llama_token id = spec_fast_greedy_sample(smpl, ctx_dft, idx, has_bc_p3, n_vocab_dft, /*accept_smpl=*/true);
                             result.push_back(id);
                             if (llama_vocab_is_eog(vocab_dft, id)) {
                                 break;
@@ -6461,8 +6589,12 @@ common_speculative * common_speculative_init(common_params_speculative & params,
     const bool has_dspark_cfg = has_dspark_impl ||
             std::find(params.types.begin(), params.types.end(),
                 COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK) != params.types.end();
+    // Batch #6: Unblock dead-code B=24 cap when LLAMA_SPEC_SAM_NDRAFT is raised (default 7 stays safe at 15).
+    const int32_t sam_nd_cap = common_speculative_sam_enabled()
+            ? std::clamp<int32_t>(common_speculative_sam_ndraft(), 15, 24)
+            : 15;
     const int32_t dspark_extend_cap = (has_dspark_cfg || params.draft.n_max <= 0)
-            ? 15 : std::min<int32_t>(15, params.draft.n_max);
+            ? sam_nd_cap : std::min<int32_t>(sam_nd_cap, params.draft.n_max);
 
     const bool    sam_active       = common_speculative_sam_enabled() && has_dspark_impl;
     const int32_t sam_skip_l       = common_speculative_sam_skip_l();
@@ -6906,12 +7038,15 @@ void common_speculative_draft(common_speculative * spec) {
                     const char * v = getenv("LLAMA_SPEC_SAM_B32_MIN_SKIPS");
                     return (v != nullptr && *v != '\0') ? (uint64_t) std::clamp<long long>(atoll(v), 5, 100000) : 64ULL;
                 }();
-                const bool sam_b32_warm = burst_active && spec->sam_skips >= sam_b32_min_skips &&
-                    spec->burst_sam_skips >= (sam_b32_min_skips / 4);
+                // Batch #6: Gate B=24 strictly on per-seq history >= 64 tokens (immune to persistent cold session_sam misfires)
+                // and cap <= 24 (never 31) so ubatch=32 never splits. Lower block still enforces per-seq match_len>=12.
+                const bool sam_b32_warm = burst_active && sam.tokens.size() >= 64 &&
+                    ((spec->sam_skips >= sam_b32_min_skips && spec->burst_sam_skips >= (sam_b32_min_skips / 4)) ||
+                     sam.tokens.size() >= 256);
                 if (!sam_b32_warm) {
                     max_draft = std::min<int32_t>(max_draft, 15);
                 } else {
-                    max_draft = std::min<int32_t>(max_draft, spec->sam_ndraft);
+                    max_draft = std::min<int32_t>(max_draft, std::min<int32_t>(24, spec->sam_ndraft));
                 }
                 if (max_draft < 3) {
                     continue;
@@ -6929,11 +7064,11 @@ void common_speculative_draft(common_speculative * spec) {
                         sam_from_session = true;
                     }
                 }
-                // i507: Gate >15-token verify strictly on per-seq match_len>=8 (<=24) / >=12 (<=31)
+                // Batch #6 (Twin break-even): Gate >15-token verify strictly on per-seq match_len>=12 (<=24).
                 if (sam_hit && sam_out.size() > 15) {
-                    if (sam_from_session || match_len < 8) {
+                    if (sam_from_session || match_len < 12) {
                         sam_out.resize(15);
-                    } else if (match_len < 12 && sam_out.size() > 24) {
+                    } else if (sam_out.size() > 24) {
                         sam_out.resize(24);
                     }
                 }

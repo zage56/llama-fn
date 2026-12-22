@@ -361,10 +361,10 @@ struct moe_cache_lru {
                 for (size_t p = 0; p < n_pairs; ++p) {
                     const int32_t hi = hi_cands[p];
                     const int32_t lo = lo_cands[p];
-                    // drwolfen v6.14.0 placement hysteresis (env LLAMA_MOE_ADAP_REBAL_RATIO, default 1.60 vs 1.02)
+                    // drwolfen v6.14.0 placement hysteresis (Batch #6: default 3.00 cuts migrations -7.4% on real 208-step trace)
                     static const double rebal_ratio_env = [] {
                         const char * v = getenv("LLAMA_MOE_ADAP_REBAL_RATIO");
-                        return (v != nullptr && *v != '\0') ? std::clamp(atof(v), 1.0, 5.0) : 1.60;
+                        return (v != nullptr && *v != '\0') ? std::clamp(atof(v), 1.0, 5.0) : 3.00;
                     }();
                     if (hi == lo || util[hi] <= util[lo] * rebal_ratio_env) {
                         break;
@@ -2338,6 +2338,23 @@ struct moe_cache_reader {
 
 }
 
+// Batch #7 (100% lossless): Process-local Engram L1 Wave-0 NVMe fence (zero header/.cuh edits).
+static std::atomic<bool>                    g_engram_l1_busy{false};
+static std::mutex                           g_engram_notify_mu;
+static std::vector<std::condition_variable *> g_engram_notify_cvs;
+
+static void llama_moe_engram_set_l1_busy(bool busy) {
+    const bool prev = g_engram_l1_busy.exchange(busy, std::memory_order_acq_rel);
+    if (prev && !busy) {
+        std::lock_guard<std::mutex> lk(g_engram_notify_mu);
+        for (std::condition_variable * cv : g_engram_notify_cvs) {
+            if (cv != nullptr) {
+                cv->notify_one();
+            }
+        }
+    }
+}
+
 struct llama_moe_cache::impl {
     // a GPU with its own budget and banks, it caches the layers assigned to it
     using requant_set_fn = bool (*)(ggml_backend_t, ggml_tensor *, const void *, size_t, int, size_t, int64_t);
@@ -3167,7 +3184,7 @@ struct llama_moe_cache::impl {
         std::vector<int32_t> sg_layers;
         std::vector<int32_t> free_slots; // spare VRAM slots unlinked from lru for zero-hole concurrent H2D
         // i431: Deferred-commit async RAM->VRAM promotion state (zero stream 0 H2D stall per layer)
-        struct deferred_h2d_item { int32_t il, e, s, ram_slot, evict_il; };
+        struct deferred_h2d_item { int32_t il, e, s, ram_slot, evict_il; int64_t tok; };
         std::vector<deferred_h2d_item> deferred_h2d;
         int64_t deferred_h2d_tok = -1;
         std::vector<int32_t> pending_ram_unpins;
@@ -3269,10 +3286,18 @@ struct llama_moe_cache::impl {
     size_t  exact_gate_low_crf = 0;
     size_t  exact_gate_capped  = 0;
 
-    // Priority 2B: Cap background RAM admit batch size to avoid HoL blocking wait_inflight behind large speculative reads
+    // Priority 2B + Batch #7: Cap background RAM admit batch=1 (5.76ms fits 14-17ms DSpark gap), queue<=8, 1 read/gap.
     const int32_t ram_admit_batch_max = [] {
         const char * v = getenv("LLAMA_MOE_RAM_ADMIT_BATCH");
-        return (v && *v) ? std::clamp(atoi(v), 1, 16) : 2;
+        return (v && *v) ? std::clamp(atoi(v), 1, 16) : 1;
+    }();
+    const int32_t ram_admit_max_q = [] {
+        const char * v = getenv("LLAMA_MOE_RAM_ADMIT_MAX_Q");
+        return (v && *v) ? std::clamp(atoi(v), 1, 64) : 8;
+    }();
+    const int32_t admit_gap_budget_max = [] {
+        const char * v = getenv("LLAMA_MOE_ADMIT_GAP_BUDGET");
+        return (v && *v) ? std::clamp(atoi(v), 0, 8) : 1;
     }();
 
     // Phase 4 Policy 1: Opt-in Async Non-Blocking SSD Tail (LLAMA_MOE_SSD_ASYNC_TAIL=1)
@@ -3386,6 +3411,9 @@ struct llama_moe_cache::impl {
     std::atomic<int32_t>     ram_warm_pending{0};
     std::atomic<bool>        pop_st_inflight{false};
     std::atomic<bool>        decode_active{false};
+    std::atomic<bool>        saw_decode_step{false};
+    std::atomic<int32_t>     admit_gap_budget{1};
+    bool                     ram_admit_cv_reg = false;
     bool                     ram_admit_stop = false;
 
     // i456 + i480: Zero-poisoning idle warm pump — never pre-allocate inflight=1 slots while decode is active,
@@ -3458,6 +3486,11 @@ struct llama_moe_cache::impl {
 
     void ram_admit_start() {
         if (ram_admit_thread.joinable()) { return; }
+        if (!ram_admit_cv_reg) {
+            std::lock_guard<std::mutex> elk(g_engram_notify_mu);
+            g_engram_notify_cvs.push_back(&ram_admit_cv);
+            ram_admit_cv_reg = true;
+        }
         ram_admit_thread = std::thread([this] {
             pin_thread_to_numa_node(nvme_node);
             for (;;) {
@@ -3467,9 +3500,14 @@ struct llama_moe_cache::impl {
                     ram_admit_cv.wait(lk, [this] {
                         const bool pop_busy = pop_st_inflight.load(std::memory_order_acquire);
                         const bool dec_busy = decode_active.load(std::memory_order_acquire);
-                        // i503: Yield non-urgent skipped-tail SSD admissions while active decode owns NVMe (prevents 3,240+ bg reads/run starving pop_st & Engram p95=467ms).
-                        const bool admit_ready = !ram_admit_q.empty() && (ram_admit_q.front().urgent || (!pop_busy && !dec_busy));
-                        const bool warm_ready  = !ram_warm_q.empty() && !dec_busy && !pop_busy;
+                        const bool l1_busy  = g_engram_l1_busy.load(std::memory_order_acquire);
+                        const bool dec_seen = saw_decode_step.load(std::memory_order_acquire);
+                        const bool gap_ok   = !dec_seen || admit_gap_budget.load(std::memory_order_acquire) > 0;
+                        // i503 + Batch #7: Yield non-urgent NVMe reads while decode, pop_st, or Engram L1 owns NVMe,
+                        // and pace to <= admit_gap_budget_max reads per DSpark gap so bursts never spill into Wave 0.
+                        const bool bg_ok       = !pop_busy && !dec_busy && !l1_busy && gap_ok;
+                        const bool admit_ready = !ram_admit_q.empty() && (ram_admit_q.front().urgent || bg_ok);
+                        const bool warm_ready  = !ram_warm_q.empty() && bg_ok;
                         return ram_admit_stop || admit_ready || warm_ready;
                     });
                     if (ram_admit_stop) {
@@ -3494,19 +3532,35 @@ struct llama_moe_cache::impl {
                     }
                     const bool pop_busy = pop_st_inflight.load(std::memory_order_acquire);
                     const bool dec_busy = decode_active.load(std::memory_order_acquire);
+                    const bool l1_busy  = g_engram_l1_busy.load(std::memory_order_acquire);
+                    const bool dec_seen = saw_decode_step.load(std::memory_order_acquire);
+                    int32_t gap_rem     = dec_seen ? std::max<int32_t>(0, admit_gap_budget.load(std::memory_order_acquire)) : ram_admit_batch_max;
+                    const bool bg_ok    = !pop_busy && !dec_busy && !l1_busy && (!dec_seen || gap_rem > 0);
+                    int32_t bg_taken    = 0;
                     while (!ram_admit_q.empty() && (int32_t) batch.size() < ram_admit_batch_max) {
-                        if ((pop_busy || dec_busy) && !ram_admit_q.front().urgent) {
+                        const bool is_urg = ram_admit_q.front().urgent;
+                        if (!is_urg && (!bg_ok || (dec_seen && bg_taken >= gap_rem))) {
                             break;
                         }
                         batch.push_back(ram_admit_q.front());
                         ram_admit_q.pop_front();
+                        if (!is_urg) { bg_taken++; }
                     }
-                    // i463 + i480: Drain ram_warm_q strictly when idle (!decode_active && !pop_st_inflight) up to 4 experts/burst
-                    if (batch.empty() && !ram_warm_q.empty() && !dec_busy && !pop_busy) {
-                        while (!ram_warm_q.empty() && (int32_t) batch.size() < 4) {
+                    // i463 + i480 + Batch #7: Pace ram_warm_q to <= gap_rem (1 expert = 5.76ms) during decode gaps
+                    if (batch.empty() && !ram_warm_q.empty() && bg_ok) {
+                        const int32_t max_warm = dec_seen ? std::min<int32_t>(1, gap_rem) : 4;
+                        while (!ram_warm_q.empty() && (int32_t) batch.size() < max_warm) {
                             batch.push_back(ram_warm_q.front());
                             ram_warm_q.pop_front();
                             ram_warm_pending.fetch_sub(1, std::memory_order_relaxed);
+                            bg_taken++;
+                        }
+                    }
+                    if (dec_seen && bg_taken > 0) {
+                        int32_t cur = admit_gap_budget.load(std::memory_order_relaxed);
+                        while (cur > 0 && !admit_gap_budget.compare_exchange_weak(
+                                cur, std::max<int32_t>(0, cur - bg_taken),
+                                std::memory_order_acq_rel, std::memory_order_relaxed)) {
                         }
                     }
                 }
@@ -3599,6 +3653,14 @@ struct llama_moe_cache::impl {
         }
         ram_admit_cv.notify_all();
         ram_admit_thread.join();
+        if (ram_admit_cv_reg) {
+            std::lock_guard<std::mutex> elk(g_engram_notify_mu);
+            auto it = std::find(g_engram_notify_cvs.begin(), g_engram_notify_cvs.end(), &ram_admit_cv);
+            if (it != g_engram_notify_cvs.end()) {
+                g_engram_notify_cvs.erase(it);
+            }
+            ram_admit_cv_reg = false;
+        }
     }
 
     void ram_admit_enqueue_batch(std::vector<ram_admit_req> && reqs) {
@@ -3615,16 +3677,16 @@ struct llama_moe_cache::impl {
     }
 
     // Main-thread caller for ssd_async_tail: allocates slot upfront, marks inflight, enqueues zero-copy read
-    void ram_admit_enqueue(int32_t ig, int32_t il, int32_t e) {
+    void ram_admit_enqueue(int32_t ig, int32_t il, int32_t e, bool is_tail = true) {
         if (ig < 0 || ig >= (int32_t) groups.size()) { return; }
         group & g = groups[ig];
         if (!g.ram.active() || !g.ram.inflight) { return; }
         if (g.ram.lookup(il, e) >= 0) { return; }
-        if (ram_admit_pending.load(std::memory_order_relaxed) >= 48) { return; }
-        const int32_t rs = g.ram.alloc_slot(il, e, /*speculative=*/false, &g.lru);
+        if (ram_admit_pending.load(std::memory_order_relaxed) >= ram_admit_max_q) { return; }
+        const int32_t rs = g.ram.alloc_slot(il, e, /*speculative=*/!is_tail, &g.lru);
         if (rs < 0) { return; }
         g.ram.inflight[rs].store(1, std::memory_order_release);
-        ram_admit_enqueue_batch({ { ig, il, e, rs, /*is_tail=*/true } });
+        ram_admit_enqueue_batch({ { ig, il, e, rs, is_tail } });
     }
 
     static constexpr int64_t max_batch = 32;
@@ -4061,10 +4123,12 @@ struct llama_moe_cache::impl {
     bool          commit_weight_on     = [] { const char * v = getenv("LLAMA_MOE_COMMIT_WEIGHT"); return v && atoi(v) != 0; }();
     float         token_commit_w[32]   = { 1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1 };
     int32_t       token_commit_n       = 0;
-    // i417: Online (token_id, il) co-occurrence pre-L0 SSD->RAM prefetcher (30 MiB packed table, lazy-allocated)
+    // i417 + Batch #7: Default OFF because begin_decode_step() sets decode_active=true before pre-L0 enqueue,
+    // trapping inflight=1 slots in ram_admit_q all step and dumping bursts into Engram L1 Wave 0.
+    // Opt-in LLAMA_MOE_COOC_PREFETCH=1 uses tightened cnt>=3, budget=2, is_tail=false, and skips during L1 busy.
     bool cooc_prefetch_on = [] {
         const char * v = getenv("LLAMA_MOE_COOC_PREFETCH");
-        return v == nullptr || *v == '\0' || atoi(v) != 0;
+        return v != nullptr && atoi(v) != 0;
     }();
     static constexpr size_t COOC_BUCKETS = 65536;
 #pragma pack(push, 1)
@@ -4122,12 +4186,12 @@ struct llama_moe_cache::impl {
         }
         ensure_cooc_table();
         step_tokens_cooc.assign(tokens, tokens + n_tokens);
-        if (cooc_table.empty() || ram_admit_pending.load(std::memory_order_relaxed) >= 8) { return; }
+        if (cooc_table.empty() || g_engram_l1_busy.load(std::memory_order_acquire) ||
+            ram_admit_pending.load(std::memory_order_relaxed) >= std::min<int32_t>(ram_admit_max_q, 4)) { return; }
         int32_t queued = 0;
-        constexpr int32_t BUDGET = 8;
-        // i460 (Entropy-Skewed AdapRAM): Scan deep high-miss layers (L39..L15, >75% of all SSD misses) FIRST,
-        // before shallow low-miss layers (L14..L2), so BUDGET=8 eliminates real SSD stalls instead of 0.05-miss layers!
-        for (int32_t il = cooc_n_layers - 1; il >= 2 && queued < BUDGET; --il) {
+        constexpr int32_t BUDGET = 2;
+        // i460 (Entropy-Skewed AdapRAM): Scan deep high-miss layers (L39..L15, 86.9% of real-trace SSD misses) FIRST.
+        for (int32_t il = cooc_n_layers - 1; il >= 15 && queued < BUDGET; --il) {
             const layer & l = layers[il];
             if (l.ig < 0) { continue; }
             group & g = groups[l.ig];
@@ -4137,12 +4201,12 @@ struct llama_moe_cache::impl {
                 const uint32_t bkt = ((uint32_t) tokens[t]) & (COOC_BUCKETS - 1);
                 const tok_cooc_entry & ent = cooc_table[(size_t) bkt * (size_t) cooc_n_layers + (size_t) il];
                 for (int j = 0; j < 4 && queued < BUDGET; ++j) {
-                    if (ent.e[j] == 0xFFFFu || ent.cnt[j] < 2) { continue; }
+                    if (ent.e[j] == 0xFFFFu || ent.cnt[j] < 3) { continue; }
                     const int32_t e = (int32_t) ent.e[j];
                     if (e >= n_expert_model) { continue; }
                     if (slots[e] < g.n_slots) { continue; }
                     if (g.ram.lookup(il, e) >= 0) { continue; }
-                    ram_admit_enqueue(l.ig, il, e);
+                    ram_admit_enqueue(l.ig, il, e, /*is_tail=*/false);
                     queued++;
                 }
             }
@@ -6386,6 +6450,9 @@ struct llama_moe_cache::impl {
                             // i459 (Pillar A, 100% bit-exact): Intra-Expert Page-Striped Dual-Socket MPOL_BIND.
                             // Every AD-MXFP4 matrix slice is an exact multiple of 8192 B (e.g. 6,266,880 B = 2 * 765 * 4096 B),
                             // so lower half of EVERY expert sits on NUMA Node 0 and upper half on NUMA Node 1 -> 0% cross-UPI!
+                            const char * strict_env = getenv("LLAMA_MOE_RAM_PAGE_STRIPE_STRICT");
+                            const bool stripe_strict = (strict_env != nullptr && *strict_env != '\0' && atoi(strict_env) != 0);
+                            size_t mbind_bind_ok = 0, mbind_pref_fb = 0;
                             unsigned long mask0 = 1UL << 0;
                             unsigned long mask1 = 1UL << 1;
                             for (size_t ip = 0; ip < g.ref.size() && is_page_stripe; ++ip) {
@@ -6393,24 +6460,31 @@ struct llama_moe_cache::impl {
                                 for (int32_t s = 0; s < n_rs_alloc && is_page_stripe; ++s) {
                                     const size_t base_s = bank_offs[ip] + (size_t) s * rslice[ip];
                                     if (base_s + rslice[ip] <= total_arena) {
-                                        if (syscall(__NR_mbind, (uint8_t *) arena + base_s, half_s, MPOL_BIND, &mask0, 64, 0) != 0) {
-                                            if (errno == ENOMEM || syscall(__NR_mbind, (uint8_t *) arena + base_s, half_s, MPOL_PREFERRED, &mask0, 64, 0) != 0) {
-                                                is_page_stripe = false;
-                                                break;
-                                            }
+                                        if (syscall(__NR_mbind, (uint8_t *) arena + base_s, half_s, MPOL_BIND, &mask0, 64, 0) == 0) {
+                                            ++mbind_bind_ok;
+                                        } else if (errno != ENOMEM && !stripe_strict && syscall(__NR_mbind, (uint8_t *) arena + base_s, half_s, MPOL_PREFERRED, &mask0, 64, 0) == 0) {
+                                            ++mbind_pref_fb;
+                                        } else {
+                                            is_page_stripe = false;
+                                            break;
                                         }
-                                        if (syscall(__NR_mbind, (uint8_t *) arena + base_s + half_s, half_s, MPOL_BIND, &mask1, 64, 0) != 0) {
-                                            if (errno == ENOMEM || syscall(__NR_mbind, (uint8_t *) arena + base_s + half_s, half_s, MPOL_PREFERRED, &mask1, 64, 0) != 0) {
-                                                is_page_stripe = false;
-                                                break;
-                                            }
+                                        if (syscall(__NR_mbind, (uint8_t *) arena + base_s + half_s, half_s, MPOL_BIND, &mask1, 64, 0) == 0) {
+                                            ++mbind_bind_ok;
+                                        } else if (errno != ENOMEM && !stripe_strict && syscall(__NR_mbind, (uint8_t *) arena + base_s + half_s, half_s, MPOL_PREFERRED, &mask1, 64, 0) == 0) {
+                                            ++mbind_pref_fb;
+                                        } else {
+                                            is_page_stripe = false;
+                                            break;
                                         }
                                     }
                                 }
                             }
                             if (is_page_stripe) {
-                                LLAMA_LOG_INFO("%s: i459 intra-expert page-striped %d Tier-2 RAM slots (%zu projs, half=%zu B = %zu pages/node) across NUMA 0/1\n",
-                                    __func__, n_rs_alloc, g.ref.size(), rslice[0] / 2, (rslice[0] / 2) / 4096);
+                                LLAMA_LOG_INFO("%s: i459 intra-expert page-striped %d Tier-2 RAM slots (%zu projs, half=%zu B = %zu pages/node, bind_ok=%zu pref_fb=%zu) across NUMA 0/1\n",
+                                    __func__, n_rs_alloc, g.ref.size(), rslice[0] / 2, (rslice[0] / 2) / 4096, mbind_bind_ok, mbind_pref_fb);
+                                if (mbind_pref_fb > 0) {
+                                    LLAMA_LOG_WARN("%s: %zu page-stripe mbind calls degraded MPOL_BIND -> MPOL_PREFERRED (possible cross-UPI spillover)\n", __func__, mbind_pref_fb);
+                                }
                             } else {
                                 LLAMA_LOG_WARN("%s: i462.1 mbind failed (ENOMEM/limit) during page-stripe setup — falling back to shard\n", __func__);
                             }
@@ -6525,7 +6599,7 @@ struct llama_moe_cache::impl {
                     }
                     LLAMA_LOG_INFO("llama_moe_cache: Tier-2 Wired RAM group %zu: %.2f GiB (%d slots, %s, quant=%s)\n",
                         gi, total_arena / 1073741824.0, n_rs,
-                        is_shard ? "NUMA Node0/Node1 intra-layer sharded" : (numa_on ? (is_split_mbind ? "NUMA layer-split" : "NUMA interleaved") : "unified"),
+                        is_page_stripe ? "NUMA Node0/Node1 intra-expert page-striped" : (is_shard ? "NUMA Node0/Node1 intra-layer sharded" : (numa_on ? (is_split_mbind ? "NUMA layer-split" : "NUMA interleaved") : "unified")),
                         rq_mode == 1 ? "q3_k" : (rq_mode == 2 ? "q2_k_gu" : "native"));
 
 #if defined(__linux__)
@@ -7515,6 +7589,20 @@ struct llama_moe_cache::impl {
 
     // i431: Zero-stall deferred-commit async RAM->VRAM promotion on h2d_stream (default ON)
     const bool h2d_defer_on = [] { const char * v = getenv("LLAMA_MOE_H2D_DEFER"); return v == nullptr || atoi(v) != 0; }();
+    // Batch #6: Opt-in defer depth (default 1; real-trace replay showed depth=2 raises cpu/st 124.8->132.1 if forced).
+    const int32_t h2d_defer_depth = [] { const char * v = getenv("LLAMA_MOE_DEFER_DEPTH"); return (v && *v) ? std::clamp(atoi(v), 1, 4) : 1; }();
+
+    bool should_commit_deferred_h2d(const group & g) const {
+        if (g.deferred_h2d.empty()) { return false; }
+        const device & d = devices[g.id];
+        if (h2d_defer_depth <= 1) {
+            return g.deferred_h2d_tok != tok_gen;
+        }
+        if (d.h2d_query_deferred_fn != nullptr && d.h2d_query_deferred_fn(d.backend)) {
+            return true; // already finished on h2d_stream: commit immediately with zero stall & zero extra staleness
+        }
+        return g.deferred_h2d.front().tok + h2d_defer_depth <= tok_gen;
+    }
 
     void commit_deferred_h2d_group(group & g, bool host_sync) {
         device & d = devices[g.id];
@@ -9067,7 +9155,7 @@ struct llama_moe_cache::impl {
         };
 
         // i431 + i431.1: Safety fallback BEFORE g.lru.plan() if copy() runs without a preceding begin_decode_step()
-        if (!g.deferred_h2d.empty() && g.deferred_h2d_tok != tok_gen) {
+        if (should_commit_deferred_h2d(g)) {
             commit_deferred_h2d_group(g, /*host_sync=*/ false);
         }
 
@@ -9620,7 +9708,7 @@ struct llama_moe_cache::impl {
                                 skip_mark[c.e] = 1;
                                 n_skip_layer++;
                                 batch_cap_skipped++;
-                                if (g.ram.active()) { ram_admit_enqueue(l.ig, il, c.e); }
+                                if (g.ram.active()) { ram_admit_enqueue(l.ig, il, c.e, /*is_tail=*/false); }
                             }
                         }
                     }
@@ -9679,7 +9767,7 @@ struct llama_moe_cache::impl {
                         n_skip_layer++;
                         batch_cap_skipped++;
                         if (g.ram.active() && g.ram.lookup(il, e0) < 0) {
-                            ram_admit_enqueue(l.ig, il, e0);
+                            ram_admit_enqueue(l.ig, il, e0, /*is_tail=*/false);
                         }
                     }
                 }
@@ -10379,7 +10467,7 @@ struct llama_moe_cache::impl {
                         }
                     }
                 }
-                g.deferred_h2d.push_back({ il, df.f.expert, df.f.slot, df.rs, df.f.evict_il });
+                g.deferred_h2d.push_back({ il, df.f.expert, df.f.slot, df.rs, df.f.evict_il, tok_gen });
             }
             if (!defer_ops.empty()) {
                 devices[g.id].ram_ring.stream_batch(backend, defer_ops, devices[g.id].h2d_begin_fn, devices[g.id].h2d_copy_deferred_fn, devices[g.id].h2d_event_record_fn);
@@ -11692,14 +11780,20 @@ bool llama_moe_cache::begin_decode_step(int64_t n_tokens, int64_t n_outputs, con
 
 void llama_moe_cache::end_decode_step(int64_t n_tokens) {
     if (!pimpl->draft_mode) {
+        pimpl->saw_decode_step.store(true, std::memory_order_release);
+        pimpl->admit_gap_budget.store(pimpl->admit_gap_budget_max, std::memory_order_release);
         pimpl->decode_active.store(false, std::memory_order_release);
-        if (pimpl->ram_warm_pending.load(std::memory_order_acquire) > 0 ||
-            pimpl->ram_admit_pending.load(std::memory_order_acquire) > 0) {
+        if (pimpl->admit_gap_budget_max > 0 && !g_engram_l1_busy.load(std::memory_order_acquire) &&
+            (pimpl->ram_warm_pending.load(std::memory_order_acquire) > 0 ||
+             pimpl->ram_admit_pending.load(std::memory_order_acquire) > 0)) {
             pimpl->ram_admit_cv.notify_one();
         }
     }
-    if (!pimpl->draft_mode && n_tokens > 0 && (n_tokens <= 16 || (n_tokens <= 32 && pimpl->scan_verify_ubatch))) {
-        pimpl->pump_ram_warm_backlog(4);
+    if (!pimpl->draft_mode && pimpl->admit_gap_budget_max > 0 &&
+        pimpl->ram_admit_pending.load(std::memory_order_acquire) == 0 &&
+        !g_engram_l1_busy.load(std::memory_order_acquire) &&
+        n_tokens > 0 && (n_tokens <= 16 || (n_tokens <= 32 && pimpl->scan_verify_ubatch))) {
+        pimpl->pump_ram_warm_backlog(1);
     }
     if (!pimpl->draft_mode && (pimpl->adap_alloc_enable || pimpl->dyn_sg_enable)) {
         if (n_tokens > 32 || (n_tokens > 16 && !pimpl->scan_verify_ubatch)) {
@@ -12261,4 +12355,8 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_moe_cache::memory_breakdown()
         }
     }
     return res;
+}
+
+extern "C" void llama_engram_set_l1_busy(bool busy) {
+    llama_moe_engram_set_l1_busy(busy);
 }

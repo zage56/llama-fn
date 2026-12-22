@@ -39,6 +39,9 @@
 #include <random>
 #include <utility>
 #include <fstream>
+#if defined(__x86_64__) && defined(__AVX2__)
+#include <immintrin.h>
+#endif
 
 // fix problem with std::min and std::max
 #if defined(_WIN32)
@@ -122,6 +125,142 @@ static common_speculative_output_limits server_output_limits(const common_params
     result.total   = std::max<int32_t>(1, result.total);
     result.per_seq = std::max<int32_t>(1, result.per_seq);
     return result;
+}
+
+// Batch #6 (i52x, 100% lossless): Fast single-pass argmax & top-2 logit margin helpers (zero 1.55 MB llama_token_data alloc/sort).
+static llama_token server_fast_argmax_f32(const float * logits, int32_t n_vocab) {
+    if (logits == nullptr || n_vocab <= 0) {
+        return LLAMA_TOKEN_NULL;
+    }
+    int32_t i = 0;
+    float best_v = logits[0];
+    int32_t best_i = 0;
+#if defined(__x86_64__) && defined(__AVX2__)
+    if (n_vocab >= 16) {
+        __m256 v_max = _mm256_loadu_ps(logits);
+        __m256i i_max = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
+        const __m256i v_step = _mm256_set1_epi32(8);
+        __m256i v_idx = _mm256_setr_epi32(8, 9, 10, 11, 12, 13, 14, 15);
+        for (i = 8; i + 8 <= n_vocab; i += 8) {
+            const __m256 v = _mm256_loadu_ps(logits + i);
+            const __m256 cmp = _mm256_cmp_ps(v, v_max, _CMP_GT_OQ);
+            v_max = _mm256_blendv_ps(v_max, v, cmp);
+            i_max = _mm256_blendv_epi8(i_max, v_idx, _mm256_castps_si256(cmp));
+            v_idx = _mm256_add_epi32(v_idx, v_step);
+        }
+        alignas(32) float vals[8];
+        alignas(32) int32_t idxs[8];
+        _mm256_store_ps(vals, v_max);
+        _mm256_store_si256((__m256i *) idxs, i_max);
+        best_v = vals[0];
+        best_i = idxs[0];
+        for (int k = 1; k < 8; ++k) {
+            if (vals[k] > best_v || (vals[k] == best_v && idxs[k] < best_i)) {
+                best_v = vals[k];
+                best_i = idxs[k];
+            }
+        }
+    }
+#endif
+    for (; i < n_vocab; ++i) {
+        if (logits[i] > best_v) {
+            best_v = logits[i];
+            best_i = i;
+        }
+    }
+    return (llama_token) best_i;
+}
+
+static void server_fast_top2_f32(const float * logits, int32_t n_vocab, float & z1, llama_token & v1, float & z2, llama_token & v2) {
+    v1 = server_fast_argmax_f32(logits, n_vocab);
+    z1 = (v1 >= 0 && v1 < n_vocab) ? logits[v1] : -1e30f;
+    z2 = -1e30f;
+    v2 = (v1 == 0) ? 1 : 0;
+    int32_t i = 0;
+#if defined(__x86_64__) && defined(__AVX2__)
+    if (n_vocab >= 16 && v1 >= 0) {
+        const __m256i v_ban = _mm256_set1_epi32((int32_t) v1);
+        const __m256 v_neg = _mm256_set1_ps(-1e30f);
+        __m256 v_max = v_neg;
+        __m256i i_max = _mm256_set1_epi32(v2);
+        const __m256i v_step = _mm256_set1_epi32(8);
+        __m256i v_idx = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
+        for (i = 0; i + 8 <= n_vocab; i += 8) {
+            const __m256 v_raw = _mm256_loadu_ps(logits + i);
+            const __m256i is_ban = _mm256_cmpeq_epi32(v_idx, v_ban);
+            const __m256 v = _mm256_blendv_ps(v_raw, v_neg, _mm256_castsi256_ps(is_ban));
+            const __m256 cmp = _mm256_cmp_ps(v, v_max, _CMP_GT_OQ);
+            v_max = _mm256_blendv_ps(v_max, v, cmp);
+            i_max = _mm256_blendv_epi8(i_max, v_idx, _mm256_castps_si256(cmp));
+            v_idx = _mm256_add_epi32(v_idx, v_step);
+        }
+        alignas(32) float vals[8];
+        alignas(32) int32_t idxs[8];
+        _mm256_store_ps(vals, v_max);
+        _mm256_store_si256((__m256i *) idxs, i_max);
+        for (int k = 0; k < 8; ++k) {
+            if (vals[k] > z2 || (vals[k] == z2 && idxs[k] < v2)) {
+                z2 = vals[k];
+                v2 = (llama_token) idxs[k];
+            }
+        }
+    }
+#endif
+    for (; i < n_vocab; ++i) {
+        if (i != v1 && logits[i] > z2) {
+            z2 = logits[i];
+            v2 = (llama_token) i;
+        }
+    }
+}
+
+static bool server_fast_greedy_sample_and_accept_n(
+        common_sampler * smpl,
+        llama_context * ctx,
+        const std::vector<int32_t> & idxs,
+        int32_t off,
+        const llama_tokens & draft,
+        int32_t n_vocab,
+        std::vector<llama_token> & out) {
+    out.clear();
+    out.reserve(idxs.size());
+    auto sample_row = [&](int32_t row) -> llama_token {
+        const llama_token gpu_tok = llama_get_sampled_token_ith(ctx, row);
+        if (gpu_tok != LLAMA_TOKEN_NULL) {
+            return gpu_tok;
+        }
+        const float * lg = llama_get_logits_ith(ctx, row);
+        if (lg == nullptr || n_vocab <= 0) {
+            return LLAMA_TOKEN_NULL;
+        }
+        return server_fast_argmax_f32(lg, n_vocab);
+    };
+    for (size_t i = 0; i < draft.size(); ++i) {
+        const llama_token id = sample_row(idxs[i] - off);
+        if (id == LLAMA_TOKEN_NULL) {
+            return false;
+        }
+        common_sampler_accept(smpl, id, false);
+        out.push_back(id);
+        if (id != draft[i]) {
+            return true;
+        }
+    }
+    const llama_token bonus = sample_row(idxs[draft.size()] - off);
+    if (bonus == LLAMA_TOKEN_NULL) {
+        return false;
+    }
+    common_sampler_accept(smpl, bonus, false);
+    out.push_back(bonus);
+    return true;
+}
+
+static bool server_non_sched_timers_on() {
+    static const bool on = [] {
+        const char * v = getenv("LLAMA_NON_SCHED_TIMERS");
+        return v != nullptr && atoi(v) != 0;
+    }();
+    return on;
 }
 
 // a checkpoint restore dropped tokens the target had accepted - re-accept them rather than verify again
@@ -552,6 +691,10 @@ struct server_slot {
     // Phase 2 (i409.5-i414.6): Per-slot structural regime automaton & B3 re-verify telemetry
     SlotRegimeState regime;
     int32_t         n_b3_cuts = 0;
+    double          ns_draft_ms  = 0.0;
+    double          ns_vsmpl_ms  = 0.0;
+    double          ns_b3_ms     = 0.0;
+    double          ns_ckpt_ms   = 0.0;
 
     void reset() {
         SLT_DBG(*this, "%s", "\n");
@@ -604,6 +747,10 @@ struct server_slot {
         phase_recent_text.clear();
         regime.reset();
         n_b3_cuts = 0;
+        ns_draft_ms = 0.0;
+        ns_vsmpl_ms = 0.0;
+        ns_b3_ms    = 0.0;
+        ns_ckpt_ms  = 0.0;
 
         last_nl_pos    = 0;
         generated      = {};
@@ -1065,6 +1212,12 @@ struct server_slot {
 
         if (deer_exits > 0) {
             SLT_INF(*this, "       deer exits = %10d\n", deer_exits);
+        }
+
+        if (server_non_sched_timers_on()) {
+            const double n_st = n_draft_verif_steps > 0 ? (double) n_draft_verif_steps : std::max(1.0, (double) stats.n_gen);
+            SLT_INF(*this, "non_sched timers = draft=%.2fms verify_smpl=%.2fms b3=%.2fms ckpt=%.2fms (steps=%.0f)\n",
+                    ns_draft_ms / n_st, ns_vsmpl_ms / n_st, ns_b3_ms / n_st, ns_ckpt_ms / n_st, n_st);
         }
 
         if (n_sink_cuts > 0 || n_sink_rollbacks > 0) {
@@ -2695,10 +2848,10 @@ private:
 
     static int detect_loop_period(const std::vector<llama_token> & toks, int max_p = 256, bool allow_nonconsec_12gram = true) {
         const size_t n = toks.size();
-        // Require >= 12 identical tokens for period=1 (avoids false positives on markdown rules / indentation / digits)
-        if (n >= 12) {
+        // Require >= 8 identical tokens for period=1 (catches '00000000' digit-repeat SVG loops before 12-char threshold)
+        if (n >= 8) {
             bool all_eq = true;
-            for (size_t i = 1; i < 12; ++i) {
+            for (size_t i = 1; i < 8; ++i) {
                 if (toks[n - 1 - i] != toks[n - 1]) {
                     all_eq = false;
                     break;
@@ -4822,12 +4975,17 @@ private:
 
         // generate the actual drafts (if any)
         if (!drafting.empty()) {
+            const int64_t t_ns_dft0 = server_non_sched_timers_on() ? ggml_time_us() : 0;
             if (ctx_dft) {
                 queue_tasks.yield_to_queue([&]() {
                     common_speculative_draft(spec.get());
                 });
             } else {
                 common_speculative_draft(spec.get());
+            }
+            if (t_ns_dft0 > 0) {
+                const double d_ms = (double) (ggml_time_us() - t_ns_dft0) * 1e-3 / (double) drafting.size();
+                for (server_slot * s : drafting) { s->ns_draft_ms += d_ms; }
             }
         }
 
@@ -4872,9 +5030,10 @@ private:
                    (ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && draft.size() > llama_n_rs_seq(ctx_dft));
 
                 if (use_ckpt_tgt) {
-                    //const int64_t t_start = ggml_time_us();
+                    const int64_t t_ns_ck0 = server_non_sched_timers_on() ? ggml_time_us() : 0;
 
                     ckpt.update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+                    if (t_ns_ck0 > 0) { slot.ns_ckpt_ms += (double) (ggml_time_us() - t_ns_ck0) * 1e-3; }
 
                     //const int64_t t_total = ggml_time_us() - t_start;
                     //printf("checkpoint total: %f ms\n", t_total / 1000.0);
@@ -7037,9 +7196,26 @@ private:
                 // drafters that fill no distribution fall back here
                 const bool use_rejection = slot.use_spec_rejection() && !slot.spec_draft_q.empty();
 
-                // i429: Subsample slot_y rejected-token full-vocab scans (1-in-8 steps once calibrated >= 64 steps)
+                // i429 + Batch #6: Subsample slot_y rejected-token full-vocab scans (1-in-8 after 16 warm steps, ~80+ obs)
+                static const uint64_t slot_y_warm_steps = [] {
+                    const char * v = getenv("LLAMA_DSPARK_SLOT_Y_WARM_STEPS");
+                    return (v != nullptr && *v != '\0') ? (uint64_t) std::clamp(atoi(v), 0, 256) : 16ULL;
+                }();
                 const bool want_slot_y = dspark_gate_enabled &&
-                    (slot.stats.n_draft_verif_steps < 64 || (slot.stats.n_draft_verif_steps & 7) == 0);
+                    (slot.stats.n_draft_verif_steps < slot_y_warm_steps || (slot.stats.n_draft_verif_steps & 7) == 0);
+
+                const int64_t t_ns_vs0 = server_non_sched_timers_on() ? ggml_time_us() : 0;
+                const auto & sp_cur = slot.task->params.sampling;
+                const bool can_fast_greedy = !is_tree && synth_probs.empty() && !slot.spec_is_replay &&
+                    !use_rejection && !want_slot_y && !ban_deer_close_s &&
+                    sp_cur.temp <= 0.0f && sp_cur.grammar.empty() &&
+                    sp_cur.logit_bias.empty() && sp_cur.logit_bias_eog.empty() &&
+                    sp_cur.preserved_tokens.empty() && sp_cur.n_probs == 0 &&
+                    sp_cur.penalty_repeat == 1.0f && sp_cur.penalty_freq == 0.0f &&
+                    sp_cur.penalty_present == 0.0f && sp_cur.dry_multiplier == 0.0f &&
+                    sp_cur.mirostat == 0 && sp_cur.dynatemp_range == 0.0f &&
+                    !sp_cur.ignore_eos && sp_cur.reasoning_budget_tokens < 0 &&
+                    !sp_cur.reasoning_control;
 
                 std::vector<llama_token> accepted;
                 std::vector<float> slot_y;
@@ -7058,9 +7234,10 @@ private:
                     accepted = server_accept_replay(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft);
                 } else if (use_rejection) {
                     accepted = common_sampler_sample_and_accept_n_rejection(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft, slot.spec_draft_q, false, want_slot_y ? &slot_y : nullptr);
-                } else {
+                } else if (!can_fast_greedy || !server_fast_greedy_sample_and_accept_n(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, off, slot.spec_draft, llama_vocab_n_tokens(vocab), accepted)) {
                     accepted = common_sampler_sample_and_accept_n(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft, false, want_slot_y ? &slot_y : nullptr);
                 }
+                if (t_ns_vs0 > 0) { slot.ns_vsmpl_ms += (double) (ggml_time_us() - t_ns_vs0) * 1e-3; }
 
                 // i431.5 + i430.1 + i431.1: Backend-sampling fallback — if any accepted token is stray </think> or guarded EOG, cut & resample
                 if (ban_deer_close_s) {
@@ -7097,6 +7274,7 @@ private:
                 // Skip 129K logit scan inside <think> where crit_flip/prose_flip are inactive (check xml_defect/bad_close on v_acc in O(1)).
                 if (quality_guard_enabled && vocab_risk.built() && !is_tree && !slot.spec_is_replay &&
                     synth_probs.empty() && accepted.size() > 1) {
+                    const int64_t t_ns_b30 = server_non_sched_timers_on() ? ggml_time_us() : 0;
                     int32_t step_skips[16] = {};
                     llama_moe_cache_get_step_skips(slot.ctx_tgt, step_skips, 16);
                     const int32_t n_vocab = llama_vocab_n_tokens(vocab);
@@ -7121,11 +7299,7 @@ private:
                                 if (lg != nullptr && n_vocab >= 2) {
                                     float z1 = -1e30f, z2 = -1e30f;
                                     llama_token v1 = 0, v2 = 0;
-                                    for (int32_t vi = 0; vi < n_vocab; ++vi) {
-                                        const float z = lg[vi];
-                                        if (z > z1) { z2 = z1; v2 = v1; z1 = z; v1 = vi; }
-                                        else if (z > z2) { z2 = z; v2 = vi; }
-                                    }
+                                    server_fast_top2_f32(lg, n_vocab, z1, v1, z2, v2);
                                     const float delta = z1 - z2;
                                     const uint16_t f1 = (v1 >= 0 && (size_t) v1 < vocab_risk.flags.size()) ? vocab_risk.flags[v1] : (uint16_t) VF_NONE;
                                     const TokenRisk r1 = vocab_risk.classify_candidate((int32_t) t, v1, sim.active_mod.regime_id);
@@ -7157,6 +7331,7 @@ private:
                         }
                         slot.n_b3_cuts++;
                     }
+                    if (t_ns_b30 > 0) { slot.ns_b3_ms += (double) (ggml_time_us() - t_ns_b30) * 1e-3; }
                 }
 
                 // In-pass speculative draft cut (i305): check sink activations on verified draft tokens

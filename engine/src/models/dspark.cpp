@@ -372,8 +372,12 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model & 
         return cols[0];
     };
 
-    // i300 Part 2: DSpark-Tree batched width <= 4 Markov rollout + 5x11 tree telemetry in t_h_nextn
+    // i300 Part 2 + Batch #8: DSpark-Tree Markov rollout (default width<=2 main+fork0, since speculative.cpp:3084 discards fork1/fork2)
     if (dspark_tree_enabled() && !is_rnn && has_conf && sample_from_anchor && n_blocks == 1 && n_tok == 5) {
+        static const bool tree_width2_only = [] {
+            const char * v = getenv("LLAMA_DSPARK_TREE_WIDTH2");
+            return v == nullptr || *v == '\0' || std::atoi(v) != 0;
+        }();
         GGML_ASSERT(res->t_embd != nullptr);
         GGML_ASSERT(res->t_embd->ne[0] == n_embd && res->t_embd->ne[1] == n_tok);
         GGML_ASSERT(n_embd >= 11 && n_vocab >= 2);
@@ -430,25 +434,41 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model & 
                 : ggml_view_2d(ctx0, col, n_vocab, 1, col->nb[1], 0);
             cat_cols.push_back(col_main);
 
-            // Use ggml_top_k + 2-elem ggml_argsort so the entire sort runs on GPU (HIP lacks CUB for full-vocab argsort)
-            ggml_tensor * probs0     = ggml_soft_max(ctx0, col_main); // [n_vocab, 1]
-            ggml_tensor * top2_raw   = ggml_top_k(ctx0, col_main, 2); // [2, 1] I32
-            ggml_tensor * top2_vals  = ggml_reshape_2d(ctx0,
-                    ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, col_main, 1, n_vocab, 1), top2_raw), 2, 1);
-            ggml_tensor * order      = ggml_argsort(ctx0, top2_vals, GGML_SORT_ORDER_DESC);
-            ggml_tensor * top2_ids   = ggml_reshape_2d(ctx0,
-                    ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, top2_raw, 1, 2, 1), order), 2, 1); // [2, 1] I32
-            ggml_tensor * top2_probs = ggml_reshape_2d(ctx0,
-                    ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, probs0, 1, n_vocab, 1), top2_ids), 2, 1); // [2, 1] F32
+            const bool need_top2 = !tree_width2_only || (i == 0);
+            ggml_tensor * tok1_i32 = nullptr;
+            ggml_tensor * tok2_i32 = nullptr;
+            ggml_tensor * tok1_f   = nullptr;
+            ggml_tensor * tok2_f   = nullptr;
+            ggml_tensor * p1_f     = nullptr;
+            ggml_tensor * p2_f     = nullptr;
+            if (need_top2) {
+                // Use ggml_top_k + 2-elem ggml_argsort so the entire sort runs on GPU (HIP lacks CUB for full-vocab argsort)
+                ggml_tensor * probs0     = ggml_soft_max(ctx0, col_main); // [n_vocab, 1]
+                ggml_tensor * top2_raw   = ggml_top_k(ctx0, col_main, 2); // [2, 1] I32
+                ggml_tensor * top2_vals  = ggml_reshape_2d(ctx0,
+                        ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, col_main, 1, n_vocab, 1), top2_raw), 2, 1);
+                ggml_tensor * order      = ggml_argsort(ctx0, top2_vals, GGML_SORT_ORDER_DESC);
+                ggml_tensor * top2_ids   = ggml_reshape_2d(ctx0,
+                        ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, top2_raw, 1, 2, 1), order), 2, 1); // [2, 1] I32
+                ggml_tensor * top2_probs = ggml_reshape_2d(ctx0,
+                        ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, probs0, 1, n_vocab, 1), top2_ids), 2, 1); // [2, 1] F32
 
-            ggml_tensor * tok1_i32   = ggml_view_1d(ctx0, top2_ids, 1, 0);
-            ggml_tensor * tok2_i32   = ggml_view_1d(ctx0, top2_ids, 1, top2_ids->nb[0]);
-            ggml_tensor * top2_ids_f = ggml_cast(ctx0, ggml_reshape_1d(ctx0, top2_ids, 2), GGML_TYPE_F32);
-            ggml_tensor * tok1_f     = ggml_view_1d(ctx0, top2_ids_f, 1, 0);
-            ggml_tensor * tok2_f     = ggml_view_1d(ctx0, top2_ids_f, 1, top2_ids_f->nb[0]);
-            ggml_tensor * p1_f       = ggml_view_1d(ctx0, top2_probs, 1, 0);
-            ggml_tensor * p2_f       = ggml_view_1d(ctx0, top2_probs, 1, top2_probs->nb[0]);
-            ggml_tensor * conf_0     = ggml_view_1d(ctx0, conf, 1, 0);
+                tok1_i32 = ggml_view_1d(ctx0, top2_ids, 1, 0);
+                tok2_i32 = ggml_view_1d(ctx0, top2_ids, 1, top2_ids->nb[0]);
+                ggml_tensor * top2_ids_f = ggml_cast(ctx0, ggml_reshape_1d(ctx0, top2_ids, 2), GGML_TYPE_F32);
+                tok1_f = ggml_view_1d(ctx0, top2_ids_f, 1, 0);
+                tok2_f = ggml_view_1d(ctx0, top2_ids_f, 1, top2_ids_f->nb[0]);
+                p1_f   = ggml_view_1d(ctx0, top2_probs, 1, 0);
+                p2_f   = ggml_view_1d(ctx0, top2_probs, 1, top2_probs->nb[0]);
+            } else {
+                // Batch #8: skip full-vocab soft_max + top_k + argsort on i=1..4 when fork1/fork2 are unused
+                tok1_i32 = ggml_argmax(ctx0, col_main); // [1] I32
+                tok1_f   = ggml_cast(ctx0, tok1_i32, GGML_TYPE_F32);
+                p1_f     = ggml_fill(ctx0, ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, 1), 0.0f);
+                tok2_f   = ggml_fill(ctx0, ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, 1), -1.0f);
+                p2_f     = p1_f;
+            }
+            ggml_tensor * conf_0 = ggml_view_1d(ctx0, conf, 1, 0);
 
             ggml_tensor * row = ggml_concat(ctx0, conf_0,
                     ggml_concat(ctx0, tok1_f,
@@ -471,7 +491,17 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model & 
                 return ggml_concat(ctx0, ft, fc, 0);
             };
 
-            if (i == 0) {
+            if (tree_width2_only) {
+                if (i == 0) {
+                    prev_ids = ggml_concat(ctx0, tok1_i32, tok2_i32, 0); // [2]
+                } else {
+                    // col 1 = fork0[i]; rows[7..10] remain 0.0f from ggml_pad below
+                    row = ggml_concat(ctx0, row, fork_pair(1), 0); // [7]
+                    if (i < 4) {
+                        prev_ids = ggml_concat(ctx0, tok1_i32, fork_i32(1), 0); // [2]
+                    }
+                }
+            } else if (i == 0) {
                 prev_ids = ggml_concat(ctx0, tok1_i32, tok2_i32, 0); // [2]
             } else if (i == 1) {
                 // col 1 = fork0[1]

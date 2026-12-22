@@ -28,6 +28,14 @@
 
 static constexpr int64_t DSV41_ENGRAM_DEAD = -1;
 
+extern "C" void llama_engram_set_l1_busy(bool busy) __attribute__((weak));
+
+static inline void dsv41_notify_l1_busy(bool busy) {
+    if (llama_engram_set_l1_busy != nullptr) {
+        llama_engram_set_l1_busy(busy);
+    }
+}
+
 static bool dsv41_env_on(const char * name) {
     const char * v = getenv(name);
     return !v || atoi(v) != 0;
@@ -61,18 +69,83 @@ struct dsv41_engram_reader {
     float e8m0_lut[256]{};
     float f8_e4m3_lut[256]{};
 
-    // i273: Lossless decoded-row 2-way set-associative cache (default 256 MiB = 131072 sets x 2 ways x 1 KiB)
-    size_t cache_sets  = 0;
-    uint32_t cache_shift = 0;
-    std::vector<uint64_t> cache_tags; // [cache_sets * 2]
-    std::vector<uint8_t>  cache_lru;  // [cache_sets] victim way (0 or 1)
-    std::vector<float>    cache_vals; // [cache_sets * 2 * head_dim]
+    // i273 + Batch #7: Lossless 2-way set-associative cache with raw FP8/MXFP8 storage (default ON: ~2.82x L1 rows
+    // inside the exact same 256 MiB budget via fastrange64 + dedicated L1/L14 split so L14+ never evicts L1!).
+    struct row_cache {
+        size_t                sets        = 0;
+        size_t                entry_bytes = 0;
+        bool                  store_raw   = true;
+        std::vector<uint64_t> tags; // [sets * 2]
+        std::vector<uint8_t>  lru;  // [sets] victim way (0 or 1)
+        std::vector<uint8_t>  vals; // [sets * 2 * entry_bytes]
+
+        void init(size_t budget_bytes, size_t ebytes, bool raw_mode) {
+            store_raw   = raw_mode;
+            entry_bytes = ebytes;
+            sets        = 0;
+            tags.clear();
+            lru.clear();
+            vals.clear();
+            if (budget_bytes == 0 || entry_bytes == 0) { return; }
+            const size_t set_bytes = 2 * (entry_bytes + sizeof(uint64_t)) + 1;
+            const size_t n_sets    = budget_bytes / set_bytes;
+            if (n_sets < 64) { return; }
+            sets = n_sets;
+            tags.assign(sets * 2, UINT64_MAX);
+            lru.assign(sets, 0);
+            vals.resize(sets * 2 * entry_bytes, 0);
+        }
+
+        inline size_t mem_bytes() const {
+            return tags.size() * sizeof(uint64_t) + lru.size() + vals.size();
+        }
+
+        inline size_t set_of(uint64_t row_id) const {
+            const uint64_t h = row_id * 0x9E3779B97F4A7C15ULL;
+#if defined(__SIZEOF_INT128__)
+            return (size_t) (((unsigned __int128) h * (unsigned __int128) sets) >> 64);
+#else
+            return (size_t) (h % (uint64_t) sets);
+#endif
+        }
+
+        inline int lookup_way(uint64_t row_id, size_t & set_out) const {
+            if (sets == 0) { return -1; }
+            const size_t s = set_of(row_id);
+            set_out = s;
+            if (tags[s * 2 + 0] == row_id) { return 0; }
+            if (tags[s * 2 + 1] == row_id) { return 1; }
+            return -1;
+        }
+
+        inline void insert(uint64_t row_id, const uint8_t * src) {
+            if (sets == 0) { return; }
+            const size_t s = set_of(row_id);
+            size_t w;
+            if (tags[s * 2 + 0] == row_id) {
+                w = 0;
+            } else if (tags[s * 2 + 1] == row_id) {
+                w = 1;
+            } else {
+                w = lru[s];
+                tags[s * 2 + w] = row_id;
+            }
+            std::memcpy(vals.data() + (s * 2 + w) * entry_bytes, src, entry_bytes);
+            lru[s] = (uint8_t) (w ^ 1u);
+        }
+    };
+
+    bool      cache_raw_mode = [] { const char * v = getenv("LLAMA_ENGRAM_RAW_CACHE"); return v == nullptr || *v == '\0' || atoi(v) != 0; }();
+    int       l1_split_pct   = [] { const char * v = getenv("LLAMA_ENGRAM_L1_SPLIT_PCT"); return (v && *v) ? std::clamp(atoi(v), 10, 95) : 75; }();
+    row_cache l1_cache;
+    row_cache l14_cache;
 
     // Current batch state
     std::vector<std::vector<int32_t>> cur_ids;
     std::vector<int32_t>              unique_misses;
     std::vector<int32_t>              l1_misses; // i386 (D15): L1-exclusive cache admission set
     std::vector<float>                miss_decoded;
+    std::vector<uint8_t>              miss_raw;
     std::vector<read_task>            tasks;
     // SlackTier (arXiv:2611.13413): Split L1 (0.3 ms deadline) vs L14 (42-157 ms L1..L13 slack) waves (100% lossless)
     bool                              slacktier_split = [] { const char * v = getenv("LLAMA_DSV41_ENGRAM_SLACKTIER"); return v == nullptr || *v == '\0' || atoi(v) != 0; }();
@@ -80,6 +153,8 @@ struct dsv41_engram_reader {
     std::vector<int32_t>              l14_unique_misses;
     std::vector<float>                l1_miss_decoded;
     std::vector<float>                l14_miss_decoded;
+    std::vector<uint8_t>              l1_miss_raw;
+    std::vector<uint8_t>              l14_miss_raw;
     std::vector<read_task>            l1_tasks;
     std::vector<read_task>            l14_tasks;
     size_t                            cur_wave        = 0;
@@ -101,14 +176,19 @@ struct dsv41_engram_reader {
     bool                     stop            = false;
     std::exception_ptr       worker_err;
 
-    // i465 (P1 reap-thor): Engram NVMe contention latency telemetry (p50/p95/max ms)
-    int64_t                  batch_t0_us     = 0;
-    bool                     batch_timed     = false;
-    bool                     p95_warned      = false;
-    bool                     l1_p95_warned   = false;
+    // i465 + Batch #7 (reap-thor): Separate true worker NVMe completion latency from wait_done wall (which includes L0!)
+    int64_t                  batch_t0_us        = 0;
+    int64_t                  batch_nvme_done_us = 0;
+    bool                     batch_timed        = false;
+    bool                     l1_busy_held       = false;
+    bool                     p95_warned         = false;
+    bool                     l1_p95_warned      = false;
     std::vector<int64_t>     lat_us_samples;
     std::vector<int64_t>     l1_lat_us_samples;
     std::vector<int64_t>     l14_lat_us_samples;
+    std::vector<int64_t>     nvme_lat_us_samples;
+    std::vector<int64_t>     l1_nvme_lat_us_samples;
+    std::vector<int64_t>     l14_nvme_lat_us_samples;
 
     static float decode_e8m0(uint8_t x) {
         uint32_t bits = (x == 0) ? 0x00400000u : ((uint32_t) x << 23);
@@ -156,18 +236,15 @@ struct dsv41_engram_reader {
         const char * env_mib = getenv("LLAMA_ENGRAM_CACHE_MIB");
         const size_t cache_mib = (env_mib && *env_mib) ? (size_t) std::max(0, atoi(env_mib)) : 256u;
         if (cache_mib > 0 && head_dim > 0) {
-            size_t want_rows = (cache_mib * 1024ULL * 1024ULL) / ((size_t) head_dim * sizeof(float));
-            size_t want_sets = want_rows / 2;
-            size_t pow2 = 1;
-            uint32_t bits = 0;
-            while (pow2 * 2 <= want_sets) { pow2 *= 2; bits++; }
-            if (pow2 >= 64) {
-                cache_sets  = pow2;
-                cache_shift = 64u - bits;
-                cache_tags.assign(cache_sets * 2, UINT64_MAX);
-                cache_lru.assign(cache_sets, 0);
-                cache_vals.resize(cache_sets * 2 * (size_t) head_dim, 0.0f);
-            }
+            const size_t total_b   = cache_mib * 1024ULL * 1024ULL;
+            const size_t fp32_b    = (size_t) head_dim * sizeof(float);
+            const bool   use_raw   = cache_raw_mode && (row_bytes > 0 && row_bytes < fp32_b);
+            const size_t ebytes    = use_raw ? row_bytes : fp32_b;
+            const bool   do_split  = slacktier_split && n_modules > 1 && !l1_cache_only;
+            const size_t l1_budget = do_split ? (total_b * (size_t) l1_split_pct) / 100ULL : total_b;
+            const size_t l14_budget = do_split ? (total_b - l1_budget) : 0ULL;
+            l1_cache.init(l1_budget, ebytes, use_raw);
+            l14_cache.init(l14_budget, ebytes, use_raw);
         }
 
 #ifdef __linux__
@@ -234,10 +311,12 @@ struct dsv41_engram_reader {
             workers.emplace_back([this, w]() { worker_loop(w); });
         }
 
-        LLAMA_LOG_INFO("%s: Engram %s reader (%s, %zu B/row, %" PRId64 " rows, %zu MiB row cache)\n",
+        LLAMA_LOG_INFO("%s: Engram %s reader (%s, %zu B/row, %" PRId64 " rows, %zu MiB %s cache: L1=%zu rows, L14+=%zu rows)\n",
                 __func__, use_direct ? "O_DIRECT" : "pread",
                 is_mxfp8 ? "MXFP8 Type 43" : ggml_type_name(row_type),
-                row_bytes, n_rows_total, (cache_sets * 2 * (size_t) head_dim * sizeof(float)) >> 20);
+                row_bytes, n_rows_total, (l1_cache.mem_bytes() + l14_cache.mem_bytes()) >> 20,
+                l1_cache.store_raw ? "raw" : "f32",
+                l1_cache.sets * 2, l14_cache.sets * 2);
     }
 
     ~dsv41_engram_reader() {
@@ -256,9 +335,12 @@ struct dsv41_engram_reader {
             LLAMA_LOG_INFO("%s: Engram %s NVMe latency (reap-thor): n=%zu p50=%.2f ms p95=%.2f ms max=%.2f ms\n",
                     __func__, label, n, p50, p95, mx);
         };
-        log_lat("merged", lat_us_samples);
-        log_lat("L1",     l1_lat_us_samples);
-        log_lat("L14+",   l14_lat_us_samples);
+        log_lat("merged-wall", lat_us_samples);
+        log_lat("L1-wall",     l1_lat_us_samples);
+        log_lat("L14+-wall",   l14_lat_us_samples);
+        log_lat("merged-nvme", nvme_lat_us_samples);
+        log_lat("L1-nvme",     l1_nvme_lat_us_samples);
+        log_lat("L14+-nvme",   l14_nvme_lat_us_samples);
         {
             std::lock_guard<std::mutex> lk(mu);
             stop = true;
@@ -277,34 +359,34 @@ struct dsv41_engram_reader {
 #endif
     }
 
-    inline size_t cache_set(uint64_t row_id) const {
-        return (size_t) ((row_id * 0x9E3779B97F4A7C15ULL) >> cache_shift);
+    inline row_cache & select_cache(bool is_l1) {
+        return (is_l1 || l14_cache.sets == 0) ? l1_cache : l14_cache;
     }
 
-    inline int cache_lookup_way(uint64_t row_id, size_t & set_out) const {
-        if (cache_sets == 0) { return -1; }
-        const size_t s = cache_set(row_id);
-        set_out = s;
-        if (cache_tags[s * 2 + 0] == row_id) { return 0; }
-        if (cache_tags[s * 2 + 1] == row_id) { return 1; }
-        return -1;
+    inline bool cache_contains(bool is_l1, uint64_t row_id) const {
+        const row_cache & rc = (is_l1 || l14_cache.sets == 0) ? l1_cache : l14_cache;
+        size_t s = 0;
+        return rc.lookup_way(row_id, s) >= 0;
     }
 
-    inline void cache_insert(uint64_t row_id, const float * vals) {
-        if (cache_sets == 0) { return; }
-        const size_t s = cache_set(row_id);
-        size_t w;
-        if (cache_tags[s * 2 + 0] == row_id) {
-            w = 0;
-        } else if (cache_tags[s * 2 + 1] == row_id) {
-            w = 1;
+    inline void cache_read_to_f32(bool is_l1, uint64_t row_id, float * out) {
+        row_cache & rc = select_cache(is_l1);
+        size_t s = 0;
+        const int w = rc.lookup_way(row_id, s);
+        GGML_ASSERT(w >= 0);
+        rc.lru[s] = (uint8_t) (w ^ 1u);
+        const uint8_t * ptr = rc.vals.data() + (s * 2 + (size_t) w) * rc.entry_bytes;
+        if (rc.store_raw) {
+            decode_row(ptr, out);
         } else {
-            w = cache_lru[s];
-            cache_tags[s * 2 + w] = row_id;
+            std::memcpy(out, ptr, (size_t) head_dim * sizeof(float));
         }
-        std::memcpy(cache_vals.data() + (s * 2 + w) * (size_t) head_dim,
-                    vals, (size_t) head_dim * sizeof(float));
-        cache_lru[s] = (uint8_t) (w ^ 1u);
+    }
+
+    inline void cache_insert_miss(bool is_l1, uint64_t row_id, const uint8_t * raw_ptr, const float * f32_ptr) {
+        row_cache & rc = select_cache(is_l1);
+        if (rc.sets == 0) { return; }
+        rc.insert(row_id, rc.store_raw ? raw_ptr : (const uint8_t *) f32_ptr);
     }
 
     void decode_row(const uint8_t * src, float * dst) const {
@@ -386,6 +468,7 @@ struct dsv41_engram_reader {
                 const auto & w_tasks  = split_active ? (cur_wave == 0 ? l1_tasks : l14_tasks) : tasks;
                 const auto & w_misses = split_active ? (cur_wave == 0 ? l1_unique_misses : l14_unique_misses) : unique_misses;
                 float *      w_dst    = split_active ? (cur_wave == 0 ? l1_miss_decoded.data() : l14_miss_decoded.data()) : miss_decoded.data();
+                uint8_t *    w_raw    = split_active ? (cur_wave == 0 ? l1_miss_raw.data() : l14_miss_raw.data()) : miss_raw.data();
                 for (;;) {
                     const size_t t_idx = next_task.fetch_add(1, std::memory_order_relaxed);
                     if (t_idx >= w_tasks.size()) { break; }
@@ -394,7 +477,11 @@ struct dsv41_engram_reader {
                     const uint8_t * buf = worker_bufs[w];
                     for (size_t m = t.miss_beg; m < t.miss_end; ++m) {
                         const size_t r_off = tensor_offs + (size_t) w_misses[m] * row_bytes;
-                        decode_row(buf + (r_off - t.aligned_off), w_dst + m * (size_t) head_dim);
+                        const uint8_t * src_row = buf + (r_off - t.aligned_off);
+                        if (w_raw != nullptr) {
+                            std::memcpy(w_raw + m * row_bytes, src_row, row_bytes);
+                        }
+                        decode_row(src_row, w_dst + m * (size_t) head_dim);
                     }
                 }
             } catch (...) {
@@ -403,46 +490,71 @@ struct dsv41_engram_reader {
                     worker_err = std::current_exception();
                 }
             }
+            bool clear_l1_busy = false;
             {
                 std::lock_guard<std::mutex> lk(mu);
                 if (--pending_workers == 0) {
+                    batch_nvme_done_us = ggml_time_us();
                     in_flight = false;
+                    clear_l1_busy = l1_busy_held;
+                    l1_busy_held = false;
                     cv_done.notify_all();
                 }
+            }
+            if (clear_l1_busy) {
+                dsv41_notify_l1_busy(false);
             }
         }
     }
 
     void wait_done() {
-        std::unique_lock<std::mutex> lk(mu);
-        cv_done.wait(lk, [&]() { return !in_flight; });
-        if (batch_timed) {
-            const int64_t dt = ggml_time_us() - batch_t0_us;
-            batch_timed = false;
-            const bool split_active = slacktier_split && cur_ids.size() > 1;
-            auto & samples = split_active ? (cur_wave == 0 ? l1_lat_us_samples : l14_lat_us_samples) : lat_us_samples;
-            if (samples.size() < 4096) {
-                samples.push_back(dt);
-            } else {
-                samples[generation & 4095u] = dt;
-            }
-            bool & warned = (split_active && cur_wave == 0) ? l1_p95_warned : p95_warned;
-            const bool do_warn = !split_active || cur_wave == 0;
-            if (do_warn && !warned && samples.size() >= 32 && (samples.size() & 31u) == 0) {
-                std::vector<int64_t> s = samples;
-                std::sort(s.begin(), s.end());
-                const double p95_ms = (double) s[(size_t) ((s.size() - 1) * 95 / 100)] / 1000.0;
-                if (p95_ms > 4.6) {
-                    warned = true;
-                    LLAMA_LOG_WARN("%s: Engram %s NVMe p95=%.2f ms exceeds 4.6 ms reap-thor contention cliff (concurrent cold-expert streaming?)\n",
-                            __func__, split_active ? "L1" : "merged", p95_ms);
+        bool clear_l1_busy = false;
+        {
+            std::unique_lock<std::mutex> lk(mu);
+            cv_done.wait(lk, [&]() { return !in_flight; });
+            clear_l1_busy = l1_busy_held;
+            l1_busy_held = false;
+            if (batch_timed) {
+                const int64_t now_us  = ggml_time_us();
+                const int64_t dt_wall = now_us - batch_t0_us;
+                const int64_t dt_nvme = (batch_nvme_done_us >= batch_t0_us) ? (batch_nvme_done_us - batch_t0_us) : dt_wall;
+                batch_timed = false;
+                const bool split_active = slacktier_split && cur_ids.size() > 1;
+                auto & wall_s = split_active ? (cur_wave == 0 ? l1_lat_us_samples : l14_lat_us_samples) : lat_us_samples;
+                auto & nvme_s = split_active ? (cur_wave == 0 ? l1_nvme_lat_us_samples : l14_nvme_lat_us_samples) : nvme_lat_us_samples;
+                if (wall_s.size() < 4096) {
+                    wall_s.push_back(dt_wall);
+                    nvme_s.push_back(dt_nvme);
+                } else {
+                    wall_s[generation & 4095u] = dt_wall;
+                    nvme_s[generation & 4095u] = dt_nvme;
+                }
+                bool & warned = (split_active && cur_wave == 0) ? l1_p95_warned : p95_warned;
+                const bool do_warn = !split_active || cur_wave == 0;
+                if (do_warn && !warned && nvme_s.size() >= 32 && (nvme_s.size() & 31u) == 0) {
+                    std::vector<int64_t> sn = nvme_s;
+                    std::vector<int64_t> sw = wall_s;
+                    std::sort(sn.begin(), sn.end());
+                    std::sort(sw.begin(), sw.end());
+                    const double p95_nvme_ms = (double) sn[(size_t) ((sn.size() - 1) * 95 / 100)] / 1000.0;
+                    const double p95_wall_ms = (double) sw[(size_t) ((sw.size() - 1) * 95 / 100)] / 1000.0;
+                    if (p95_nvme_ms > 4.6) {
+                        warned = true;
+                        LLAMA_LOG_WARN("%s: Engram %s NVMe worker p95=%.2f ms (wall p95=%.2f ms incl L0) exceeds 4.6 ms reap-thor cliff\n",
+                                __func__, split_active ? "L1" : "merged", p95_nvme_ms, p95_wall_ms);
+                    }
                 }
             }
+            if (worker_err) {
+                std::exception_ptr e = worker_err;
+                worker_err = nullptr;
+                lk.unlock();
+                if (clear_l1_busy) { dsv41_notify_l1_busy(false); }
+                std::rethrow_exception(e);
+            }
         }
-        if (worker_err) {
-            std::exception_ptr e = worker_err;
-            worker_err = nullptr;
-            std::rethrow_exception(e);
+        if (clear_l1_busy) {
+            dsv41_notify_l1_busy(false);
         }
     }
 
@@ -471,13 +583,19 @@ struct dsv41_engram_reader {
     }
 
     void launch_wave(size_t wave) {
+        const bool hold_busy = (wave == 0);
+        if (hold_busy) {
+            dsv41_notify_l1_busy(true);
+        }
         next_task.store(0, std::memory_order_relaxed);
         {
             std::lock_guard<std::mutex> lk(mu);
             cur_wave = wave;
             pending_workers = workers.size();
             in_flight = true;
+            l1_busy_held = hold_busy;
             batch_t0_us = ggml_time_us();
+            batch_nvme_done_us = 0;
             batch_timed = true;
             ++generation;
         }
@@ -500,11 +618,11 @@ struct dsv41_engram_reader {
 
         if (slacktier_split && cur_ids.size() > 1) {
             for (size_t mod_i = 0; mod_i < cur_ids.size(); ++mod_i) {
-                auto & dst_m = (mod_i == 0) ? l1_unique_misses : l14_unique_misses;
+                const bool is_l1 = (mod_i == 0);
+                auto & dst_m = is_l1 ? l1_unique_misses : l14_unique_misses;
                 for (int32_t r : cur_ids[mod_i]) {
                     GGML_ASSERT(r >= 0 && r < n_rows_total);
-                    size_t s = 0;
-                    if (cache_lookup_way((uint64_t) r, s) >= 0) {
+                    if (cache_contains(is_l1, (uint64_t) r)) {
                         continue;
                     }
                     dst_m.push_back(r);
@@ -518,10 +636,12 @@ struct dsv41_engram_reader {
             dedup(l14_unique_misses);
             if (!l1_unique_misses.empty()) {
                 l1_miss_decoded.resize(l1_unique_misses.size() * (size_t) head_dim);
+                if (l1_cache.store_raw) { l1_miss_raw.resize(l1_unique_misses.size() * row_bytes); } else { l1_miss_raw.clear(); }
                 build_tasks_for_misses(l1_unique_misses, l1_tasks);
             }
             if (!l14_unique_misses.empty()) {
                 l14_miss_decoded.resize(l14_unique_misses.size() * (size_t) head_dim);
+                if (select_cache(false).store_raw) { l14_miss_raw.resize(l14_unique_misses.size() * row_bytes); } else { l14_miss_raw.clear(); }
                 build_tasks_for_misses(l14_unique_misses, l14_tasks);
             }
             if (!l1_tasks.empty()) {
@@ -538,8 +658,7 @@ struct dsv41_engram_reader {
         for (size_t mod_i = 0; mod_i < cur_ids.size(); ++mod_i) {
             for (int32_t r : cur_ids[mod_i]) {
                 GGML_ASSERT(r >= 0 && r < n_rows_total);
-                size_t s = 0;
-                if (cache_lookup_way((uint64_t) r, s) >= 0) {
+                if (cache_contains(true, (uint64_t) r)) {
                     continue;
                 }
                 unique_misses.push_back(r);
@@ -558,6 +677,7 @@ struct dsv41_engram_reader {
             l1_misses.erase(std::unique(l1_misses.begin(), l1_misses.end()), l1_misses.end());
         }
         miss_decoded.resize(unique_misses.size() * (size_t) head_dim);
+        if (l1_cache.store_raw) { miss_raw.resize(unique_misses.size() * row_bytes); } else { miss_raw.clear(); }
         build_tasks_for_misses(unique_misses, tasks);
         launch_wave(0);
     }
@@ -582,12 +702,7 @@ struct dsv41_engram_reader {
                     std::memcpy(out, decoded.data() + m * (size_t) head_dim,
                                 (size_t) head_dim * sizeof(float));
                 } else {
-                    size_t s = 0;
-                    const int w = cache_lookup_way((uint64_t) r, s);
-                    GGML_ASSERT(w >= 0);
-                    cache_lru[s] = (uint8_t) (w ^ 1);
-                    std::memcpy(out, cache_vals.data() + (s * 2 + (size_t) w) * (size_t) head_dim,
-                                (size_t) head_dim * sizeof(float));
+                    cache_read_to_f32(e == 0, (uint64_t) r, out);
                 }
             }
             if (e == 0 && wave_pending) {
@@ -596,13 +711,15 @@ struct dsv41_engram_reader {
                 launch_wave(1);
             }
             // Defer all cache inserts until the final Engram module completes so mid-batch hits are never evicted
-            if (!cache_updated && (size_t) (e + 1) >= cur_ids.size() && cache_sets > 0) {
+            if (!cache_updated && (size_t) (e + 1) >= cur_ids.size() && (l1_cache.sets > 0 || l14_cache.sets > 0)) {
                 for (size_t m = 0; m < l1_unique_misses.size(); ++m) {
-                    cache_insert((uint64_t) l1_unique_misses[m], l1_miss_decoded.data() + m * (size_t) head_dim);
+                    const uint8_t * rp = l1_miss_raw.empty() ? nullptr : (l1_miss_raw.data() + m * row_bytes);
+                    cache_insert_miss(true, (uint64_t) l1_unique_misses[m], rp, l1_miss_decoded.data() + m * (size_t) head_dim);
                 }
                 if (!l1_cache_only) {
                     for (size_t m = 0; m < l14_unique_misses.size(); ++m) {
-                        cache_insert((uint64_t) l14_unique_misses[m], l14_miss_decoded.data() + m * (size_t) head_dim);
+                        const uint8_t * rp = l14_miss_raw.empty() ? nullptr : (l14_miss_raw.data() + m * row_bytes);
+                        cache_insert_miss(false, (uint64_t) l14_unique_misses[m], rp, l14_miss_decoded.data() + m * (size_t) head_dim);
                     }
                 }
                 cache_updated = true;
@@ -623,24 +740,20 @@ struct dsv41_engram_reader {
                 std::memcpy(out, miss_decoded.data() + m * (size_t) head_dim,
                             (size_t) head_dim * sizeof(float));
             } else {
-                size_t s = 0;
-                const int w = cache_lookup_way((uint64_t) r, s);
-                GGML_ASSERT(w >= 0);
-                cache_lru[s] = (uint8_t) (w ^ 1);
-                std::memcpy(out, cache_vals.data() + (s * 2 + (size_t) w) * (size_t) head_dim,
-                            (size_t) head_dim * sizeof(float));
+                cache_read_to_f32(true, (uint64_t) r, out);
             }
         }
 
         // Only populate 2-way cache after the last Engram module in this ubatch has read its hits,
         // so two rows in the same ubatch hashing to the same cache set can never evict each other mid-batch.
-        if (!cache_updated && (size_t) (e + 1) >= cur_ids.size() && cache_sets > 0 && !unique_misses.empty()) {
+        if (!cache_updated && (size_t) (e + 1) >= cur_ids.size() && l1_cache.sets > 0 && !unique_misses.empty()) {
             for (size_t m = 0; m < unique_misses.size(); ++m) {
                 if (l1_cache_only && cur_ids.size() > 1 &&
                     !std::binary_search(l1_misses.begin(), l1_misses.end(), unique_misses[m])) {
                     continue;
                 }
-                cache_insert((uint64_t) unique_misses[m], miss_decoded.data() + m * (size_t) head_dim);
+                const uint8_t * rp = miss_raw.empty() ? nullptr : (miss_raw.data() + m * row_bytes);
+                cache_insert_miss(true, (uint64_t) unique_misses[m], rp, miss_decoded.data() + m * (size_t) head_dim);
             }
             cache_updated = true;
         }
@@ -667,23 +780,19 @@ struct dsv41_engram_reader {
                     std::memcpy(out, miss_decoded.data() + m * (size_t) head_dim,
                                 (size_t) head_dim * sizeof(float));
                 } else {
-                    size_t s = 0;
-                    const int w = cache_lookup_way((uint64_t) r, s);
-                    GGML_ASSERT(w >= 0);
-                    cache_lru[s] = (uint8_t) (w ^ 1);
-                    std::memcpy(out, cache_vals.data() + (s * 2 + (size_t) w) * (size_t) head_dim,
-                                (size_t) head_dim * sizeof(float));
+                    cache_read_to_f32(true, (uint64_t) r, out);
                 }
             }
         }
 
-        if (!cache_updated && cache_sets > 0 && !unique_misses.empty()) {
+        if (!cache_updated && l1_cache.sets > 0 && !unique_misses.empty()) {
             for (size_t m = 0; m < unique_misses.size(); ++m) {
                 if (l1_cache_only && cur_ids.size() > 1 &&
                     !std::binary_search(l1_misses.begin(), l1_misses.end(), unique_misses[m])) {
                     continue;
                 }
-                cache_insert((uint64_t) unique_misses[m], miss_decoded.data() + m * (size_t) head_dim);
+                const uint8_t * rp = miss_raw.empty() ? nullptr : (miss_raw.data() + m * row_bytes);
+                cache_insert_miss(true, (uint64_t) unique_misses[m], rp, miss_decoded.data() + m * (size_t) head_dim);
             }
             cache_updated = true;
         }
@@ -1302,16 +1411,21 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
                 const int64_t n_state  = comp_state->get_n_rows();
                 GGML_ASSERT(ci.state_read_idxs->ne[0] == ratio*n_blocks);
 
-                ggml_tensor * src_kv    = ggml_concat(ctx0, ggml_view_2d(ctx0, restored_kv,    restored_kv->ne[0],    n_state, restored_kv->nb[1],    0), state_kv,    1);
-                ggml_tensor * src_score = ggml_concat(ctx0, ggml_view_2d(ctx0, restored_score, restored_score->ne[0], n_state, restored_score->nb[1], 0), state_score, 1);
+                ggml_tensor * src_kv = ggml_concat(ctx0, ggml_view_2d(ctx0, restored_kv, restored_kv->ne[0], n_state, restored_kv->nb[1], 0), state_kv, 1);
+                ggml_tensor * v = ggml_get_rows(ctx0, src_kv, ci.state_read_idxs);
+                ggml_tensor * comp = nullptr;
+                if (ratio == 1) {
+                    // i524: length-1 softmax(0) is identically 1.0f; skip dead score concat/get_rows/permute/cont/softmax/mul/sum_rows (L20 HCA).
+                    comp = ggml_reshape_3d(ctx0, v, n_embd_head, 1, n_blocks);
+                } else {
+                    ggml_tensor * src_score = ggml_concat(ctx0, ggml_view_2d(ctx0, restored_score, restored_score->ne[0], n_state, restored_score->nb[1], 0), state_score, 1);
+                    ggml_tensor * s = ggml_get_rows(ctx0, src_score, ci.state_read_idxs);
+                    v = ggml_cont(ctx0, ggml_permute(ctx0, ggml_reshape_3d(ctx0, v, n_embd_head, ratio, n_blocks), 1, 0, 2, 3));
+                    s = ggml_cont(ctx0, ggml_permute(ctx0, ggml_reshape_3d(ctx0, s, n_embd_head, ratio, n_blocks), 1, 0, 2, 3));
 
-                ggml_tensor * v = ggml_get_rows(ctx0, src_kv,    ci.state_read_idxs);
-                ggml_tensor * s = ggml_get_rows(ctx0, src_score, ci.state_read_idxs);
-                v = ggml_cont(ctx0, ggml_permute(ctx0, ggml_reshape_3d(ctx0, v, n_embd_head, ratio, n_blocks), 1, 0, 2, 3));
-                s = ggml_cont(ctx0, ggml_permute(ctx0, ggml_reshape_3d(ctx0, s, n_embd_head, ratio, n_blocks), 1, 0, 2, 3));
-
-                ggml_tensor * comp = ggml_sum_rows(ctx0, ggml_mul(ctx0, v, ggml_soft_max(ctx0, s)));
-                comp = ggml_cont(ctx0, ggml_permute(ctx0, comp, 1, 0, 2, 3));
+                    comp = ggml_sum_rows(ctx0, ggml_mul(ctx0, v, ggml_soft_max(ctx0, s)));
+                    comp = ggml_cont(ctx0, ggml_permute(ctx0, comp, 1, 0, 2, 3));
+                }
                 comp = build_norm(comp, layer.attn_comp_norm, nullptr, LLM_NORM_RMS, il);
                 cb(comp, "comp_latent", il);
 
@@ -1494,8 +1608,16 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
         const int64_t k_sel    = top_k->ne[0];
         const int64_t n_raw    = raw_k->ne[2];
 
+        // i523: Pillar A 100%-lossless DSA shared-KV fast path (eliminates 38x raw_k repeat_4d / doubling concats,
+        // 8x argsort, and 16x comp_k expansion when n_comp <= LLAMA_DSV41_DENSE_MAX_COMP; default 1024 = 2 * k_sel,
+        // covering N_ctx<=2048 CSA L2..19 and N_ctx<=1024 HCA L20..39; set 0 to restore upstream gather).
+        static const int64_t dense_max_comp = [] {
+            const char * v = getenv("LLAMA_DSV41_DENSE_MAX_COMP");
+            return (v != nullptr && *v != '\0') ? std::max<int64_t>(0, atoll(v)) : INT64_C(1024);
+        }();
+        const bool dense_shared_kv = (n_stream == 1 && nt > 1 && n_comp <= dense_max_comp);
         // few queries per stream: attend over [window | top-k rows of the query], one FA stream per query; same keys and mask as dense, different key order
-        const bool gather = sparse && cparams.flash_attn && raw_mask->type == GGML_TYPE_F16 && ci.kq_mask->type == GGML_TYPE_F16 &&
+        const bool gather = !dense_shared_kv && sparse && cparams.flash_attn && raw_mask->type == GGML_TYPE_F16 && ci.kq_mask->type == GGML_TYPE_F16 &&
                 ((n_stream == 1 && nt <= 32) || nt == n_stream);
 
         if (gather) {
@@ -1562,27 +1684,35 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
             out = build_attn_mha(q, k_all, k_all, kq_mask, nullptr, nullptr, nullptr, layer.attn_sinks, nullptr, 0, kq_scale, il);
         } else {
             // dense attention over [window | all compressed rows], selection applied as a mask
-            ggml_tensor * comp_k = ggml_view_4d(ctx0, comp_all, n_embd_head, 1, n_comp, n_stream,
-                    comp_all->nb[1], comp_all->nb[2], comp_all->nb[3], 0);
-            if (k_rot) {
-                // compressed rows are stored unrotated: rotate in F32, then cast to the cache type
-                comp_k = comp_k->type != GGML_TYPE_F32 ? ggml_cast(ctx0, comp_k, GGML_TYPE_F32) : ggml_cont(ctx0, comp_k);
-                comp_k = llama_mul_mat_hadamard(ctx0, comp_k, k_rot);
-                if (comp_k->type != raw_k->type) {
-                    comp_k = ggml_cast(ctx0, comp_k, raw_k->type);
+            // i523: cache comp_k per KV source (38x -> 4x) and kq_mask per top-k source (38x -> 8x)
+            // using disjoint negative sentinel keys in existing gather_k_of / gather_mask_of maps (no header edits).
+            ggml_tensor *& comp_k = gather_k_of[{rd, k_rot ? -2 : -1}];
+            if (!comp_k) {
+                comp_k = ggml_view_4d(ctx0, comp_all, n_embd_head, 1, n_comp, n_stream,
+                        comp_all->nb[1], comp_all->nb[2], comp_all->nb[3], 0);
+                if (k_rot) {
+                    // compressed rows are stored unrotated: rotate in F32, then cast to the cache type
+                    comp_k = comp_k->type != GGML_TYPE_F32 ? ggml_cast(ctx0, comp_k, GGML_TYPE_F32) : ggml_cont(ctx0, comp_k);
+                    comp_k = llama_mul_mat_hadamard(ctx0, comp_k, k_rot);
+                    if (comp_k->type != raw_k->type) {
+                        comp_k = ggml_cast(ctx0, comp_k, raw_k->type);
+                    }
+                } else if (ggml_is_quantized(comp_k->type)) {
+                    // quantized cache without rotation (LLAMA_ATTN_ROT_DISABLE=1): via F32 for the same reason
+                    comp_k = ggml_cast(ctx0, ggml_cast(ctx0, comp_k, GGML_TYPE_F32), raw_k->type);
+                } else {
+                    comp_k = comp_k->type != raw_k->type ? ggml_cast(ctx0, comp_k, raw_k->type) : ggml_cont(ctx0, comp_k);
                 }
-            } else if (ggml_is_quantized(comp_k->type)) {
-                // quantized cache without rotation (LLAMA_ATTN_ROT_DISABLE=1): via F32 for the same reason
-                comp_k = ggml_cast(ctx0, ggml_cast(ctx0, comp_k, GGML_TYPE_F32), raw_k->type);
-            } else {
-                comp_k = comp_k->type != raw_k->type ? ggml_cast(ctx0, comp_k, raw_k->type) : ggml_cont(ctx0, comp_k);
+                cb(comp_k, "comp_k", il);
             }
-            cb(comp_k, "comp_k", il);
             ggml_tensor * k_all = ggml_concat(ctx0, raw_k, comp_k, 2);
 
-            ggml_tensor * sel_mask = build_top_k_mask(ci.kq_mask, top_k, "comp_top_k_mask", il);
-            ggml_tensor * kq_mask  = ggml_concat(ctx0, raw_mask, sel_mask, 0);
-            cb(kq_mask, "comp_kq_mask", il);
+            ggml_tensor *& kq_mask = gather_mask_of[-(topk_src + 1)];
+            if (!kq_mask) {
+                ggml_tensor * sel_mask = build_top_k_mask(ci.kq_mask, top_k, "comp_top_k_mask", il);
+                kq_mask = ggml_concat(ctx0, raw_mask, sel_mask, 0);
+                cb(kq_mask, "comp_kq_mask", il);
+            }
 
             // at most window + top-k visible columns per query: lets CUDA FA gather only those
             const int64_t n_kv_max = sparse ? std::min<int64_t>(raw_mask->ne[0], hparams.n_swa) + k_sel : 0;
@@ -1720,12 +1850,19 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
         ggml_set_name(engram_keep, "engram_keep");
         inp41->engram_keep = engram_keep;
     }
+    // i524: skip dead candidate-block selection (L20 pick_blk + L24/28/32/36 use_blk) when all blocks fit inside
+    // dsv41_cand_topk_blocks * dsv41_cand_block_size (2048 * 8 = 16384 compressed rows); keep cand_pin null so no unused input.
+    static const bool skip_dead_cand = [] {
+        const char * v = getenv("LLAMA_DSV41_SKIP_DEAD_CAND");
+        return v == nullptr || *v == '\0' || atoi(v) != 0;
+    }();
     ggml_tensor * cand_pin = nullptr;
     if (hparams.dsv41_cand_src >= 0 && (!cparams.ced_encoder_only || hparams.dsv41_cand_src < 20)) {
         inp41->cand_csa = hparams.dsv4_compress_ratios[hparams.dsv41_cand_src] == 2;
         const auto & ci = inp41->cand_csa ? inp_dsv4->get_csa() : inp_dsv4->get_hca();
-        if (ci.kq_mask) {
-            const int64_t bs = hparams.dsv41_cand_block_size;
+        const int64_t bs = hparams.dsv41_cand_block_size;
+        const int64_t max_cand_comp = (int64_t) hparams.dsv41_cand_topk_blocks * bs;
+        if (ci.kq_mask && (!skip_dead_cand || ci.kq_mask->ne[0] > max_cand_comp)) {
             cand_pin = ggml_new_tensor_4d(ctx0, GGML_TYPE_F32, (ci.kq_mask->ne[0] + bs - 1)/bs, ci.kq_mask->ne[1], 1, ci.kq_mask->ne[3]);
             ggml_set_input(cand_pin);
             ggml_set_name(cand_pin, "cand_pin");
