@@ -1574,9 +1574,9 @@ struct mmid_row_mapping {
 
 struct mmid_strata_cache {
 #if defined(__x86_64__) && defined(__AVX2__) && defined(__FMA__)
-    _Alignas(32) uint8_t buf[32][8192 + 2048];
+    _Alignas(32) uint8_t buf[16][8192 + 2048];
 #endif
-    uint8_t valid[32];
+    uint8_t valid[16];
 };
 
 static void ggml_compute_forward_mul_mat_id_one_chunk(
@@ -1605,14 +1605,13 @@ static void ggml_compute_forward_mul_mat_id_one_chunk(
     const int64_t blck_1 = 16;
 
 #if defined(__x86_64__) && defined(__AVX2__) && defined(__FMA__)
-    // i261/i279/i499: 2-row + L2-tiled multi-token AVX2 MXFP4 weight/activation reuse (handles cne1 == 1..32 in 1 DDR4 pass).
+    // i261/i279: 2-row + multi-token AVX2 MXFP4 weight/activation reuse (handles cne1 == 1 and 2..8).
     if (type == GGML_TYPE_MXFP4) {
-        const int64_t mxfp4_tile = ((ne00 & 255) == 0 && ne00 <= 8192) ? 32 : 8;
-        for (int64_t iir1 = ir1_start; iir1 < ir1_end; iir1 += mxfp4_tile) {
-            const int n_y = (int) MIN(mxfp4_tile, ir1_end - iir1);
-            const void * vys[32];
-            float * dst_cols[32];
-            int64_t i12s[32];
+        for (int64_t iir1 = ir1_start; iir1 < ir1_end; iir1 += 8) {
+            const int n_y = (int) MIN(8, ir1_end - iir1);
+            const void * vys[8];
+            float * dst_cols[8];
+            int64_t i12s[8];
             for (int k = 0; k < n_y; ++k) {
                 struct mmid_row_mapping rm = expert_rows[iir1 + k];
                 const int64_t i1  = rm.i1;
@@ -1626,11 +1625,11 @@ static void ggml_compute_forward_mul_mat_id_one_chunk(
                 dst_cols[k] = (float *) ((char *) dst->data + (i1*nb1 + i12*nb2));
             }
             if ((ne00 & 255) == 0 && ne00 <= 8192) {
-                const uint8_t * acts[32];
-                if (strata_cache != NULL && ((ne11 == 1 && ne12 <= 32) || (ne11 != 1 && ir1_end <= 32))) {
+                const uint8_t * acts[8];
+                if (strata_cache != NULL && ((ne11 == 1 && ne12 <= 16) || (ne11 != 1 && ir1_end <= 16))) {
                     for (int k = 0; k < n_y; ++k) {
                         const int64_t slot_idx = (ne11 == 1) ? i12s[k] : (iir1 + k);
-                        assert(slot_idx >= 0 && slot_idx < 32);
+                        assert(slot_idx >= 0 && slot_idx < 16);
                         if (!strata_cache->valid[slot_idx]) {
                             ggml_vec_dot_mxfp4_q8_0_strata_pack((int) ne00, vys[k], strata_cache->buf[slot_idx]);
                             strata_cache->valid[slot_idx] = 1;
@@ -1639,7 +1638,7 @@ static void ggml_compute_forward_mul_mat_id_one_chunk(
                     }
                     ggml_vec_dot_mxfp4_q8_0_strata_rows((int) ne00, dst_cols, ir0_start, ir0_end, src0_cur, nb01, acts, n_y);
                 } else {
-                    _Alignas(32) uint8_t act_buf[32][8192 + 2048];
+                    _Alignas(32) uint8_t act_buf[8][8192 + 2048];
                     for (int k = 0; k < n_y; ++k) {
                         ggml_vec_dot_mxfp4_q8_0_strata_pack((int) ne00, vys[k], act_buf[k]);
                         acts[k] = act_buf[k];
@@ -2200,9 +2199,9 @@ static void ggml_compute_forward_mul_mat_id_impl(
 #if defined(__x86_64__) && defined(__AVX2__) && defined(__FMA__)
         struct mmid_strata_cache strata_cache;
         struct mmid_strata_cache * strata_cache_ptr = NULL;
-        // i346/i352/i378/i499: Enable strata_cache for both gate+up (ne11==1) AND down_exps (ne11>1, reset per expert)
-        // when ne12 <= 32, eliminating redundant strata_pack calls across B=1..32 (100% bit-identical).
-        if (ne12 <= 32 && (ne00 & 255) == 0 && ne00 <= 8192 &&
+        // i346/i352/i378: Enable strata_cache for both gate+up (ne11==1) AND down_exps (ne11>1, reset per expert)
+        // when ne12 <= 16, eliminating 80x redundant strata_pack calls per down_exps expert (100% bit-identical).
+        if (ne12 <= 16 && (ne00 & 255) == 0 && ne00 <= 8192 &&
             (type == GGML_TYPE_MXFP4 || (dst2 && dst2->src[0]->type == GGML_TYPE_MXFP4))) {
             memset(strata_cache.valid, 0, sizeof(strata_cache.valid));
             strata_cache_ptr = &strata_cache;
