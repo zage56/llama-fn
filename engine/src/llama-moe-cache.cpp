@@ -5715,11 +5715,10 @@ struct llama_moe_cache::impl {
                 g.n_slots = 0;
                 continue;
             }
-            // i497 (Pillar A, 100% lossless): Latency-balanced Ping-Pong Hybrid Pinned-PCIe f* || Dual-Xeon CPU
-            // Opt-in via LLAMA_MOE_PCIE_COEXEC_K (up to 12; allocates 2*K ping-pong ephemeral VRAM slots)
+            // i475.4: Disable ephemeral PCIeCoExec by default (Gen3 x16 PCIe is 8x slower than Dual-Xeon DDR4; opt-in via LLAMA_MOE_PCIE_COEXEC_K)
             static const int32_t pcie_coexec_k = [] {
                 const char * v = getenv("LLAMA_MOE_PCIE_COEXEC_K");
-                return (v != nullptr && *v != '\0') ? std::clamp(atoi(v), 0, 12) : 0;
+                return (v != nullptr && *v != '\0') ? std::clamp(atoi(v), 0, 4) : 0;
             }();
             const int32_t n_eph_g = (!is_draft_model && pcie_coexec_k > 0 && g.n_slots > 64 &&
                                      g.n_slots < (int32_t) g.layers.size() * n_expert)
@@ -8863,69 +8862,59 @@ struct llama_moe_cache::impl {
         if (exact_gating) {
             ubatch_exact_fills += (int32_t) fills.size();
         }
-        // i475 + i497 (Pillar A, 100% lossless Latency-Balanced Ping-Pong Hybrid Pinned-PCIe f* || Dual-Xeon CPU):
-        // Dynamically compute optimal n_steal = floor((N_cpu * T_cpu - T_gpu_base) / (T_pcie + T_cpu)) so light layers
-        // pay 0 PCIe overhead while heavy layers (prose/svg/code) execute pinned SDMA H2D + GPU MoE in parallel with CPU MoE!
-        if (!is_draft_model && g.lru.n_ephemeral >= 2 && n_tok >= 1 && n_tok <= 32 && has_cpu &&
+        // i475 (100% lossless Pinned-Only PCIeCoExec): steal up to k=2 heavy multi-token Tier-2 RAM experts
+        // ONLY when ALL projections pass is_pinned_dma() (zero CPU copy_pool memcpy, 20 GB/s parallel SDMA || 88 GB/s CPU).
+        if (!is_draft_model && g.lru.n_ephemeral >= 2 && n_tok >= 2 && n_tok <= 32 && has_cpu &&
             ram_active && fast_ram_h2d && !direct && !vram_borrowed && !cpu.empty() &&
             !is_supergraph_layer(il) && !is_full_resident_layer(il) && !g.tid_preresolve &&
             !devices[g.id].ram_ring.pinned_spans.empty()) {
             const int32_t bank_cap = g.lru.n_ephemeral / 2;
             const int32_t eph_base = (g.n_slots - g.lru.n_ephemeral) + ((il & 1) * bank_cap);
-            const float t_pcie_ms = 1.464f;
-            const float t_cpu_ms  = (n_tok <= 8) ? 0.35f : 0.48f;
-            const float t_gpu_ms  = 0.90f;
-            const float layer_cpu_ms = (float) cpu.size() * t_cpu_ms;
-            const int32_t opt_steal = (layer_cpu_ms > t_gpu_ms + t_pcie_ms)
-                ? (int32_t) ((layer_cpu_ms - t_gpu_ms) / (t_pcie_ms + t_cpu_ms))
-                : 0;
-            if (opt_steal > 0) {
-                std::vector<std::pair<int32_t, int32_t>> cands;
-                cands.reserve(cpu.size());
-                for (const auto & cf : cpu) {
-                    const int32_t e = cf.expert;
-                    const int32_t rs = g.ram.lookup(il, e);
-                    if (rs < 0 || (g.ram.inflight && g.ram.inflight[rs].load(std::memory_order_acquire) != 0)) {
-                        continue;
+            std::vector<std::pair<int32_t, int32_t>> cands;
+            cands.reserve(cpu.size());
+            for (const auto & cf : cpu) {
+                const int32_t e = cf.expert;
+                const int32_t rs = g.ram.lookup(il, e);
+                if (rs < 0 || (g.ram.inflight && g.ram.inflight[rs].load(std::memory_order_acquire) != 0)) {
+                    continue;
+                }
+                bool all_pinned = true;
+                for (size_t ip = 0; ip < l.experts.size(); ++ip) {
+                    if (ip >= g.ram.banks.size() || g.ram.banks[ip]->type != g.banks[ip]->type ||
+                        (g.banks[ip]->flags & GGML_TENSOR_FLAG_WHT32)) {
+                        all_pinned = false; break;
                     }
-                    bool all_pinned = true;
-                    for (size_t ip = 0; ip < l.experts.size(); ++ip) {
-                        if (ip >= g.ram.banks.size() || g.ram.banks[ip]->type != g.banks[ip]->type ||
-                            (g.banks[ip]->flags & GGML_TENSOR_FLAG_WHT32)) {
-                            all_pinned = false; break;
-                        }
-                        const size_t mat_sz = bank_matrix_bytes(g.banks[ip]);
-                        const uint8_t * rsrc = (const uint8_t *) g.ram.banks[ip]->data + (size_t) rs * g.ram.banks[ip]->nb[2];
-                        if (!devices[g.id].ram_ring.is_pinned_dma(rsrc, mat_sz)) {
-                            all_pinned = false; break;
-                        }
-                    }
-                    if (!all_pinned) { continue; }
-                    int32_t hits = 0;
-                    for (int64_t t = 0; t < n_tok; ++t) {
-                        for (int32_t k = 0; k < n_used; ++k) {
-                            if (ids[t * n_used + k] == e) { ++hits; break; }
-                        }
-                    }
-                    if (hits >= 1) {
-                        cands.push_back({ hits, e });
+                    const size_t mat_sz = bank_matrix_bytes(g.banks[ip]);
+                    const uint8_t * rsrc = (const uint8_t *) g.ram.banks[ip]->data + (size_t) rs * g.ram.banks[ip]->nb[2];
+                    if (!devices[g.id].ram_ring.is_pinned_dma(rsrc, mat_sz)) {
+                        all_pinned = false; break;
                     }
                 }
-                if (!cands.empty()) {
-                    std::sort(cands.begin(), cands.end(), [](const auto & a, const auto & b) {
-                        return a.first != b.first ? a.first > b.first : a.second < b.second;
-                    });
-                    const int32_t n_steal = std::min<int32_t>(std::min<int32_t>(bank_cap, opt_steal), (int32_t) cands.size());
-                    int32_t * sm = g.lru.slot_map[il];
-                    for (int32_t k = 0; k < n_steal; ++k) {
-                        const int32_t e = cands[k].second;
-                        const int32_t s_eph = eph_base + k;
-                        sm[e] = s_eph;
-                        l.eph_experts.push_back(e);
-                        fills.push_back({ e, s_eph });
-                        auto it_c = std::find_if(cpu.begin(), cpu.end(), [e](const auto & cf) { return cf.expert == e; });
-                        if (it_c != cpu.end()) { cpu.erase(it_c); }
+                if (!all_pinned) { continue; }
+                int32_t hits = 0;
+                for (int64_t t = 0; t < n_tok; ++t) {
+                    for (int32_t k = 0; k < n_used; ++k) {
+                        if (ids[t * n_used + k] == e) { ++hits; break; }
                     }
+                }
+                if (hits >= 2) {
+                    cands.push_back({ hits, e });
+                }
+            }
+            if (!cands.empty()) {
+                std::sort(cands.begin(), cands.end(), [](const auto & a, const auto & b) {
+                    return a.first != b.first ? a.first > b.first : a.second < b.second;
+                });
+                const int32_t n_steal = std::min<int32_t>(bank_cap, (int32_t) cands.size());
+                int32_t * sm = g.lru.slot_map[il];
+                for (int32_t k = 0; k < n_steal; ++k) {
+                    const int32_t e = cands[k].second;
+                    const int32_t s_eph = eph_base + k;
+                    sm[e] = s_eph;
+                    l.eph_experts.push_back(e);
+                    fills.push_back({ e, s_eph });
+                    auto it_c = std::find_if(cpu.begin(), cpu.end(), [e](const auto & cf) { return cf.expert == e; });
+                    if (it_c != cpu.end()) { cpu.erase(it_c); }
                 }
             }
         }
