@@ -1754,6 +1754,14 @@ void ggml_cpu_mmid_set_ram_hook(ggml_cpu_mmid_is_inflight_t is_inf, ggml_cpu_mmi
     g_ram_hook_ctx         = ctx;
 }
 
+static inline bool ggml_is_dspark_page_striped_name(const char * name) {
+    return strncmp(name, "dspark_p.", 9) == 0;
+}
+
+static inline bool ggml_is_numa_page_striped_name(const char * name) {
+    return strncmp(name, "moe_ram_p.", 10) == 0 || ggml_is_dspark_page_striped_name(name);
+}
+
 static int ggml_mmid_prepare_ram_phases(
         const struct ggml_tensor * src0,
         const int32_t * act_a,
@@ -1988,10 +1996,10 @@ static void ggml_compute_forward_mul_mat_id_impl(
             g_state.numa.n_nodes == 2 &&
             nth >= 2 &&
             type == GGML_TYPE_MXFP4 &&
-            strncmp(src0->name, "moe_ram_p.", 10) == 0 &&
+            ggml_is_numa_page_striped_name(src0->name) &&
             (src0->ne[1] & 63) == 0 &&
             (!dst2 || (dst2->src[0]->type == GGML_TYPE_MXFP4 &&
-                       strncmp(dst2->src[0]->name, "moe_ram_p.", 10) == 0 &&
+                       ggml_is_numa_page_striped_name(dst2->src[0]->name) &&
                        (dst2->src[0]->ne[1] & 63) == 0));
         const bool numa_sharded_1 = !numa_page_striped_1 &&
             ggml_is_numa() &&
@@ -2006,7 +2014,9 @@ static void ggml_compute_forward_mul_mat_id_impl(
             *(atomic_int *)(atomic_current_chunk + k) = numa_sharded_1 ? 0 : nth;
         }
         if (ith == 0) {
-            *shared_np2 = ggml_mmid_prepare_ram_phases(src0, act_a, n_act, phase2_flag);
+            *shared_np2 = ggml_is_dspark_page_striped_name(src0->name)
+                ? 0
+                : ggml_mmid_prepare_ram_phases(src0, act_a, n_act, phase2_flag);
         }
         ggml_barrier(params->threadpool);
 
@@ -2194,8 +2204,11 @@ static void ggml_compute_forward_mul_mat_id_impl(
             g_state.numa.n_nodes == 2 &&
             nth >= 2 &&
             type == GGML_TYPE_MXFP4 &&
-            strncmp(src0->name, "moe_ram_p.", 10) == 0 &&
-            (!dst2 || (dst2->src[0]->type == GGML_TYPE_MXFP4 && strncmp(dst2->src[0]->name, "moe_ram_p.", 10) == 0));
+            ggml_is_numa_page_striped_name(src0->name) &&
+            (src0->ne[1] & 63) == 0 &&
+            (!dst2 || (dst2->src[0]->type == GGML_TYPE_MXFP4 &&
+                       ggml_is_numa_page_striped_name(dst2->src[0]->name) &&
+                       (dst2->src[0]->ne[1] & 63) == 0));
         const bool numa_sharded = !numa_page_striped &&
             ggml_is_numa() &&
             g_state.numa.numa_strategy == GGML_NUMA_STRATEGY_DISTRIBUTE &&
@@ -2209,7 +2222,9 @@ static void ggml_compute_forward_mul_mat_id_impl(
             *(atomic_int *)(atomic_current_chunk + k) = (numa_sharded || numa_page_striped) ? 0 : nth;
         }
         if (ith == 0) {
-            *shared_np2 = ggml_mmid_prepare_ram_phases(src0, act_a, n_act, phase2_flag);
+            *shared_np2 = ggml_is_dspark_page_striped_name(src0->name)
+                ? 0
+                : ggml_mmid_prepare_ram_phases(src0, act_a, n_act, phase2_flag);
         }
         ggml_barrier(params->threadpool);
 
@@ -2391,7 +2406,7 @@ static void ggml_compute_forward_mul_mat_id_impl(
                 const struct ggml_tensor * ds0 = down_node->src[0];
                 // i459: Phase-aware down_node reap! If n_phases == 1 (either 0 SSD misses or all SSD misses),
                 // reap down now; if n_phases == 2, compute Phase-0 RAM-hit down FIRST while SSD down CQEs finish!
-                if (n_phases == 1 && ith == 0 && g_ram_hook_wait_slots != NULL) {
+                if (n_phases == 1 && ith == 0 && g_ram_hook_wait_slots != NULL && !ggml_is_dspark_page_striped_name(ds0->name)) {
                     g_ram_hook_wait_slots(g_ram_hook_ctx, ds0, act_a, NULL, n_act);
                 }
                 ggml_barrier(params->threadpool);
@@ -2808,7 +2823,7 @@ static void ggml_compute_forward_mul_mat_id_impl(
         int n_act_gen = 0;
         int n_p2 = 0;
         memset(phase2_flag, 0, (size_t) n_as);
-        if (g_ram_hook_is_inflight != NULL) {
+        if (g_ram_hook_is_inflight != NULL && !ggml_is_dspark_page_striped_name(src0->name)) {
             for (int cur_a = 0; cur_a < n_as; ++cur_a) {
                 if (matrix_row_counts[cur_a] > 0) {
                     ++n_act_gen;
@@ -4415,10 +4430,11 @@ static int ggml_cpu_try_fuse_ops(
                     ggml_is_numa() && g_state.numa.numa_strategy == GGML_NUMA_STRATEGY_DISTRIBUTE &&
                     g_state.numa.n_nodes == 2 && params->nth >= 2 &&
                     node->src[0]->type == GGML_TYPE_MXFP4 && next->src[0]->type == GGML_TYPE_MXFP4 &&
-                    (strncmp(node->src[0]->name, "moe_ram_s.", 10) == 0 || strncmp(node->src[0]->name, "moe_ram_p.", 10) == 0) &&
-                    (strncmp(next->src[0]->name, "moe_ram_s.", 10) == 0 || strncmp(next->src[0]->name, "moe_ram_p.", 10) == 0) &&
+                    (strncmp(node->src[0]->name, "moe_ram_s.", 10) == 0 || ggml_is_numa_page_striped_name(node->src[0]->name)) &&
+                    (strncmp(next->src[0]->name, "moe_ram_s.", 10) == 0 || ggml_is_numa_page_striped_name(next->src[0]->name)) &&
+                    (!ggml_is_dspark_page_striped_name(node->src[0]->name) || node->src[2]->ne[1] <= 16) &&
                     node->src[0]->ne[1] == next->src[0]->ne[1] &&
-                    ((strncmp(node->src[0]->name, "moe_ram_p.", 10) == 0) ? ((node->src[0]->ne[1] & 63) == 0) : ((node->src[0]->ne[1] & 31) == 0)) &&
+                    (ggml_is_numa_page_striped_name(node->src[0]->name) ? ((node->src[0]->ne[1] & 63) == 0) : ((node->src[0]->ne[1] & 31) == 0)) &&
                     node->src[0]->ne[1] <= 8192) {
                     struct ggml_tensor * glu  = cgraph->nodes[node_n + 2];
                     struct ggml_tensor * down = cgraph->nodes[node_n + 3];
@@ -4436,7 +4452,7 @@ static int ggml_cpu_try_fuse_ops(
                         down->src[0]->ne[2] == node->src[0]->ne[2] &&
                         down->src[0]->ne[3] == 1 &&
                         down->src[0]->nb[0] == ggml_type_size(down->src[0]->type) &&
-                        (strncmp(down->src[0]->name, "moe_ram_s.", 10) == 0 || strncmp(down->src[0]->name, "moe_ram_p.", 10) == 0) &&
+                        (strncmp(down->src[0]->name, "moe_ram_s.", 10) == 0 || ggml_is_numa_page_striped_name(down->src[0]->name)) &&
                         !ggml_cpu_extra_work_size(params->nth, down, &dummy)) {
                         const enum ggml_type vdt = type_traits_cpu[node->src[0]->type].vec_dot_type;
                         const size_t g_off = GGML_PAD((size_t) (node->src[1]->ne[1] * node->src[1]->ne[2]) * ggml_row_size(vdt, node->src[1]->ne[0]), 64);

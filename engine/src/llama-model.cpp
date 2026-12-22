@@ -41,6 +41,21 @@
 #include <string>
 #include <vector>
 
+#if defined(__linux__)
+#include <cerrno>
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#ifndef MPOL_BIND
+#define MPOL_BIND 2
+#endif
+#ifndef MPOL_MF_MOVE
+#define MPOL_MF_MOVE (1 << 1)
+#endif
+#endif
+
 static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params & params) {
     switch (arch) {
         case LLM_ARCH_CLIP:
@@ -1502,6 +1517,38 @@ struct llama_model::impl {
     bool has_tensor_overrides;
 
     std::vector<float> tensor_split_owned;
+
+#if defined(__linux__)
+    struct dspark_stripe_region {
+        ggml_backend_buffer_ptr bbuf; // destroy wrapper before munmap
+        void * ptr = nullptr;
+        size_t len = 0;
+        dspark_stripe_region(ggml_backend_buffer_t b, void * p, size_t n) : bbuf(b), ptr(p), len(n) {}
+        dspark_stripe_region(dspark_stripe_region && o) noexcept : bbuf(std::move(o.bbuf)), ptr(o.ptr), len(o.len) {
+            o.ptr = nullptr;
+            o.len = 0;
+        }
+        dspark_stripe_region & operator=(dspark_stripe_region && o) noexcept {
+            if (this != &o) {
+                bbuf.reset();
+                if (ptr && len) { munmap(ptr, len); }
+                bbuf = std::move(o.bbuf);
+                ptr = o.ptr;
+                len = o.len;
+                o.ptr = nullptr;
+                o.len = 0;
+            }
+            return *this;
+        }
+        ~dspark_stripe_region() {
+            bbuf.reset();
+            if (ptr && len) { munmap(ptr, len); }
+        }
+        dspark_stripe_region(const dspark_stripe_region &) = delete;
+        dspark_stripe_region & operator=(const dspark_stripe_region &) = delete;
+    };
+    std::vector<dspark_stripe_region> dspark_stripe_regions;
+#endif
 };
 
 bool llama_prec_policy::apply(ggml_tensor * res, const ggml_tensor * w) const {
@@ -1856,6 +1903,78 @@ void llama_model_base::load_prec_policy(llama_model_loader & ml) {
     // per-tensor activation precision policy
     prec_policy.load(ml, *this);
 }
+
+#if defined(__linux__) && defined(SYS_mbind)
+static bool llama_dspark_has_two_numa_nodes() {
+    struct stat st;
+    return stat("/sys/devices/system/node/node1", &st) == 0 &&
+           stat("/sys/devices/system/node/node2", &st) != 0;
+}
+
+static bool llama_dspark_is_plain_cpu_mxfp4(const ggml_tensor * t) {
+    if (!t || !t->data || !t->buffer) {
+        return false;
+    }
+    if (t->type != GGML_TYPE_MXFP4 || t->ne[2] < 2 || t->ne[3] != 1 || (t->ne[1] & 63) != 0) {
+        return false;
+    }
+    if (!ggml_is_contiguous(t) || (size_t) t->nb[0] != ggml_type_size(GGML_TYPE_MXFP4)) {
+        return false;
+    }
+    if ((size_t) t->nb[2] < (size_t) t->nb[1] * (size_t) t->ne[1]) {
+        return false;
+    }
+    if (strncmp(t->name, "dspark_p.", 9) == 0 || strlen(t->name) + 9 >= GGML_MAX_NAME) {
+        return false;
+    }
+    if (!ggml_backend_buffer_is_host(t->buffer)) {
+        return false;
+    }
+    auto * bdev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(t->buffer));
+    if (bdev && ggml_backend_dev_type(bdev) != GGML_BACKEND_DEVICE_TYPE_CPU) {
+        return false;
+    }
+    const char * bname = ggml_backend_buffer_name(t->buffer);
+    return bname != nullptr && strncmp(bname, "CPU", 3) == 0;
+}
+
+// Matches ggml-cpu.c numa_page_striped: lower half [0..nr0/2) on Node 0, upper half [nr0/2..nr0) on Node 1.
+static bool llama_dspark_mbind_expert_halves(
+        uint8_t * base_ptr, size_t row_bytes, int64_t nr0, int64_t n_exp, size_t slice_bytes,
+        unsigned int mbind_flags, bool strict_all, size_t page_sz,
+        size_t & out_n0_bytes, size_t & out_n1_bytes) {
+    const unsigned long mask0 = 1UL << 0;
+    const unsigned long mask1 = 1UL << 1;
+    const size_t half_bytes = (size_t) (nr0 / 2) * row_bytes;
+    out_n0_bytes = 0;
+    out_n1_bytes = 0;
+    size_t fail_cnt = 0;
+
+    for (int64_t e = 0; e < n_exp; ++e) {
+        const uintptr_t s_beg = (uintptr_t) (base_ptr + (size_t) e * slice_bytes);
+        const uintptr_t s_end = s_beg + slice_bytes;
+        const uintptr_t p0    = (s_beg + page_sz - 1) & ~(page_sz - 1);
+        const uintptr_t p_mid = (s_beg + half_bytes + page_sz / 2) & ~(page_sz - 1);
+        const uintptr_t p1    = s_end & ~(page_sz - 1);
+        if (!(p0 < p_mid && p_mid < p1)) {
+            return false;
+        }
+        const size_t len0 = p_mid - p0;
+        const size_t len1 = p1 - p_mid;
+        if (syscall(SYS_mbind, (void *) p0, len0, MPOL_BIND, &mask0, 64UL, mbind_flags) != 0) {
+            if (!strict_all && (errno == ENOMEM || errno == EIO)) { ++fail_cnt; continue; }
+            return false;
+        }
+        if (syscall(SYS_mbind, (void *) p_mid, len1, MPOL_BIND, &mask1, 64UL, mbind_flags) != 0) {
+            if (!strict_all && (errno == ENOMEM || errno == EIO)) { ++fail_cnt; continue; }
+            return false;
+        }
+        out_n0_bytes += len0;
+        out_n1_bytes += len1;
+    }
+    return fail_cnt * 20 <= (size_t) n_exp;
+}
+#endif
 
 bool llama_model_base::load_tensors(llama_model_loader & ml) {
     const auto & split_mode   = params.split_mode;
@@ -2216,6 +2335,127 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
     load_tensors_hadamard();
     on_tensors_loaded();
+
+#if defined(__linux__) && defined(SYS_mbind)
+    // Env-gated lossless DSpark NUMA page-striping (LLAMA_DSPARK_NUMA_STRIPE=1):
+    // Splits every expert [0..nr0/2) -> Node 0 and [nr0/2..nr0) -> Node 1 (zero extra steady RSS)
+    // and prefixes tensor names with "dspark_p." to engage ggml-cpu.c numa_page_striped + 4-node fuse.
+    {
+        const char * env_stripe = getenv("LLAMA_DSPARK_NUMA_STRIPE");
+        if (env_stripe && atoi(env_stripe) != 0 && !use_mlock && n_layer_all <= 8 && llama_dspark_has_two_numa_nodes()) {
+            const size_t page_sz = (size_t) sysconf(_SC_PAGESIZE);
+            int striped_layers = 0;
+            int n_inplace = 0, n_mmap_copy = 0;
+            size_t tot_n0 = 0, tot_n1 = 0;
+            ggml_backend_dev_t cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+            for (int il = 0; il < n_layer_all; ++il) {
+                auto & layer = layers[il];
+                ggml_tensor * exps[3] = { layer.ffn_gate_exps, layer.ffn_up_exps, layer.ffn_down_exps };
+                if (!llama_dspark_is_plain_cpu_mxfp4(exps[0]) ||
+                    !llama_dspark_is_plain_cpu_mxfp4(exps[1]) ||
+                    !llama_dspark_is_plain_cpu_mxfp4(exps[2]) ||
+                    exps[0]->ne[1] != exps[1]->ne[1] ||
+                    exps[0]->ne[2] != exps[1]->ne[2] ||
+                    exps[0]->ne[2] != exps[2]->ne[2]) {
+                    continue;
+                }
+                bool ok[3] = { false, false, false };
+                size_t lb0[3] = { 0, 0, 0 }, lb1[3] = { 0, 0, 0 };
+                for (int ti = 0; ti < 3; ++ti) {
+                    ggml_tensor * t = exps[ti];
+                    const size_t row_bytes   = (size_t) t->nb[1];
+                    const int64_t nr0        = t->ne[1];
+                    const int64_t n_exp      = t->ne[2];
+                    const size_t slice_bytes = (size_t) t->nb[2];
+                    const size_t total_bytes = (size_t) n_exp * slice_bytes;
+                    int map_idx = -1;
+                    uintptr_t map_base = 0;
+                    for (size_t mi = 0; mi < pimpl->mappings.size(); ++mi) {
+                        const uintptr_t mb = (uintptr_t) pimpl->mappings[mi]->addr();
+                        const uintptr_t me = mb + pimpl->mappings[mi]->size();
+                        const uintptr_t tb = (uintptr_t) t->data;
+                        if (tb >= mb && tb + total_bytes <= me) {
+                            map_idx = (int) mi;
+                            map_base = mb;
+                            break;
+                        }
+                    }
+                    if (map_idx < 0) {
+                        // Case A (--no-mmap / anonymous heap): migrate strictly in-place, +0 MiB peak RSS.
+                        madvise((void *) ((uintptr_t) t->data & ~(page_sz - 1)),
+                                ((total_bytes + ((uintptr_t) t->data & (page_sz - 1)) + page_sz - 1) & ~(page_sz - 1)),
+                                MADV_NOHUGEPAGE);
+                        if (llama_dspark_mbind_expert_halves((uint8_t *) t->data, row_bytes, nr0, n_exp, slice_bytes,
+                                MPOL_MF_MOVE, false, page_sz, lb0[ti], lb1[ti])) {
+                            ok[ti] = true;
+                            ++n_inplace;
+                        }
+                    } else if (cpu_dev != nullptr) {
+                        // Case B (file mmap): set policy before first touch, stream-copy + drop file pages per slice (~+6 MiB peak).
+                        void * anon = mmap(nullptr, total_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+                        if (anon == MAP_FAILED) {
+                            continue;
+                        }
+                        madvise(anon, total_bytes, MADV_NOHUGEPAGE);
+                        if (!llama_dspark_mbind_expert_halves((uint8_t *) anon, row_bytes, nr0, n_exp, slice_bytes,
+                                0U, true, page_sz, lb0[ti], lb1[ti])) {
+                            munmap(anon, total_bytes);
+                            continue;
+                        }
+                        ggml_backend_buffer_t new_buf = ggml_backend_dev_buffer_from_host_ptr(cpu_dev, anon, total_bytes, total_bytes);
+                        if (!new_buf) {
+                            munmap(anon, total_bytes);
+                            continue;
+                        }
+                        ggml_backend_buffer_set_usage(new_buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+                        const uint8_t * src_base = (const uint8_t *) t->data;
+                        int fd = -1;
+                        if ((size_t) map_idx < pimpl->mapping_paths.size()) {
+                            fd = open(pimpl->mapping_paths[map_idx].c_str(), O_RDONLY);
+                        }
+                        for (int64_t e = 0; e < n_exp; ++e) {
+                            const uint8_t * s = src_base + (size_t) e * slice_bytes;
+                            uint8_t * d = (uint8_t *) anon + (size_t) e * slice_bytes;
+                            memcpy(d, s, slice_bytes);
+                            const uintptr_t sp0 = ((uintptr_t) s + page_sz - 1) & ~(page_sz - 1);
+                            const uintptr_t sp1 = ((uintptr_t) s + slice_bytes) & ~(page_sz - 1);
+                            if (sp1 > sp0) {
+                                madvise((void *) sp0, sp1 - sp0, MADV_DONTNEED);
+                                if (fd >= 0) {
+                                    posix_fadvise(fd, (off_t) (sp0 - map_base), (off_t) (sp1 - sp0), POSIX_FADV_DONTNEED);
+                                }
+                            }
+                        }
+                        if (fd >= 0) { close(fd); }
+                        t->data = anon;
+                        t->buffer = new_buf;
+                        pimpl->dspark_stripe_regions.emplace_back(new_buf, anon, total_bytes);
+                        ok[ti] = true;
+                        ++n_mmap_copy;
+                    }
+                }
+                if (ok[0] && ok[1] && ok[2]) {
+                    for (int ti = 0; ti < 3; ++ti) {
+                        char new_name[GGML_MAX_NAME];
+                        snprintf(new_name, sizeof(new_name), "dspark_p.%s", exps[ti]->name);
+                        ggml_set_name(exps[ti], new_name);
+                        tot_n0 += lb0[ti];
+                        tot_n1 += lb1[ti];
+                    }
+                    ++striped_layers;
+                }
+            }
+            if (striped_layers > 0) {
+                LLAMA_LOG_INFO("%s: LLAMA_DSPARK_NUMA_STRIPE=1: page-striped %d/%d layers (N0=%.2f GiB, N1=%.2f GiB, total=%.2f GiB, inplace=%d, mmap_copy=%d)\n",
+                    __func__, striped_layers, n_layer_all,
+                    tot_n0 / 1073741824.0, tot_n1 / 1073741824.0, (tot_n0 + tot_n1) / 1073741824.0,
+                    n_inplace, n_mmap_copy);
+            } else {
+                LLAMA_LOG_WARN("%s: LLAMA_DSPARK_NUMA_STRIPE=1: no eligible layers striped (mlock=%d)\n", __func__, (int) use_mlock);
+            }
+        }
+    }
+#endif
 
     return true;
 }
