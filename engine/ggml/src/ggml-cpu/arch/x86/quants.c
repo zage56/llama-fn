@@ -1569,7 +1569,7 @@ GGML_MXFP4_STRATA_DEFINE_ROWS(6)
 // i476: AVX512VL-256 (32 YMM registers, ZERO 512-bit ZMM instructions -> zero Skylake-SP AVX-512 turbo downclocking!)
 // Eliminates AVX2 16-reg spills on N=4..6 and eliminates 2x-3x DDR4 weight re-reads on N=7..12. 100% mathematically identical.
 #define GGML_MXFP4_STRATA_DEFINE_ROWS_VL(N)                                                                             \
-__attribute__((target("avx512vl,avx512bw,avx512dq,prefer-vector-width=256")))                                             \
+__attribute__((target("avx512vl,avx512bw,avx512dq")))                                                                   \
 static void ggml_mxfp4_strata_rows_vl_##N(int n, float * const * GGML_RESTRICT dst_cols, int64_t r0, int64_t r1,        \
         const char * GGML_RESTRICT w, size_t rb, const uint8_t * const * GGML_RESTRICT acts) {                          \
     const __m256i lut  = _mm256_setr_epi8(12, 13, 14, 15, 16, 18, 20, 24, 12, 11, 10, 9, 8, 6, 4, 0,                    \
@@ -1626,7 +1626,7 @@ static void ggml_mxfp4_strata_rows_vl_##N(int n, float * const * GGML_RESTRICT d
 }
 
 #define GGML_MXFP4_STRATA_DEFINE_ROWS_VL_1R(N)                                                                          \
-__attribute__((target("avx512vl,avx512bw,avx512dq,prefer-vector-width=256")))                                             \
+__attribute__((target("avx512vl,avx512bw,avx512dq")))                                                                   \
 static void ggml_mxfp4_strata_rows_vl_##N(int n, float * const * GGML_RESTRICT dst_cols, int64_t r0, int64_t r1,        \
         const char * GGML_RESTRICT w, size_t rb, const uint8_t * const * GGML_RESTRICT acts) {                          \
     const __m256i lut  = _mm256_setr_epi8(12, 13, 14, 15, 16, 18, 20, 24, 12, 11, 10, 9, 8, 6, 4, 0,                    \
