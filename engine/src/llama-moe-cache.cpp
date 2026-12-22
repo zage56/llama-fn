@@ -818,12 +818,14 @@ struct moe_cache_lru {
                     const uint8_t n_hits = gate.tok_hits ? std::max<uint8_t>(1, gate.tok_hits[e]) : (uint8_t) 1;
                     const float hit_mul = (float) n_hits;
                     const float cand_crf = ((last_use[key] >= 0 && crf[key] > 0.0f) ? decayed_crf(il, key) : 0.0f) * hit_mul;
-                    // i338.1: Starved layers (n_res < target) can promote at lower crf (1.0) to reclaim surplus VRAM slots
-                    float eff_min_crf = (adap_alloc && n_res_layer[il] < target_layer[il]) ? std::min(gate.min_crf, 1.0f) : gate.min_crf;
+                    // i338.1 + i486: Starved layers (n_res < target) promote at lower crf (1.0) and bypass Apex's 6.0 wall
+                    // so AdapMoE immediately refills skewed hot layers (Twin v5.2 W75/W88 unlocker, 100% lossless).
+                    const bool starved_layer = (adap_alloc && n_res_layer[il] < target_layer[il]);
+                    float eff_min_crf = starved_layer ? std::min(gate.min_crf, 1.0f) : gate.min_crf;
                     // i399 (Apex): On multi-token verify (n_tokens >= 2), keep 1-token RAM misses in-situ on CPU unless super-hot (>= 2x min_crf),
                     // while prioritizing heavy multi-token misses (n_hits >= apex_min_tok) for GPU H2D offload.
                     if (gate.apex_part && n_tokens >= 2 && gate.tok_hits != nullptr) {
-                        if (n_hits == 1) {
+                        if (n_hits == 1 && !starved_layer) {
                             eff_min_crf = std::max(eff_min_crf * 2.0f, 6.0f);
                         } else if ((int32_t) n_hits >= gate.apex_min_tok) {
                             eff_min_crf = std::min(eff_min_crf, 1.0f);
@@ -892,7 +894,10 @@ struct moe_cache_lru {
                                 const bool starving_reclaim = adap_alloc && old_il >= 0 &&
                                     n_res_layer[old_il] > target_layer[old_il] + 2 &&
                                     n_res_layer[il] < target_layer[il];
-                                if (!starving_reclaim && (size_t) c_key < tinylfu_freq.size() && (size_t) v_key < tinylfu_freq.size()) {
+                                // i486 (100% lossless): Multi-token hot experts (n_hits >= 3 in active batch) bypass W-TinyLFU
+                                // stale-history blocking so VRAM adapts rapidly to active domains (Twin v5.2 W75/W88 unlocker).
+                                const bool multi_tok_hot = (n_tokens >= 4 && n_hits >= 3);
+                                if (!starving_reclaim && !multi_tok_hot && (size_t) c_key < tinylfu_freq.size() && (size_t) v_key < tinylfu_freq.size()) {
                                     if ((int32_t) tinylfu_freq[c_key] < (int32_t) tinylfu_freq[v_key] + tinylfu_margin) {
                                         allow_promo = false;
                                         tinylfu_blocked++;
@@ -8783,10 +8788,10 @@ struct llama_moe_cache::impl {
         const int32_t eff_ub_cap_raw = burst_refill
             ? (exact_fill_max + 8)
             : (fast_ram_h2d ? (exact_fill_max + (n_tok >= 4 ? 2 : 1)) : exact_fill_max);
-        // i477 (S6 W-TinyLFU): cap per-step H2D promotions to <= 4 (prevents multi-topic VRAM/PCIe thrash)
+        // i477 + i486 (S6 W-TinyLFU): cap per-step H2D promotions to <= 8 (fast domain warm-up without thrash)
         static const int32_t tinylfu_max_promo = [] {
             const char * v = getenv("LLAMA_MOE_TINYLFU_MAX_PROMO");
-            return (v != nullptr && *v != '\0') ? std::clamp(atoi(v), 1, 16) : 4;
+            return (v != nullptr && *v != '\0') ? std::clamp(atoi(v), 1, 16) : 8;
         }();
         const int32_t eff_ub_cap = (g.lru.tinylfu_enable && !burst_refill)
             ? std::min<int32_t>(eff_ub_cap_raw, tinylfu_max_promo)
