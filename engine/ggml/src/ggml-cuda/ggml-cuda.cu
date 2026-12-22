@@ -3286,8 +3286,10 @@ static const void * ggml_cuda_graph_get_key(ggml_cgraph * cgraph) {
     // (e.g. ngram-cache n_tokens=1..8) keeps separate captured CUDA graphs instead of thrashing warmup_complete.
     const ggml_tensor * n0 = cgraph->nodes[0];
     const ggml_tensor * nl = cgraph->nodes[cgraph->n_nodes - 1];
-    // i467: Hash whenever either first or last node has small-batch dim <= 16 (prevents nt=1..15 key collisions)
-    if (n0 != nullptr && (n0->ne[1] <= 16 || n0->ne[2] <= 16 || (nl != nullptr && (nl->ne[1] <= 16 || nl->ne[2] <= 16)))) {
+    // i462.1: Hash whenever either first or last node has small-batch dim (ne[1] <= 16 or 1 < ne[2] <= 16)
+    // so prefill graphs with ne[2] == 1 do not bloat cuda_graphs.
+    if (n0 != nullptr && (n0->ne[1] <= 16 || (n0->ne[2] > 1 && n0->ne[2] <= 16) ||
+                          (nl != nullptr && (nl->ne[1] <= 16 || (nl->ne[2] > 1 && nl->ne[2] <= 16))))) {
         uint64_t h = (uint64_t)(uintptr_t) n0;
         h ^= ((uint64_t) n0->ne[0] << 52) ^ ((uint64_t) n0->ne[1] << 44) ^ ((uint64_t) n0->ne[2] << 36);
         h ^= ((uint64_t) cgraph->n_nodes * 0x9e3779b97f4a7c15ULL);

@@ -1573,7 +1573,7 @@ struct mmid_row_mapping {
 };
 
 struct mmid_strata_cache {
-#if defined(__x86_64__) && defined(__AVX2__)
+#if defined(__x86_64__) && defined(__AVX2__) && defined(__FMA__)
     _Alignas(32) uint8_t buf[16][8192 + 2048];
 #endif
     uint8_t valid[16];
@@ -1604,7 +1604,7 @@ static void ggml_compute_forward_mul_mat_id_one_chunk(
     const int64_t blck_0 = 16;
     const int64_t blck_1 = 16;
 
-#if defined(__x86_64__) && defined(__AVX2__)
+#if defined(__x86_64__) && defined(__AVX2__) && defined(__FMA__)
     // i261/i279: 2-row + multi-token AVX2 MXFP4 weight/activation reuse (handles cne1 == 1 and 2..8).
     if (type == GGML_TYPE_MXFP4) {
         for (int64_t iir1 = ir1_start; iir1 < ir1_end; iir1 += 8) {
@@ -1935,6 +1935,7 @@ static void ggml_compute_forward_mul_mat_id_impl(
         incr_ptr_aligned(&wdata_cur, GGML_PAD((size_t) MAX(256, n_as), CACHE_LINE_SIZE), CACHE_LINE_SIZE);
     int * shared_np2 =
         incr_ptr_aligned(&wdata_cur, CACHE_LINE_SIZE, CACHE_LINE_SIZE);
+    const size_t down_wdata_off = GGML_PAD((size_t)((char *) wdata_cur - (char *) params->wdata), 64);
 
     GGML_ASSERT(params->wsize >= (size_t)((char *) wdata_cur - (char *) params->wdata));
 
@@ -2047,7 +2048,7 @@ static void ggml_compute_forward_mul_mat_id_impl(
                             for (int64_t iir0 = ir0_start; iir0 < ir0_end; iir0 += 16) {
                                 const int64_t n = MIN(iir0 + 16, ir0_end) - iir0;
                                 int64_t j = 0;
-#if defined(__x86_64__) && defined(__AVX2__)
+#if defined(__x86_64__) && defined(__AVX2__) && defined(__FMA__)
                                 if (s0->type == GGML_TYPE_MXFP4) {
                                     for (; j + 3 < n; j += 4) {
                                         ggml_vec_dot_mxfp4_q8_0_4rows(ne00, &tmp[j], &tmp[j + 1], &tmp[j + 2], &tmp[j + 3],
@@ -2196,7 +2197,7 @@ static void ggml_compute_forward_mul_mat_id_impl(
         const void * wdata = (src1->type == vec_dot_type) ? src1->data : params->wdata;
         const size_t row_size = ggml_row_size(vec_dot_type, ne10);
         const int n_phases = (*shared_np2 > 0) ? 2 : 1;
-#if defined(__x86_64__) && defined(__AVX2__)
+#if defined(__x86_64__) && defined(__AVX2__) && defined(__FMA__)
         struct mmid_strata_cache strata_cache;
         struct mmid_strata_cache * strata_cache_ptr = NULL;
         // i346/i352/i378: Enable strata_cache for both gate+up (ne11==1) AND down_exps (ne11>1, reset per expert)
@@ -2215,7 +2216,7 @@ static void ggml_compute_forward_mul_mat_id_impl(
             // Socket 0 (ith % 2 == 0) always computes [0 .. nr0/2), Socket 1 (ith % 2 == 1) always computes [nr0/2 .. nr0).
             // Zero cross-UPI weight reads, 18/18 cores active even on n_act == 1 or skewed token counts!
             const int my_node = ith % 2;
-            const int nth_node = MAX(1, nth / 2);
+            const int nth_node = MAX(1, (nth + (my_node == 0 ? 1 : 0)) / 2);
             for (int phase = 0; phase < n_phases; ++phase) {
                 for (int k = 0; k < n_act; ++k) {
                     if (n_phases == 2 && (phase2_flag[k] != 0) != (phase == 1)) {
@@ -2241,15 +2242,14 @@ static void ggml_compute_forward_mul_mat_id_impl(
                         const int64_t row_end = (my_node == 0) ? half_nr0 : nr0;
                         const int64_t nr_local = row_end - row_beg;
                         const int64_t nr1 = cne1;
-                        const size_t gate_wdata_off = GGML_PAD((size_t) (ne11 * ne12) * row_size, 64);
                         const size_t down_nbw0 = ggml_type_size(vec_dot_type);
                         const size_t down_nbw1 = ggml_row_size(vec_dot_type, nr0);
                         const size_t down_wdata_sz = (size_t) (n_ids * n_tok) * down_nbw1;
                         const bool fused_down = (glu_node != NULL && down_node != NULL && (half_nr0 & 31) == 0 &&
-                                                 gate_wdata_off + down_wdata_sz <= params->wsize);
+                                                 down_wdata_off + down_wdata_sz <= params->wsize);
                         const bool glu_is_clamp = fused_down && (ggml_get_glu_op(glu_node) == GGML_GLU_OP_SWIGLU_CLAMP);
                         const float glu_limit = glu_is_clamp ? ggml_get_op_params_f32(glu_node, 3) : 0.0f;
-                        char * down_q8_base = fused_down ? ((char *) params->wdata + gate_wdata_off) : NULL;
+                        char * down_q8_base = fused_down ? ((char *) params->wdata + down_wdata_off) : NULL;
                         int64_t nchunk0 = (nr_local >= 4 * (int64_t) nth_node) ? MIN(nr_local / 4, 4 * (int64_t) nth_node) : MAX(1, nr_local / 4);
                         if (nr_local < 4) { nchunk0 = nr_local; }
                         int64_t dr0 = (nr_local + nchunk0 - 1) / nchunk0;
@@ -2282,7 +2282,7 @@ static void ggml_compute_forward_mul_mat_id_impl(
                                     const float * up = (const float *)((const char *) d1->data + i11*d1->nb[1] + i12*d1->nb[2]);
                                     char * q8_row = down_q8_base + (i11 + i12*n_ids) * down_nbw1;
                                     for (int64_t b = ir0_start; b < ir0_end; b += 32) {
-#if defined(__x86_64__) && defined(__AVX2__)
+#if defined(__x86_64__) && defined(__AVX2__) && defined(__FMA__)
                                         // i460: Fast 8-wide AVX2 SiLU(g)*u (degree-4 minimax exp(-g), <3e-7 F32 error, 8x faster than scalar expf)
                                         const __m256 v_ln2_inv = _mm256_set1_ps(1.4426950408889634f);
                                         const __m256 v_ln2_hi  = _mm256_set1_ps(0.693359375f);
@@ -2388,8 +2388,7 @@ static void ggml_compute_forward_mul_mat_id_impl(
                 const int64_t d_nr_local = d_row_end - d_row_beg;
                 const size_t d_row_size = ggml_row_size(vec_dot_type, ds0->ne[0]);
                 const bool d_src1_cont = true;
-                const size_t gate_wdata_off = GGML_PAD((size_t) (ne11 * ne12) * row_size, 64);
-                const void * d_wdata = (const char *) params->wdata + gate_wdata_off;
+                const void * d_wdata = (const char *) params->wdata + down_wdata_off;
                 int64_t d_nchunk0 = (d_nr_local >= 4 * (int64_t) nth_node) ? MIN(d_nr_local / 4, 4 * (int64_t) nth_node) : MAX(1, d_nr_local / 4);
                 if (d_nr_local < 4) { d_nchunk0 = d_nr_local; }
                 int64_t d_dr0 = (d_nr_local + d_nchunk0 - 1) / d_nchunk0;
@@ -2486,17 +2485,16 @@ static void ggml_compute_forward_mul_mat_id_impl(
                             if (nr0 < 4) { nchunk0 = nr0; }
                             int64_t dr0 = (nr0 + nchunk0 - 1) / nchunk0;
                             if (dr0 > 4) { dr0 = (dr0 + 3) & ~3LL; }
-                            // i443: When 4-node fused (gate+up+SwiGLU+down), align dr0 to 32 (QK8_0) so each thread quantizes
-                            // SwiGLU(gate, up) directly into a disjoint slice of params->wdata as Q8_0 while gate/up are hot in L1!
-                            const size_t gate_wdata_off = GGML_PAD((size_t) (ne11 * ne12) * row_size, 64);
+                            // i443 + i462.1: When 4-node fused (gate+up+SwiGLU+down), align dr0 to 32 (QK8_0) so each thread quantizes
+                            // SwiGLU(gate, up) directly into a disjoint slice of params->wdata (strictly after shared_np2) as Q8_0!
                             const size_t down_nbw0 = ggml_type_size(vec_dot_type);
                             const size_t down_nbw1 = ggml_row_size(vec_dot_type, nr0);
                             const size_t down_wdata_sz = (size_t) (n_ids * n_tok) * down_nbw1;
                             const bool fused_down = (glu_node != NULL && down_node != NULL && (nr0 & 31) == 0 &&
-                                                     gate_wdata_off + down_wdata_sz <= params->wsize);
+                                                     down_wdata_off + down_wdata_sz <= params->wsize);
                             const bool glu_is_clamp = fused_down && (ggml_get_glu_op(glu_node) == GGML_GLU_OP_SWIGLU_CLAMP);
                             const float glu_limit = glu_is_clamp ? ggml_get_op_params_f32(glu_node, 3) : 0.0f;
-                            char * down_q8_base = fused_down ? ((char *) params->wdata + gate_wdata_off) : NULL;
+                            char * down_q8_base = fused_down ? ((char *) params->wdata + down_wdata_off) : NULL;
                             if (fused_down) {
                                 if (dr0 < 32) { dr0 = 32; }
                                 dr0 = (dr0 + 31) & ~31LL;
@@ -2597,8 +2595,7 @@ static void ggml_compute_forward_mul_mat_id_impl(
                 const int64_t d_nr0 = ds0->ne[1];
                 const size_t d_row_size = ggml_row_size(vec_dot_type, ds0->ne[0]);
                 const bool d_src1_cont = true;
-                const size_t gate_wdata_off = GGML_PAD((size_t) (ne11 * ne12) * row_size, 64);
-                const void * d_wdata = (const char *) params->wdata + gate_wdata_off;
+                const void * d_wdata = (const char *) params->wdata + down_wdata_off;
                 int64_t d_nchunk0 = (d_nr0 >= 4 * (int64_t) nth) ? MIN(d_nr0 / 4, 4 * (int64_t) nth) : MAX(1, d_nr0 / 4);
                 if (d_nr0 < 4) { d_nchunk0 = d_nr0; }
                 int64_t d_dr0 = (d_nr0 + d_nchunk0 - 1) / d_nchunk0;
@@ -4130,6 +4127,12 @@ struct ggml_cplan ggml_graph_plan(
                         cur += ggml_tiled_wdata_size(n_tasks, node);
                         // phase2_flag + shared_np2 (Two-Phase RAM-First MUL_MAT_ID)
                         cur += CACHE_LINE_SIZE + GGML_PAD((size_t) MAX(256, n_as), CACHE_LINE_SIZE) + CACHE_LINE_SIZE;
+                        // i462.1: Reserve Q8_0 down_wdata workspace strictly after shared_np2 for 4-node fused MXFP4 MoE
+                        if (src0->type == GGML_TYPE_MXFP4 && ids->ne[1] >= 2 && ids->ne[1] <= 16 &&
+                            (src0->ne[1] & 31) == 0 && src0->ne[1] <= 8192) {
+                            cur = GGML_PAD(cur, 64);
+                            cur += (size_t) (ids->ne[0] * ids->ne[1]) * ggml_row_size(vec_dot_type, src0->ne[1]) + 64;
+                        }
                     } break;
                 case GGML_OP_OUT_PROD:
                     {
@@ -4346,7 +4349,8 @@ static int ggml_cpu_try_fuse_ops(
                     (strncmp(node->src[0]->name, "moe_ram_s.", 10) == 0 || strncmp(node->src[0]->name, "moe_ram_p.", 10) == 0) &&
                     (strncmp(next->src[0]->name, "moe_ram_s.", 10) == 0 || strncmp(next->src[0]->name, "moe_ram_p.", 10) == 0) &&
                     node->src[0]->ne[1] == next->src[0]->ne[1] &&
-                    (node->src[0]->ne[1] & 31) == 0 && node->src[0]->ne[1] <= 8192) {
+                    ((strncmp(node->src[0]->name, "moe_ram_p.", 10) == 0) ? ((node->src[0]->ne[1] & 63) == 0) : ((node->src[0]->ne[1] & 31) == 0)) &&
+                    node->src[0]->ne[1] <= 8192) {
                     struct ggml_tensor * glu  = cgraph->nodes[node_n + 2];
                     struct ggml_tensor * down = cgraph->nodes[node_n + 3];
                     const enum ggml_glu_op gop = (glu->op == GGML_OP_GLU) ? ggml_get_glu_op(glu) : GGML_GLU_OP_COUNT;

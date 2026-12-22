@@ -6116,23 +6116,34 @@ struct llama_moe_cache::impl {
                             // so lower half of EVERY expert sits on NUMA Node 0 and upper half on NUMA Node 1 -> 0% cross-UPI!
                             unsigned long mask0 = 1UL << 0;
                             unsigned long mask1 = 1UL << 1;
-                            for (size_t ip = 0; ip < g.ref.size(); ++ip) {
+                            for (size_t ip = 0; ip < g.ref.size() && is_page_stripe; ++ip) {
                                 const size_t half_s = rslice[ip] / 2;
-                                for (int32_t s = 0; s < n_rs_alloc; ++s) {
+                                for (int32_t s = 0; s < n_rs_alloc && is_page_stripe; ++s) {
                                     const size_t base_s = bank_offs[ip] + (size_t) s * rslice[ip];
                                     if (base_s + rslice[ip] <= total_arena) {
                                         if (syscall(__NR_mbind, (uint8_t *) arena + base_s, half_s, MPOL_BIND, &mask0, 64, 0) != 0) {
-                                            syscall(__NR_mbind, (uint8_t *) arena + base_s, half_s, MPOL_PREFERRED, &mask0, 64, 0);
+                                            if (errno == ENOMEM || syscall(__NR_mbind, (uint8_t *) arena + base_s, half_s, MPOL_PREFERRED, &mask0, 64, 0) != 0) {
+                                                is_page_stripe = false;
+                                                break;
+                                            }
                                         }
                                         if (syscall(__NR_mbind, (uint8_t *) arena + base_s + half_s, half_s, MPOL_BIND, &mask1, 64, 0) != 0) {
-                                            syscall(__NR_mbind, (uint8_t *) arena + base_s + half_s, half_s, MPOL_PREFERRED, &mask1, 64, 0);
+                                            if (errno == ENOMEM || syscall(__NR_mbind, (uint8_t *) arena + base_s + half_s, half_s, MPOL_PREFERRED, &mask1, 64, 0) != 0) {
+                                                is_page_stripe = false;
+                                                break;
+                                            }
                                         }
                                     }
                                 }
                             }
-                            LLAMA_LOG_INFO("%s: i459 intra-expert page-striped %d Tier-2 RAM slots (%zu projs, half=%zu B = %zu pages/node) across NUMA 0/1\n",
-                                __func__, n_rs_alloc, g.ref.size(), rslice[0] / 2, (rslice[0] / 2) / 4096);
-                        } else {
+                            if (is_page_stripe) {
+                                LLAMA_LOG_INFO("%s: i459 intra-expert page-striped %d Tier-2 RAM slots (%zu projs, half=%zu B = %zu pages/node) across NUMA 0/1\n",
+                                    __func__, n_rs_alloc, g.ref.size(), rslice[0] / 2, (rslice[0] / 2) / 4096);
+                            } else {
+                                LLAMA_LOG_WARN("%s: i462.1 mbind failed (ENOMEM/limit) during page-stripe setup — falling back to shard\n", __func__);
+                            }
+                        }
+                        if (!is_page_stripe) {
                             const bool is_bind = (numa_mode && strcmp(numa_mode, "shard_bind") == 0);
                             is_shard = (!numa_mode || !*numa_mode || strcmp(numa_mode, "shard") == 0 || is_bind) && n_half0 > 0 && n_half0 < n_rs;
                             is_split_mbind = is_shard || (numa_mode && strcmp(numa_mode, "split") == 0 && n_half0 > 0 && n_half0 < n_rs);
