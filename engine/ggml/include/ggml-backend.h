@@ -498,6 +498,10 @@ extern "C" {
     GGML_API bool ggml_backend_sched_pop_profile(struct ggml_sched_step_profile * out);
     GGML_API void ggml_backend_sched_reset_profile(void);
 
+    // i493: Distinguish speculative decode/verify batches (B=17..32 SAM) from prompt prefill
+    GGML_API void ggml_set_decode_verify_batch(bool v);
+    GGML_API bool ggml_is_decode_verify_batch(void);
+
 #ifdef  __cplusplus
 }
 #endif

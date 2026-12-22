@@ -5133,8 +5133,13 @@ static int64_t get_op_batch_size(const ggml_tensor * op) {
 
 static bool ggml_backend_cuda_device_offload_op(ggml_backend_dev_t dev, const ggml_tensor * op) {
     ggml_backend_cuda_device_context * dev_ctx = (ggml_backend_cuda_device_context *) dev->context;
-
-    return get_op_batch_size(op) >= dev_ctx->op_offload_min_batch_size;
+    const int64_t bs = get_op_batch_size(op);
+    // i493 (100% lossless SAM-Gated B=32): Keep B=17..32 speculative decode verify MUL_MAT_ID
+    // on Tier-2 Wired RAM CPU MoE while keeping B>=17 prompt prefill on fast i384 GPU!
+    if (op->op == GGML_OP_MUL_MAT_ID && bs <= 32 && ggml_is_decode_verify_batch()) {
+        return false;
+    }
+    return bs >= dev_ctx->op_offload_min_batch_size;
 }
 
 static ggml_backend_event_t ggml_backend_cuda_device_event_new(ggml_backend_dev_t dev) {

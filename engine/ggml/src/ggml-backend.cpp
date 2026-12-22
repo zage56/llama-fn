@@ -24,6 +24,7 @@
 #include <mutex>
 #include <thread>
 #include <unordered_map>
+#include <atomic>
 #include <unordered_set>
 #include <vector>
 
@@ -1530,6 +1531,16 @@ static void ggml_backend_sched_print_assignments(ggml_backend_sched_t sched, str
             GGML_LOG_DEBUG("\n");
         }
     }
+}
+
+static std::atomic<bool> g_decode_verify_batch{false};
+
+void ggml_set_decode_verify_batch(bool v) {
+    g_decode_verify_batch.store(v, std::memory_order_release);
+}
+
+bool ggml_is_decode_verify_batch(void) {
+    return g_decode_verify_batch.load(std::memory_order_acquire);
 }
 
 static bool ggml_backend_sched_buffer_supported(ggml_backend_sched_t sched, struct ggml_tensor * t, int backend_id) {

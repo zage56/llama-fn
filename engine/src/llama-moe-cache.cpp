@@ -8566,7 +8566,7 @@ struct llama_moe_cache::impl {
         const auto aux_it = l.graph_aux_by_slots.find(lookup);
         const ggml_tensor * pred_t = (aux_it != l.graph_aux_by_slots.end()) ? aux_it->second.pred_ids : nullptr;
         const ggml_tensor * wt_t   = (aux_it != l.graph_aux_by_slots.end()) ? aux_it->second.weights_src : nullptr;
-        const bool has_pred = lookahead_k > 0 && n_tok <= 16 && pred_t != nullptr && pred_t->buffer != nullptr &&
+        const bool has_pred = lookahead_k > 0 && n_tok <= 32 && pred_t != nullptr && pred_t->buffer != nullptr &&
                               ggml_is_contiguous(pred_t) && pred_t->type == GGML_TYPE_I32 &&
                               pred_t->ne[1] == n_tok &&
                               il + lookahead_dist < (int32_t) layers.size() && layers[il + lookahead_dist].ig >= 0;
@@ -8579,7 +8579,7 @@ struct llama_moe_cache::impl {
         // i416.1 + i420 + i468: Try HIP-graph-safe coherent router mailbox first (zero SDMA D2H, zero KFD ioctl!)
         // Even when has_pred is true, prefer zero-sync mailbox for ids+weights (skipping optional lookahead D2H sync).
         bool used_mailbox = false;
-        if (n_tok <= 16 && devices[g.id].read_router_mailbox_fn != nullptr) {
+        if (n_tok <= 32 && devices[g.id].read_router_mailbox_fn != nullptr) {
             if (has_weights) {
                 weights_buf.resize(ids.size());
             }
@@ -11705,7 +11705,7 @@ bool llama_moe_cache::defer_cpu_layer(int32_t il, int64_t n_tokens) const {
     if (p.defer_cpu_mode <= 0 || p.is_draft_model || p.draft_mode || p.exact_recovery_mode) {
         return false;
     }
-    if (n_tokens > 16 || il < 3 || il > 36 || il >= (int32_t) p.layers.size()) {
+    if (n_tokens > 32 || il < 3 || il > 36 || il >= (int32_t) p.layers.size()) {
         return false;
     }
     // i432.5 + i441.5: mode 3 defers [10..33], mode 4 defers [6..35] (all non-anchor middle layers)

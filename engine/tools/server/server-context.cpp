@@ -5728,9 +5728,12 @@ private:
         last_decode_has_prompt = has_prompt;
         int ret = 0;
         {
+            const bool is_verify_b32 = !has_prompt && batch.size() <= 32;
             const auto run_decode = [&]() {
                 const int64_t t0 = ggml_time_us();
+                ggml_set_decode_verify_batch(is_verify_b32);
                 ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
+                ggml_set_decode_verify_batch(false);
                 if (ret == 0 && has_output) {
                     llama_synchronize(ctx_tgt);
                     last_decode_ms = (double) (ggml_time_us() - t0) * 1e-3;
