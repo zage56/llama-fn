@@ -3050,26 +3050,39 @@ private:
                 for (size_t i = n_rec - tail_n; i < n_rec; ++i) {
                     add_ban(slot.loop_recent[i]);
                 }
-                // i490 + i506: First 2 triggers use no-ban exact Top-6 recovery; trigger #3+ bans ONLY non-syntax word tokens
-                // (never XML/JS syntax like '="', ' x', '-width') so real phrase/char loops break without corrupting SVG/HTML!
-                if (slot.n_loop_recoveries <= 2) {
-                    llama_set_exact_recovery(slot.ctx_tgt, true);
-                    slot.loop_break_steps     = 0;
-                    slot.loop_hard_ban_steps  = 0;
-                    slot.loop_detect_cooldown = 64;
-                    LOG_WRN("loop_recovery: detected period=%d loop #%d (tok=%d '%s', no-ban exact recovery) on slot=%d for %d tokens\n",
-                            p, slot.n_loop_recoveries, result.tok, token_str.c_str(), slot.id, slot.loop_recovery_rem);
-                } else if (slot.loop_ban_toks.empty()) {
-                    // i458.2: Pure syntax/delimiter repetition (e.g., SVG spokes) — abort loop_recovery instead of
-                    // entering 2 t/s exact_recovery with 0 banned tokens!
+                // Batch #5 fix (srv_batch4_v56_live.log task 74 burned 23.4s in blind no-ban B=15 exact_recovery storms!):
+                // 1) Extend i458.2 empty-ban abort to ALL triggers (#1+) so pure syntax/digit loops never stall.
+                // 2) Default LLAMA_LOOP_EXACT_STEPS=0: break real word loops immediately on #1+ via fast-mode syntax-safe
+                //    non-XML/JS word bans (preserving VF_* exclusions). If exact recovery is opted in (>0), enforce
+                //    loop_break_steps >= loop_recovery_rem so exact Top-6 NEVER executes a B=15 verify batch!
+                static const int32_t loop_exact_steps = [] {
+                    const char * v = getenv("LLAMA_LOOP_EXACT_STEPS");
+                    return (v != nullptr && *v != '\0') ? std::clamp(atoi(v), 0, 8) : 0;
+                }();
+                if (slot.loop_ban_toks.empty()) {
                     slot.loop_recovery_rem    = 0;
                     slot.loop_break_steps     = 0;
                     slot.loop_hard_ban_steps  = 0;
                     slot.loop_detect_cooldown = 64;
+                    LOG_WRN("loop_recovery: detected period=%d loop #%d (tok=%d '%s', pure syntax/0 bans) -> skipped exact recovery on slot=%d\n",
+                            p, slot.n_loop_recoveries, result.tok, token_str.c_str(), slot.id);
                 } else {
-                    llama_set_exact_recovery(slot.ctx_tgt, true);
-                    LOG_WRN("loop_recovery: detected period=%d loop #%d (tok=%d '%s', banned=%zu, break=%d) on slot=%d -> exact Top-6 recovery for %d tokens\n",
-                            p, slot.n_loop_recoveries, result.tok, token_str.c_str(), slot.loop_ban_toks.size(), slot.loop_break_steps, slot.id, slot.loop_recovery_rem);
+                    if (slot.n_loop_recoveries <= 2) {
+                        slot.loop_break_steps     = std::min<int32_t>(loop_break_max, 8);
+                        slot.loop_hard_ban_steps  = std::min<int32_t>(loop_recovery.break_steps, 8);
+                        slot.loop_detect_cooldown = 64;
+                    }
+                    if (loop_exact_steps > 0) {
+                        slot.loop_recovery_rem = std::min<int32_t>(std::min<int32_t>(loop_recovery.steps, 8), loop_exact_steps);
+                        slot.loop_break_steps  = std::max<int32_t>(slot.loop_break_steps, slot.loop_recovery_rem);
+                        llama_set_exact_recovery(slot.ctx_tgt, true);
+                        LOG_WRN("loop_recovery: detected period=%d loop #%d (tok=%d '%s', banned=%zu, break=%d) on slot=%d -> exact Top-6 B=1 recovery for %d tokens\n",
+                                p, slot.n_loop_recoveries, result.tok, token_str.c_str(), slot.loop_ban_toks.size(), slot.loop_break_steps, slot.id, slot.loop_recovery_rem);
+                    } else {
+                        slot.loop_recovery_rem = 0;
+                        LOG_WRN("loop_recovery: detected period=%d loop #%d (tok=%d '%s', banned=%zu, break=%d) on slot=%d -> fast-mode syntax-safe ban\n",
+                                p, slot.n_loop_recoveries, result.tok, token_str.c_str(), slot.loop_ban_toks.size(), slot.loop_break_steps, slot.id);
+                    }
                 }
             }
         }

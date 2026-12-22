@@ -74,6 +74,16 @@ struct dsv41_engram_reader {
     std::vector<int32_t>              l1_misses; // i386 (D15): L1-exclusive cache admission set
     std::vector<float>                miss_decoded;
     std::vector<read_task>            tasks;
+    // SlackTier (arXiv:2611.13413): Split L1 (0.3 ms deadline) vs L14 (42-157 ms L1..L13 slack) waves (100% lossless)
+    bool                              slacktier_split = [] { const char * v = getenv("LLAMA_DSV41_ENGRAM_SLACKTIER"); return v == nullptr || *v == '\0' || atoi(v) != 0; }();
+    std::vector<int32_t>              l1_unique_misses;
+    std::vector<int32_t>              l14_unique_misses;
+    std::vector<float>                l1_miss_decoded;
+    std::vector<float>                l14_miss_decoded;
+    std::vector<read_task>            l1_tasks;
+    std::vector<read_task>            l14_tasks;
+    size_t                            cur_wave        = 0;
+    bool                              wave_pending    = false;
     bool                              l1_cache_only = [] { const char * v = getenv("LLAMA_DSV41_ENGRAM_L1_ONLY"); return v != nullptr && atoi(v) != 0; }(); // i386 (D15): opt-in (default OFF)
     bool                              cache_updated = false;
 
@@ -95,7 +105,10 @@ struct dsv41_engram_reader {
     int64_t                  batch_t0_us     = 0;
     bool                     batch_timed     = false;
     bool                     p95_warned      = false;
+    bool                     l1_p95_warned   = false;
     std::vector<int64_t>     lat_us_samples;
+    std::vector<int64_t>     l1_lat_us_samples;
+    std::vector<int64_t>     l14_lat_us_samples;
 
     static float decode_e8m0(uint8_t x) {
         uint32_t bits = (x == 0) ? 0x00400000u : ((uint32_t) x << 23);
@@ -232,16 +245,20 @@ struct dsv41_engram_reader {
             wait_done();
         } catch (...) {
         }
-        if (!lat_us_samples.empty()) {
-            std::vector<int64_t> s = lat_us_samples;
+        auto log_lat = [&](const char * label, const std::vector<int64_t> & samples) {
+            if (samples.empty()) { return; }
+            std::vector<int64_t> s = samples;
             std::sort(s.begin(), s.end());
             const size_t n = s.size();
             const double p50 = (double) s[n / 2] / 1000.0;
             const double p95 = (double) s[(size_t) ((n - 1) * 95 / 100)] / 1000.0;
             const double mx  = (double) s.back() / 1000.0;
-            LLAMA_LOG_INFO("%s: Engram NVMe latency (reap-thor): n=%zu p50=%.2f ms p95=%.2f ms max=%.2f ms\n",
-                    __func__, n, p50, p95, mx);
-        }
+            LLAMA_LOG_INFO("%s: Engram %s NVMe latency (reap-thor): n=%zu p50=%.2f ms p95=%.2f ms max=%.2f ms\n",
+                    __func__, label, n, p50, p95, mx);
+        };
+        log_lat("merged", lat_us_samples);
+        log_lat("L1",     l1_lat_us_samples);
+        log_lat("L14+",   l14_lat_us_samples);
         {
             std::lock_guard<std::mutex> lk(mu);
             stop = true;
@@ -365,15 +382,19 @@ struct dsv41_engram_reader {
                 seen_gen = generation;
             }
             try {
+                const bool split_active = slacktier_split && cur_ids.size() > 1;
+                const auto & w_tasks  = split_active ? (cur_wave == 0 ? l1_tasks : l14_tasks) : tasks;
+                const auto & w_misses = split_active ? (cur_wave == 0 ? l1_unique_misses : l14_unique_misses) : unique_misses;
+                float *      w_dst    = split_active ? (cur_wave == 0 ? l1_miss_decoded.data() : l14_miss_decoded.data()) : miss_decoded.data();
                 for (;;) {
                     const size_t t_idx = next_task.fetch_add(1, std::memory_order_relaxed);
-                    if (t_idx >= tasks.size()) { break; }
-                    const read_task & t = tasks[t_idx];
+                    if (t_idx >= w_tasks.size()) { break; }
+                    const read_task & t = w_tasks[t_idx];
                     read_range(w, t.aligned_off, t.aligned_len);
                     const uint8_t * buf = worker_bufs[w];
                     for (size_t m = t.miss_beg; m < t.miss_end; ++m) {
-                        const size_t r_off = tensor_offs + (size_t) unique_misses[m] * row_bytes;
-                        decode_row(buf + (r_off - t.aligned_off), miss_decoded.data() + m * (size_t) head_dim);
+                        const size_t r_off = tensor_offs + (size_t) w_misses[m] * row_bytes;
+                        decode_row(buf + (r_off - t.aligned_off), w_dst + m * (size_t) head_dim);
                     }
                 }
             } catch (...) {
@@ -398,19 +419,23 @@ struct dsv41_engram_reader {
         if (batch_timed) {
             const int64_t dt = ggml_time_us() - batch_t0_us;
             batch_timed = false;
-            if (lat_us_samples.size() < 4096) {
-                lat_us_samples.push_back(dt);
+            const bool split_active = slacktier_split && cur_ids.size() > 1;
+            auto & samples = split_active ? (cur_wave == 0 ? l1_lat_us_samples : l14_lat_us_samples) : lat_us_samples;
+            if (samples.size() < 4096) {
+                samples.push_back(dt);
             } else {
-                lat_us_samples[generation & 4095u] = dt;
+                samples[generation & 4095u] = dt;
             }
-            if (!p95_warned && lat_us_samples.size() >= 32 && (lat_us_samples.size() & 31u) == 0) {
-                std::vector<int64_t> s = lat_us_samples;
+            bool & warned = (split_active && cur_wave == 0) ? l1_p95_warned : p95_warned;
+            const bool do_warn = !split_active || cur_wave == 0;
+            if (do_warn && !warned && samples.size() >= 32 && (samples.size() & 31u) == 0) {
+                std::vector<int64_t> s = samples;
                 std::sort(s.begin(), s.end());
                 const double p95_ms = (double) s[(size_t) ((s.size() - 1) * 95 / 100)] / 1000.0;
                 if (p95_ms > 4.6) {
-                    p95_warned = true;
-                    LLAMA_LOG_WARN("%s: Engram NVMe p95=%.2f ms exceeds 4.6 ms reap-thor contention cliff (concurrent cold-expert streaming?)\n",
-                            __func__, p95_ms);
+                    warned = true;
+                    LLAMA_LOG_WARN("%s: Engram %s NVMe p95=%.2f ms exceeds 4.6 ms reap-thor contention cliff (concurrent cold-expert streaming?)\n",
+                            __func__, split_active ? "L1" : "merged", p95_ms);
                 }
             }
         }
@@ -421,13 +446,94 @@ struct dsv41_engram_reader {
         }
     }
 
+    void build_tasks_for_misses(const std::vector<int32_t> & misses, std::vector<read_task> & out) const {
+        out.clear();
+        constexpr size_t max_chunk = 64 * 1024;
+        size_t i = 0;
+        while (i < misses.size()) {
+            const size_t r0 = tensor_offs + (size_t) misses[i] * row_bytes;
+            const size_t a0 = r0 & ~4095ULL;
+            size_t       a1 = (r0 + row_bytes + 4095ULL) & ~4095ULL;
+            size_t       j  = i + 1;
+            while (j < misses.size()) {
+                const size_t rn0 = tensor_offs + (size_t) misses[j] * row_bytes;
+                const size_t na1 = (rn0 + row_bytes + 4095ULL) & ~4095ULL;
+                if (na1 - a0 <= max_chunk && rn0 <= a1 + 4096ULL) {
+                    a1 = std::max(a1, na1);
+                    ++j;
+                } else {
+                    break;
+                }
+            }
+            out.push_back({ a0, a1 - a0, i, j });
+            i = j;
+        }
+    }
+
+    void launch_wave(size_t wave) {
+        next_task.store(0, std::memory_order_relaxed);
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            cur_wave = wave;
+            pending_workers = workers.size();
+            in_flight = true;
+            batch_t0_us = ggml_time_us();
+            batch_timed = true;
+            ++generation;
+        }
+        cv_work.notify_all();
+    }
+
     void begin_read(std::vector<std::vector<int32_t>> && ids) {
         wait_done();
         cur_ids = std::move(ids);
         unique_misses.clear();
         l1_misses.clear();
+        l1_unique_misses.clear();
+        l14_unique_misses.clear();
         tasks.clear();
+        l1_tasks.clear();
+        l14_tasks.clear();
+        cur_wave = 0;
+        wave_pending = false;
         cache_updated = false;
+
+        if (slacktier_split && cur_ids.size() > 1) {
+            for (size_t mod_i = 0; mod_i < cur_ids.size(); ++mod_i) {
+                auto & dst_m = (mod_i == 0) ? l1_unique_misses : l14_unique_misses;
+                for (int32_t r : cur_ids[mod_i]) {
+                    GGML_ASSERT(r >= 0 && r < n_rows_total);
+                    size_t s = 0;
+                    if (cache_lookup_way((uint64_t) r, s) >= 0) {
+                        continue;
+                    }
+                    dst_m.push_back(r);
+                }
+            }
+            auto dedup = [](std::vector<int32_t> & v) {
+                std::sort(v.begin(), v.end());
+                v.erase(std::unique(v.begin(), v.end()), v.end());
+            };
+            dedup(l1_unique_misses);
+            dedup(l14_unique_misses);
+            if (!l1_unique_misses.empty()) {
+                l1_miss_decoded.resize(l1_unique_misses.size() * (size_t) head_dim);
+                build_tasks_for_misses(l1_unique_misses, l1_tasks);
+            }
+            if (!l14_unique_misses.empty()) {
+                l14_miss_decoded.resize(l14_unique_misses.size() * (size_t) head_dim);
+                build_tasks_for_misses(l14_unique_misses, l14_tasks);
+            }
+            if (!l1_tasks.empty()) {
+                // Zero-contention SlackTier Wave 0: issue L1 reads exclusively first; hold L14 until L1 completes
+                wave_pending = !l14_tasks.empty();
+                launch_wave(0);
+            } else if (!l14_tasks.empty()) {
+                // L1 was 100% cache hit -> launch L14 immediately to maximize L0..L13 overlap
+                launch_wave(1);
+            }
+            return;
+        }
 
         for (size_t mod_i = 0; mod_i < cur_ids.size(); ++mod_i) {
             for (int32_t r : cur_ids[mod_i]) {
@@ -452,42 +558,58 @@ struct dsv41_engram_reader {
             l1_misses.erase(std::unique(l1_misses.begin(), l1_misses.end()), l1_misses.end());
         }
         miss_decoded.resize(unique_misses.size() * (size_t) head_dim);
-
-        // Coalesce sorted row misses into 4 KiB-aligned O_DIRECT chunks (<= 64 KiB each)
-        constexpr size_t max_chunk = 64 * 1024;
-        size_t i = 0;
-        while (i < unique_misses.size()) {
-            const size_t r0 = tensor_offs + (size_t) unique_misses[i] * row_bytes;
-            const size_t a0 = r0 & ~4095ULL;
-            size_t       a1 = (r0 + row_bytes + 4095ULL) & ~4095ULL;
-            size_t       j  = i + 1;
-            while (j < unique_misses.size()) {
-                const size_t rn0 = tensor_offs + (size_t) unique_misses[j] * row_bytes;
-                const size_t na1 = (rn0 + row_bytes + 4095ULL) & ~4095ULL;
-                if (na1 - a0 <= max_chunk && rn0 <= a1 + 4096ULL) {
-                    a1 = std::max(a1, na1);
-                    ++j;
-                } else {
-                    break;
-                }
-            }
-            tasks.push_back({ a0, a1 - a0, i, j });
-            i = j;
-        }
-
-        next_task.store(0, std::memory_order_relaxed);
-        {
-            std::lock_guard<std::mutex> lk(mu);
-            pending_workers = workers.size();
-            in_flight = true;
-            batch_t0_us = ggml_time_us();
-            batch_timed = true;
-            ++generation;
-        }
-        cv_work.notify_all();
+        build_tasks_for_misses(unique_misses, tasks);
+        launch_wave(0);
     }
 
     void copy_module_to(int32_t e, float * dst, size_t n_floats) {
+        const bool split_active = slacktier_split && cur_ids.size() > 1;
+        if (split_active) {
+            // At L1 (e==0), only wait if wave 0 (L1) is actually in flight; never stall L1 on L14!
+            if (e > 0 || cur_wave == 0) {
+                wait_done();
+            }
+            const auto & ids      = cur_ids.at((size_t) e);
+            const auto & misses   = (e == 0) ? l1_unique_misses : l14_unique_misses;
+            const auto & decoded  = (e == 0) ? l1_miss_decoded  : l14_miss_decoded;
+            GGML_ASSERT(n_floats == ids.size() * (size_t) head_dim);
+            for (size_t i = 0; i < ids.size(); ++i) {
+                const int32_t r = ids[i];
+                float * out = dst + i * (size_t) head_dim;
+                const auto it = std::lower_bound(misses.begin(), misses.end(), r);
+                if (it != misses.end() && *it == r) {
+                    const size_t m = (size_t) (it - misses.begin());
+                    std::memcpy(out, decoded.data() + m * (size_t) head_dim,
+                                (size_t) head_dim * sizeof(float));
+                } else {
+                    size_t s = 0;
+                    const int w = cache_lookup_way((uint64_t) r, s);
+                    GGML_ASSERT(w >= 0);
+                    cache_lru[s] = (uint8_t) (w ^ 1);
+                    std::memcpy(out, cache_vals.data() + (s * 2 + (size_t) w) * (size_t) head_dim,
+                                (size_t) head_dim * sizeof(float));
+                }
+            }
+            if (e == 0 && wave_pending) {
+                // Immediately kick off L14 wave so it overlaps all of L1..L13 (42-157 ms slack)
+                wave_pending = false;
+                launch_wave(1);
+            }
+            // Defer all cache inserts until the final Engram module completes so mid-batch hits are never evicted
+            if (!cache_updated && (size_t) (e + 1) >= cur_ids.size() && cache_sets > 0) {
+                for (size_t m = 0; m < l1_unique_misses.size(); ++m) {
+                    cache_insert((uint64_t) l1_unique_misses[m], l1_miss_decoded.data() + m * (size_t) head_dim);
+                }
+                if (!l1_cache_only) {
+                    for (size_t m = 0; m < l14_unique_misses.size(); ++m) {
+                        cache_insert((uint64_t) l14_unique_misses[m], l14_miss_decoded.data() + m * (size_t) head_dim);
+                    }
+                }
+                cache_updated = true;
+            }
+            return;
+        }
+
         wait_done();
 
         const auto & ids = cur_ids.at((size_t) e);
@@ -1636,24 +1758,38 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
         const int e = model.engram_index(il);
         if (e >= 0) {
             if (!engram_bufs.empty()) {
-                if (engram_all_rows.empty()) {
+                if (model.engram_reader && model.engram_reader->slacktier_split && engram_bufs.size() > 1) {
                     const int64_t ple_dim = (int64_t) hparams.ple_head_dim * hparams.ple_n_heads;
-                    ggml_tensor * all_buf = ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, ple_dim, n_tokens, (int64_t) engram_bufs.size());
-                    ggml_set_name(all_buf, "engram_all_buf");
-                    ggml_set_input(all_buf);
-                    ggml_tensor * rows_all = ggml_map_custom2(
-                        ctx0, all_buf, engram_dep, dsv41_engram_wait_all_op, 1, &model.engram_wait_args[0]);
-                    cb(rows_all, "engram_rows_all", il);
-                    ggml_build_forward_expand(gf, rows_all);
-                    engram_all_rows.resize(engram_bufs.size(), nullptr);
-                    for (size_t m = 0; m < engram_bufs.size(); ++m) {
-                        engram_all_rows[m] = ggml_view_2d(ctx0, rows_all, ple_dim, n_tokens, rows_all->nb[1], m * rows_all->nb[2]);
-                        cb(engram_all_rows[m], "engram_rows", il);
+                    ggml_tensor * mod_buf = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, ple_dim, n_tokens);
+                    ggml_set_name(mod_buf, ("engram_mod_buf-" + std::to_string(il)).c_str());
+                    ggml_set_input(mod_buf);
+                    ggml_tensor * rows_mod = ggml_map_custom2(
+                        ctx0, mod_buf, engram_dep, dsv41_engram_wait_op, 1, &model.engram_wait_args[e]);
+                    cb(rows_mod, "engram_rows", il);
+                    ggml_build_forward_expand(gf, rows_mod);
+                    engram_dep = rows_mod;
+                    inpL = build_engram(model, inpL, rows_mod, engram_keep, il);
+                    cb(inpL, "engram_out", il);
+                } else {
+                    if (engram_all_rows.empty()) {
+                        const int64_t ple_dim = (int64_t) hparams.ple_head_dim * hparams.ple_n_heads;
+                        ggml_tensor * all_buf = ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, ple_dim, n_tokens, (int64_t) engram_bufs.size());
+                        ggml_set_name(all_buf, "engram_all_buf");
+                        ggml_set_input(all_buf);
+                        ggml_tensor * rows_all = ggml_map_custom2(
+                            ctx0, all_buf, engram_dep, dsv41_engram_wait_all_op, 1, &model.engram_wait_args[0]);
+                        cb(rows_all, "engram_rows_all", il);
+                        ggml_build_forward_expand(gf, rows_all);
+                        engram_all_rows.resize(engram_bufs.size(), nullptr);
+                        for (size_t m = 0; m < engram_bufs.size(); ++m) {
+                            engram_all_rows[m] = ggml_view_2d(ctx0, rows_all, ple_dim, n_tokens, rows_all->nb[1], m * rows_all->nb[2]);
+                            cb(engram_all_rows[m], "engram_rows", il);
+                        }
+                        engram_dep = rows_all;
                     }
-                    engram_dep = rows_all;
+                    inpL = build_engram(model, inpL, engram_all_rows[e], engram_keep, il);
+                    cb(inpL, "engram_out", il);
                 }
-                inpL = build_engram(model, inpL, engram_all_rows[e], engram_keep, il);
-                cb(inpL, "engram_out", il);
             } else if (!engram_rows.empty()) {
                 inpL = build_engram(model, inpL, engram_rows[e], engram_keep, il);
                 cb(inpL, "engram_out", il);
@@ -1839,15 +1975,21 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
                 ggml_reshape_3d(ctx0, d_post, 1, hc, n_tokens));
             inpL = ggml_add(ctx0, inpL, def_4s);
         };
-        if ((int32_t) deferred_cpu_q.size() >= defer_depth) {
-            flush_one_deferred();
-        }
+        // i505.1: Expand S_cpu_moe(il) BEFORE flush_one_deferred(il-1) so ggml_backend_sched
+        // closes GPU split(il) [attn(il)+S_gpu_moe(il)+hc_post(il)] BEFORE def_sum(il-1) is read!
+        // Previously flush_one_deferred ran before S_cpu_moe(il), merging ADD(def_sum(il-1)) into
+        // next_sp and causing sync_dep=43/43 (enq=0)! Now GPU split(il) has ZERO dependency on
+        // def_sum(il-1), unlocking true S_gpu_attn(il)+S_gpu_moe(il) || S_cpu_moe(il-1) overlap!
         if (moe_cache != nullptr) {
             ggml_tensor * def_sum = nullptr;
             ggml_tensor * def_w   = nullptr;
             if (moe_cache->take_deferred_cpu_info(def_sum, def_w)) {
+                ggml_build_forward_expand(gf, def_sum);
                 deferred_cpu_q.push_back({ def_sum, ffn_mix.post });
             }
+        }
+        if ((int32_t) deferred_cpu_q.size() > defer_depth) {
+            flush_one_deferred();
         }
         // i504: Drain any remaining deferred CPU residuals (incl. DEFER_CPU=5 L38) before build_hc_pre()
         if (il >= n_layer - 1) {
@@ -1857,7 +1999,7 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
         }
         inpL = build_cvec(inpL, il);
         cb(inpL, "l_out", il);
-        if (il == 0 && e < 0 && !engram_bufs.empty()) {
+        if (!engram_bufs.empty() && e < 0 && il + 1 < n_layer && model.engram_index(il + 1) >= 0) {
             engram_dep = ggml_view_1d(ctx0, inpL, 1, 0);
         }
     }

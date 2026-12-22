@@ -1200,7 +1200,7 @@ struct ggml_backend_sched_split {
 
 struct ggml_sched_async_cpu {
     // i468 (100% lossless DEFER_CPU=4): 4-slot FIFO ring for S_gpu_moe || S_cpu_moe overlap
-    static constexpr int kRingCap = 4;
+    static constexpr int kRingCap = 8;
     struct item {
         int split_id = -1;
         uint64_t seq = 0;
@@ -2710,6 +2710,10 @@ struct ggml_sched_timers {
     int64_t ci[GGML_SCHED_MAX_BACKENDS][4] = {};
     int64_t b_comp[GGML_SCHED_MAX_BACKENDS] = {};
     int64_t b0_drain = 0;
+    // i506: async_cpu overlap diagnostics (proves exact reason splits fall back to sync)
+    int64_t n_async_enq = 0, n_sync_same_b = 0, n_sync_dep = 0, n_sync_last = 0;
+    int64_t n_sync_cb_eval = 0, n_zero_bypass = 0, n_wait_ring = 0, n_wait_dep = 0;
+    int64_t n_hoist_ok = 0, wait_async_us = 0, prepare_cpu_us = 0;
 };
 static ggml_sched_timers g_sched_timers[2];
 
@@ -2768,6 +2772,13 @@ static void ggml_sched_timers_log(void) {
             (double) t.n_splits[0]/t.n, t.wait[0]*k, t.pref[0]*k, t.wcopy[0]*k, t.comp[0]*k,
             (double) t.n_splits[1]/t.n, t.wait[1]*k, t.pref[1]*k, t.wcopy[1]*k, t.comp[1]*k,
             (t.total - t.wait[0] - t.pref[0] - t.wcopy[0] - t.comp[0] - t.wait[1] - t.pref[1] - t.wcopy[1] - t.comp[1])*k);
+        if (b == 0) {
+            GGML_LOG_WARN("ggml_sched async_cpu %s: enq=%lld sync_same=%lld sync_dep=%lld sync_last=%lld sync_cbeval=%lld zero_byp=%lld wait_ring=%lld wait_dep=%lld hoist_ok=%lld wait_async=%.2f ms prep_cpu=%.2f ms\n",
+                names[b], (long long) t.n_async_enq, (long long) t.n_sync_same_b, (long long) t.n_sync_dep,
+                (long long) t.n_sync_last, (long long) t.n_sync_cb_eval, (long long) t.n_zero_bypass,
+                (long long) t.n_wait_ring, (long long) t.n_wait_dep, (long long) t.n_hoist_ok,
+                t.wait_async_us*k, t.prepare_cpu_us*k);
+        }
         for (int d = 0; d < GGML_SCHED_MAX_BACKENDS; d++) {
             const int64_t * c = t.ci[d];
             if (c[0] + c[1] + c[2] + c[3] == 0) {
@@ -2839,14 +2850,31 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
             }
         }
 
-        // i370.5 + i468 + i482 (DEFER_CPU=4): Per-split completion wait (wait ONLY for consumed split seq, never full ring drain!)
+        // i370.5 + i468 + i482 + i506: Per-split completion wait; on GPU splits with LLAMA_ASYNC_HOIST_COPY=1,
+        // hoist host-weight callback_copy(il+1) ahead of waiting for async_cpu ds(il) so moe_io_cb || S_cpu_moe(il).
+        static const bool async_hoist_copy_on = [] {
+            const char * v = getenv("LLAMA_ASYNC_HOIST_COPY");
+            return v == NULL || *v == '\0' || atoi(v) != 0;
+        }();
+        static const bool async_cpu_ring_on = [] {
+            const char * v = getenv("LLAMA_ASYNC_CPU_RING");
+            return v == nullptr || atoi(v) != 0;
+        }();
+        uint64_t deferred_wait_seq = 0;
+        uint8_t  deferred_dep_mask[64] = {};
         if (sched->async_cpu != NULL) {
             uint64_t wait_seq = 0;
+            bool wait_is_ring = false;
+            bool wait_is_dep  = false;
+            const bool can_hoist = async_hoist_copy_on && async_cpu_ring_on && !sched->callback_eval &&
+                sched->callback_copy != NULL && kind == 1 && split->n_inputs <= 64 &&
+                split->graph.n_nodes > 0 && split->graph.nodes[0]->op != GGML_OP_MUL_MAT_ID;
             {
                 std::lock_guard<std::mutex> lk(sched->async_cpu->mtx);
                 if (sched->async_cpu->count > 0) {
                     if (kind == 0 && sched->async_cpu->count >= ggml_sched_async_cpu::kRingCap) {
                         wait_seq = sched->async_cpu->ring[sched->async_cpu->head].seq;
+                        wait_is_ring = true;
                     }
                     for (int ri = 0; ri < sched->async_cpu->count; ++ri) {
                         const auto & it = sched->async_cpu->ring[(sched->async_cpu->head + ri) % ggml_sched_async_cpu::kRingCap];
@@ -2855,15 +2883,30 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                         for (int input_id = 0; input_id < split->n_inputs; input_id++) {
                             if (ggml_sched_split_produces(asp, split->inputs[input_id])) {
                                 if (it.seq > wait_seq) { wait_seq = it.seq; }
-                                break;
+                                wait_is_dep = true;
+                                if (can_hoist && !ggml_backend_sched_is_host_weight(split->inputs[input_id])) {
+                                    deferred_dep_mask[input_id] = 1;
+                                }
+                                if (!can_hoist) { break; }
                             }
                         }
                     }
                 }
             }
             if (wait_seq > 0) {
-                enum ggml_status aec = ggml_sched_wait_async_cpu_until(sched, wait_seq);
-                if (aec != GGML_STATUS_SUCCESS) { return aec; }
+                if (timing) {
+                    if (wait_is_ring) { cur.n_wait_ring++; }
+                    if (wait_is_dep)  { cur.n_wait_dep++; }
+                }
+                if (can_hoist && !wait_is_ring && wait_is_dep) {
+                    deferred_wait_seq = wait_seq;
+                    if (timing) { cur.n_hoist_ok++; }
+                } else {
+                    const int64_t t_wa = timing ? ggml_time_us() : 0;
+                    enum ggml_status aec = ggml_sched_wait_async_cpu_until(sched, wait_seq);
+                    if (t_wa) { cur.wait_async_us += ggml_time_us() - t_wa; }
+                    if (aec != GGML_STATUS_SUCCESS) { return aec; }
+                }
             }
         }
 
@@ -2917,6 +2960,9 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         bool host_read_pending = false;
         if (defer_pf_ev == NULL) {
             for (int input_id = 0; input_id < split->n_inputs; input_id++) {
+                if (deferred_wait_seq > 0 && deferred_dep_mask[input_id]) {
+                    continue; // i506: wait & copy async_cpu-produced tensor after callback_copy(il+1)
+                }
                 struct ggml_tensor * input = split->inputs[input_id];
                 if (!ggml_backend_sched_is_host_weight(input) && sched->hv_tensor_requires_copy[hash_id(input)]) {
                     host_read_pending |= ggml_backend_sched_copy_input(sched, split, input);
@@ -2953,10 +2999,6 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
             }
         }
 
-        static const bool async_cpu_ring_on = [] {
-            const char * v = getenv("LLAMA_ASYNC_CPU_RING");
-            return v == nullptr || atoi(v) != 0;
-        }();
         for (int input_id = 0; input_id < split->n_inputs; input_id++) {
             struct ggml_tensor * input = split->inputs[input_id];
             if (input == chunked_input) {
@@ -2972,6 +3014,28 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
             }
         }
         lap(cur.wcopy[kind]);
+        // i506: Complete deferred wait & H2D copy for async_cpu-produced inputs after callback_copy(il+1) overlapped S_cpu_moe(il).
+        if (deferred_wait_seq > 0) {
+            const int64_t t_wa = timing ? ggml_time_us() : 0;
+            enum ggml_status aec = ggml_sched_wait_async_cpu_until(sched, deferred_wait_seq);
+            if (t_wa) { cur.wait_async_us += ggml_time_us() - t_wa; }
+            if (aec != GGML_STATUS_SUCCESS) { return aec; }
+            bool dep_host_pending = false;
+            for (int input_id = 0; input_id < split->n_inputs; input_id++) {
+                if (deferred_dep_mask[input_id]) {
+                    struct ggml_tensor * input = split->inputs[input_id];
+                    if (sched->hv_tensor_requires_copy[hash_id(input)]) {
+                        dep_host_pending |= ggml_backend_sched_copy_input(sched, split, input);
+                    }
+                }
+            }
+            if (dep_host_pending) {
+                const int64_t t0 = (timing && split_backend_id == 0) ? ggml_time_us() : 0;
+                ggml_backend_synchronize(split_backend);
+                if (t0) { cur.b0_drain += ggml_time_us() - t0; }
+            }
+            lap(cur.wait[kind]);
+        }
 
         if (chunked_input != NULL) {
             if (sched->async_cpu != NULL) {
@@ -3028,29 +3092,40 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
             struct ggml_tensor * n0 = split->graph.nodes[0];
             if (n0->op == GGML_OP_GET_ROWS && n0->src[0] != NULL &&
                 strncmp(n0->src[0]->name, "moe_cache.cpu_map-", 18) == 0) {
+                const int64_t t_pc = timing ? ggml_time_us() : 0;
                 sched->callback_copy(split_backend, n0->src[0], NULL, &split->graph, sched->callback_copy_user_data);
+                if (t_pc) { cur.prepare_cpu_us += ggml_time_us() - t_pc; }
             }
         }
 
         if (!sched->callback_eval) {
             if (is_empty_moe_cpu) {
+                if (timing) { cur.n_zero_bypass++; }
                 ggml_sched_add_zero_skipped(sched, split->graph.nodes[split->graph.n_nodes - 1]);
                 cur.b_comp[split_backend_id] += lap(cur.comp[kind]);
             } else {
                 bool can_async_cpu = false;
-                if (kind == 0 && async_cpu_on && split_id + 1 < sched->n_splits) {
-                    const struct ggml_backend_sched_split * next_sp = &splits[split_id + 1];
-                    can_async_cpu = (next_sp->backend_id != split_backend_id);
-                    if (can_async_cpu) {
-                        for (int ni = 0; ni < next_sp->n_inputs; ++ni) {
-                            if (ggml_sched_split_produces(split, next_sp->inputs[ni])) {
-                                can_async_cpu = false;
-                                break;
+                if (kind == 0 && async_cpu_on) {
+                    if (split_id + 1 >= sched->n_splits) {
+                        if (timing) { cur.n_sync_last++; }
+                    } else {
+                        const struct ggml_backend_sched_split * next_sp = &splits[split_id + 1];
+                        if (next_sp->backend_id == split_backend_id) {
+                            if (timing) { cur.n_sync_same_b++; }
+                        } else {
+                            can_async_cpu = true;
+                            for (int ni = 0; ni < next_sp->n_inputs; ++ni) {
+                                if (ggml_sched_split_produces(split, next_sp->inputs[ni])) {
+                                    can_async_cpu = false;
+                                    if (timing) { cur.n_sync_dep++; }
+                                    break;
+                                }
                             }
                         }
                     }
                 }
                 if (can_async_cpu) {
+                    if (timing) { cur.n_async_enq++; }
                     if (sched->async_cpu == NULL) {
                         sched->async_cpu = new ggml_sched_async_cpu();
                     }
@@ -3078,6 +3153,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                 }
             }
         } else {
+            if (timing && kind == 0) { cur.n_sync_cb_eval++; }
             // similar to ggml_backend_compare_graph_backend
             for (int j0 = 0; j0 < split->graph.n_nodes; j0++) {
                 struct ggml_tensor * t = split->graph.nodes[j0];
@@ -3135,6 +3211,17 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         }
         g.total += cur.total;
         g.b0_drain += cur.b0_drain;
+        g.n_async_enq += cur.n_async_enq;
+        g.n_sync_same_b += cur.n_sync_same_b;
+        g.n_sync_dep += cur.n_sync_dep;
+        g.n_sync_last += cur.n_sync_last;
+        g.n_sync_cb_eval += cur.n_sync_cb_eval;
+        g.n_zero_bypass += cur.n_zero_bypass;
+        g.n_wait_ring += cur.n_wait_ring;
+        g.n_wait_dep += cur.n_wait_dep;
+        g.n_hoist_ok += cur.n_hoist_ok;
+        g.wait_async_us += cur.wait_async_us;
+        g.prepare_cpu_us += cur.prepare_cpu_us;
         g.n++;
         for (int d = 0; d < GGML_SCHED_MAX_BACKENDS; d++) {
             g.b_comp[d] += cur.b_comp[d];

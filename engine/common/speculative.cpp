@@ -2115,9 +2115,10 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
             // i502: Fix burst threshold inversion bug (max(min_thr*0.80, 0.20) raised cutoff 0.16->0.20 in burst!)
             // and keep non-burst DSpark within 1-pass (K<=5) so uncertain prose avoids coupon-collector SSD/CPU waste.
             // i504: Unblock non-burst Pass-2 EV check at line 3174 (select_evict_k > 5 was impossible when k_cap==5)
+            // white-whale WW_SPEC_K_SOLO adapted to R9700+Xeon MMVQ_MAX_BATCH_SIZE=8 (default 7 => B<=8; env-tunable to 6)
             static const int32_t nb_k_cap = [] {
                 const char * v = getenv("LLAMA_DSPARK_NONBURST_K_CAP");
-                return (v != nullptr && *v != '\0') ? std::clamp(atoi(v), 1, kMaxRows - 1) : 10;
+                return (v != nullptr && *v != '\0') ? std::clamp(atoi(v), 1, kMaxRows - 1) : 7;
             }();
             const int32_t k_cap = burst ? (kMaxRows - 1) : std::min<int32_t>(nb_k_cap, kMaxRows - 1);
             const int32_t lim = std::clamp<int32_t>(k_max, 0, k_cap);
@@ -3254,8 +3255,12 @@ public:
                         const char * v = getenv("LLAMA_DSPARK_AMORTIZED_EV");
                         return v == nullptr || *v == '\0' || atoi(v) != 0;
                     }();
+                    static const int32_t nb_k_cap_p2 = [] {
+                        const char * v = getenv("LLAMA_DSPARK_NONBURST_K_CAP");
+                        return (v != nullptr && *v != '\0') ? std::clamp(atoi(v), 1, GateCost::kMaxRows - 1) : 7;
+                    }();
                     static const double b9_cliff_ms = [] {
-                        double c = 0.0;
+                        double c = 28.0; // measured ubatch>8 1.435x split-amp cliff (65ms * 0.435 = 28.3ms)
                         if (const char * v = getenv("LLAMA_DSPARK_B9_CLIFF_MS"); v && *v) {
                             char * end = nullptr;
                             const double parsed = std::strtod(v, &end);
@@ -3283,7 +3288,8 @@ public:
                         const int32_t i_prev2 = std::max<int32_t>(0, single_block_max - 2);
                         const double p_proj = std::clamp(0.5 * (calib.prob(i_prev2, c_prob[i_prev2]) + calib.prob(single_block_max - 1, c_prob[single_block_max - 1])) * 0.94, 0.25, 0.90);
                         double sv_p = sv5, e_p = e5, best_p2_rate = cur_rate;
-                        for (int32_t m = 1; m <= 5 && (single_block_max + m) < GateCost::kMaxRows; ++m) {
+                        const int32_t k_p2_max = seq_burst ? (GateCost::kMaxRows - 1) : std::min<int32_t>(nb_k_cap_p2, GateCost::kMaxRows - 1);
+                        for (int32_t m = 1; m <= 5 && (single_block_max + m) <= k_p2_max; ++m) {
                             sv_p *= p_proj;
                             e_p  += sv_p;
                             const int32_t k_p = single_block_max + m;
@@ -3406,8 +3412,12 @@ public:
                             const char * v = getenv("LLAMA_DSPARK_AMORTIZED_EV");
                             return v == nullptr || *v == '\0' || atoi(v) != 0;
                         }();
+                        static const int32_t nb_k_cap_keep2 = [] {
+                            const char * v = getenv("LLAMA_DSPARK_NONBURST_K_CAP");
+                            return (v != nullptr && *v != '\0') ? std::clamp(atoi(v), 1, GateCost::kMaxRows - 1) : 7;
+                        }();
                         static const double b9_cliff_p2 = [] {
-                            double c = 0.0;
+                            double c = 28.0; // measured ubatch>8 1.435x split-amp cliff
                             if (const char * v = getenv("LLAMA_DSPARK_B9_CLIFF_MS"); v && *v) {
                                 char * end = nullptr;
                                 const double parsed = std::strtod(v, &end);
@@ -3416,8 +3426,9 @@ public:
                             return c;
                         }();
                         if (gate_cost.pava_enabled && amortized_ev_p2) {
-                            // i508: Direct EV maximization over k=1..single_block_max+p2_len (bypassing non-burst k_cap=5)
-                            const int32_t lim_p2 = std::min<int32_t>(single_block_max + p2_len, GateCost::kMaxRows - 1);
+                            // i508 + Batch #5: Direct EV maximization capped at nb_k_cap (default 7 => B<=8) when !seq_burst
+                            const int32_t solo_lim = seq_burst ? (GateCost::kMaxRows - 1) : nb_k_cap_keep2;
+                            const int32_t lim_p2 = std::min<int32_t>(single_block_max + p2_len, solo_lim);
                             double best_r = 1.0 / std::max(1.0, gate_cost.c_pava[1]);
                             double sv_k = 1.0, e_k = 1.0;
                             int32_t best_tot = 0;
@@ -3493,7 +3504,7 @@ public:
                         return v == nullptr || *v == '\0' || atoi(v) != 0;
                     }();
                     static const double b9_cliff_p3 = [] {
-                        double c = 0.0;
+                        double c = 28.0; // measured ubatch>8 1.435x split-amp cliff
                         if (const char * v = getenv("LLAMA_DSPARK_B9_CLIFF_MS"); v && *v) {
                             char * end = nullptr;
                             const double parsed = std::strtod(v, &end);

@@ -361,7 +361,12 @@ struct moe_cache_lru {
                 for (size_t p = 0; p < n_pairs; ++p) {
                     const int32_t hi = hi_cands[p];
                     const int32_t lo = lo_cands[p];
-                    if (hi == lo || util[hi] <= util[lo] * 1.02) {
+                    // drwolfen v6.14.0 placement hysteresis (env LLAMA_MOE_ADAP_REBAL_RATIO, default 1.60 vs 1.02)
+                    static const double rebal_ratio_env = [] {
+                        const char * v = getenv("LLAMA_MOE_ADAP_REBAL_RATIO");
+                        return (v != nullptr && *v != '\0') ? std::clamp(atof(v), 1.0, 5.0) : 1.60;
+                    }();
+                    if (hi == lo || util[hi] <= util[lo] * rebal_ratio_env) {
                         break;
                     }
                     const int32_t delta = std::min<int32_t>(4, std::min(max_layer[hi] - target_layer[hi], target_layer[lo] - layer_min_of(lo)));
@@ -705,7 +710,7 @@ struct moe_cache_lru {
         bool     enabled     = false;
         int32_t  max_fills   = 0;
         float    min_crf     = 3.0f;
-        float    vict_ratio  = 1.25f;
+        float    vict_ratio  = 1.60f;
         size_t * n_fills     = nullptr;
         size_t * n_to_cpu    = nullptr;
         size_t * n_no_ram    = nullptr;
@@ -2967,7 +2972,7 @@ struct llama_moe_cache::impl {
                     }
                     const int32_t cand = hand;
                     hand = (hand + 1 < hi) ? (hand + 1) : lo;
-                    if (pinned_gen[cand] == batch_gen) { continue; }
+                    if (pinned_gen[cand] != 0 && batch_gen < pinned_gen[cand] + 10) { continue; } // i506: protect async_cpu kRingCap=8 reads
                     if (!dma_pin_cnt.empty() && dma_pin_cnt[cand] != 0) { continue; } // i431: protect deferred H2D source
                     if (inflight && inflight[cand].load(std::memory_order_acquire) != 0) { continue; }
                     if (ref_bit[cand] != 0) {
@@ -3250,7 +3255,7 @@ struct llama_moe_cache::impl {
     // Priority 1A: Frequency-gated, RAM-only, capped exact-layer VRAM promotions (-1 restores legacy cpu_share)
     const int32_t exact_fill_max   = [] { const char * v = getenv("LLAMA_MOE_CACHE_EXACT_FILL_MAX");   return v && *v ? atoi(v) : 2; }();
     const float   exact_min_crf    = [] { const char * v = getenv("LLAMA_MOE_CACHE_EXACT_MIN_CRF");    return v && *v ? std::max(0.0f, (float) atof(v)) : 3.0f; }();
-    const float   exact_vict_ratio = [] { const char * v = getenv("LLAMA_MOE_CACHE_EXACT_VICT_RATIO"); return v && *v ? std::max(0.0f, (float) atof(v)) : 1.25f; }();
+    const float   exact_vict_ratio = [] { const char * v = getenv("LLAMA_MOE_CACHE_EXACT_VICT_RATIO"); return v && *v ? std::max(0.0f, (float) atof(v)) : 1.60f; }();
     int32_t ubatch_exact_fills = 0;
     // i327: SP-MoE Async Lookahead RAM->VRAM Pre-Staging budgets & cutoff-layer policy
     const int32_t la_vram_max    = [] { const char * v = getenv("LLAMA_MOE_LA_VRAM_MAX"); return v && *v ? std::max(0, atoi(v)) : 1; }();
@@ -7541,7 +7546,7 @@ struct llama_moe_cache::impl {
                 // release the duplicate RAM copy so VRAM + RAM form an exclusive pool (+1,038 free unique RAM experts).
                 if (tideway_exclusive && rs >= 0 && (size_t) rs < g.ram.key_of.size() &&
                     (g.ram.dma_pin_cnt.empty() || g.ram.dma_pin_cnt[rs] == 0) &&
-                    g.ram.pinned_gen[rs] != g.ram.batch_gen) {
+                    !(g.ram.pinned_gen[rs] != 0 && g.ram.batch_gen < g.ram.pinned_gen[rs] + 10)) {
                     const int32_t rk = g.ram.key_of[rs];
                     if (rk >= 0) {
                         const int32_t r_il = rk / g.ram.n_expert;
@@ -8990,10 +8995,20 @@ struct llama_moe_cache::impl {
                     if (e >= 0 && e < n_expert_model) {
                         if (t == 0) {
                             draft_only_mask[e] = 0; // anchor token 0 is always accepted
-                        } else if (hit_cnt[e] < 2) {
-                            hit_cnt[e]++;
-                            if (hit_cnt[e] >= 2 && g.ram.active() && g.ram.lookup(il, e) >= 0) {
-                                draft_only_mask[e] = 0;
+                        } else {
+                            // i506 (Pillar B): Scale-invariant multi-token consensus (prevents mt2 explosion at B=9..16)
+                            static const bool mt_scaled_on = [] {
+                                const char * v = getenv("LLAMA_MOE_MT_SCALED");
+                                return v == nullptr || *v == '\0' || atoi(v) != 0;
+                            }();
+                            const int32_t mt_min_hits = (mt_scaled_on && n_tok >= 8)
+                                ? std::max<int32_t>(2, (int32_t) ((n_tok + 3) / 4))
+                                : 2;
+                            if (hit_cnt[e] < mt_min_hits) {
+                                hit_cnt[e]++;
+                                if (hit_cnt[e] >= mt_min_hits && g.ram.active() && g.ram.lookup(il, e) >= 0) {
+                                    draft_only_mask[e] = 0;
+                                }
                             }
                         }
                     }
@@ -9366,9 +9381,11 @@ struct llama_moe_cache::impl {
                                 return v == nullptr || *v == '\0' || atoi(v) != 0;
                             }();
                             if (is_draft_model) {
-                                if (k == 0 && (!dspark_t0_only || t == 0)) { batch_dom_r0[e] = 1; }
-                            } else if (t == 0 || (is_anchor && k <= 1) || ((k == 0 || multi_tok_protect) && (in_ram_e || batch_dom_ssd_protect))) {
-                                batch_dom_r0[e] = 1;
+                                if (k == 0 && (!dspark_t0_only || t == 0)) { batch_dom_r0[e] = 2; }
+                            } else if (t == 0 || (is_anchor && k <= 1)) {
+                                batch_dom_r0[e] = 2;
+                            } else if ((k == 0 || multi_tok_protect) && (in_ram_e || batch_dom_ssd_protect)) {
+                                if (batch_dom_r0[e] < 1) { batch_dom_r0[e] = 1; }
                             }
                         }
                     }
@@ -9416,7 +9433,7 @@ struct llama_moe_cache::impl {
                             if (e >= 0 && e < n_expert_model) {
                                 b1_protected[e] = 1;
                                 if (do_batch_cap) {
-                                    batch_dom_r0[e] = 1;
+                                    batch_dom_r0[e] = 2;
                                 }
                             }
                         }
@@ -9439,7 +9456,7 @@ struct llama_moe_cache::impl {
                                 }
                                 // i419.4: Never let t>=1 cold SSD misses bypass batch_ssd_cap (avoids synchronous NVMe reap in moe_io_cb)
                                 if (do_batch_cap && k < k_dom && in_ram_e) {
-                                    batch_dom_r0[e] = 1;
+                                    if (batch_dom_r0[e] < 1) { batch_dom_r0[e] = 1; }
                                 }
                             }
                         }
@@ -9556,25 +9573,35 @@ struct llama_moe_cache::impl {
             }
             // i312: Batch-Mass-Ranked CPU/SSD Budget Cap for speculative verify batches
             if (do_batch_cap) {
-                struct bcap_cand { int32_t e; bool in_ram; bool dom_r0; float score; };
+                // i506 (Pillar B): Two-tier dom_r0 cap (tier 2 = t==0 / anchor k<=1 exact unbounded;
+                // tier 1 = t>=1 non-anchor k==0 / multi_tok / RISK_CRITICAL capped at LLAMA_MOE_BATCH_DOM_CAP by survival-weighted mass).
+                static const int32_t batch_dom_cap = [] {
+                    const char * v = getenv("LLAMA_MOE_BATCH_DOM_CAP");
+                    return (v != nullptr && *v != '\0') ? std::max<int32_t>(0, atoi(v)) : 0;
+                }();
+                struct bcap_cand { int32_t e; bool in_ram; uint8_t dom_tier; float score; };
                 std::vector<bcap_cand> cands;
                 cands.reserve(cpu.size());
                 for (const auto & f : cpu) {
                     if (skip_mark[f.expert]) { continue; }
                     const bool in_ram = g.ram.active() && g.ram.lookup(il, f.expert) >= 0;
-                    const bool dom_r0 = batch_dom_r0[f.expert] != 0;
+                    const uint8_t dom_tier = batch_dom_r0[f.expert];
                     const float score = batch_mass[f.expert] * (in_ram ? 1.75f : 1.0f);
-                    cands.push_back({ f.expert, in_ram, dom_r0, score });
+                    cands.push_back({ f.expert, in_ram, dom_tier, score });
                 }
                 if ((int32_t) cands.size() > eff_batch_cpu_cap) {
                     std::sort(cands.begin(), cands.end(), [](const bcap_cand & a, const bcap_cand & b) {
-                        if (a.dom_r0 != b.dom_r0) { return a.dom_r0 > b.dom_r0; }
+                        if (a.dom_tier != b.dom_tier) { return a.dom_tier > b.dom_tier; }
                         return a.score > b.score;
                     });
                     int32_t kept_ram = 0;
                     int32_t kept_ssd = 0;
                     for (const auto & c : cands) {
-                        if (c.dom_r0) {
+                        if (c.dom_tier >= 2) {
+                            if (c.in_ram) { kept_ram++; } else { kept_ssd++; }
+                            continue;
+                        }
+                        if (c.dom_tier == 1 && (batch_dom_cap <= 0 || is_draft_model || (kept_ram + kept_ssd) < batch_dom_cap)) {
                             if (c.in_ram) { kept_ram++; } else { kept_ssd++; }
                             continue;
                         }
