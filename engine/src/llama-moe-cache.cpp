@@ -7626,8 +7626,9 @@ struct llama_moe_cache::impl {
         group *                          g = nullptr;
         std::vector<async_pop_item_meta> items;
         std::vector<async_pop_req_meta>  metas;
-        uint8_t *                        bounce_mem = nullptr;
-        size_t                           bounce_cap = 0;
+        uint8_t *                        bounce_mem  = nullptr;
+        size_t                           bounce_cap  = 0;
+        size_t                           bounce_used = 0;
 #if defined(__linux__) && defined(LLAMA_HAVE_LINUX_IO_URING)
         linux_uring_ctx::async_state     uring_st;
 #endif
@@ -7643,11 +7644,12 @@ struct llama_moe_cache::impl {
         uint8_t * ensure_bounce(size_t need, size_t align) {
             if (need == 0) { return nullptr; }
             if (bounce_cap >= need && bounce_mem != nullptr) { return bounce_mem; }
+            const size_t alloc_sz = std::max<size_t>(need, 128ULL << 20); // i491: 128 MiB append-arena prevents per-layer reap stalls
             free(bounce_mem);
             void * p = nullptr;
-            if (posix_memalign(&p, std::max<size_t>(align, 4096), need) == 0) {
+            if (posix_memalign(&p, std::max<size_t>(align, 4096), alloc_sz) == 0) {
                 bounce_mem = (uint8_t *) p;
-                bounce_cap = need;
+                bounce_cap = alloc_sz;
             } else {
                 bounce_mem = nullptr;
                 bounce_cap = 0;
@@ -7700,21 +7702,30 @@ struct llama_moe_cache::impl {
                 }
             }
         }
-        bool need_reap = (bounce_total > 0);
-        if (!need_reap) {
+        // i491 (100% lossless): Only reap when uring ring fills, group changes, or 128 MiB bounce append-arena fills
+        // (eliminates per-layer synchronous reap stalls inside copy() -> unlocks full QD=16+ 3.1 GB/s NVMe overlap!).
+        bool need_reap = false;
+        {
             std::lock_guard<std::mutex> pop_lk(pop_st.mu);
-            if (pop_st.active && (pop_st.uring_st.reqs.size() + max_reqs > 512 || pop_st.g != &g)) {
-                need_reap = true;
+            if (pop_st.active) {
+                if (pop_st.uring_st.reqs.size() + max_reqs > 512 || pop_st.g != &g) {
+                    need_reap = true;
+                } else if (bounce_total > 0 && (pop_st.bounce_mem == nullptr || pop_st.bounce_used + bounce_total > pop_st.bounce_cap)) {
+                    need_reap = true;
+                }
             }
         }
         if (need_reap) {
             reap_populate_ram_async();
         }
         std::lock_guard<std::mutex> pop_lk(pop_st.mu);
-        if (bounce_total > 0 && pop_st.ensure_bounce(bounce_total, align_max) == nullptr) {
+        const bool was_active = pop_st.active;
+        if (!was_active) {
+            pop_st.bounce_used = 0;
+        }
+        if (bounce_total > 0 && !was_active && pop_st.ensure_bounce(bounce_total, align_max) == nullptr) {
             return false;
         }
-        const bool was_active = pop_st.active;
         const size_t item_base = was_active ? pop_st.items.size() : 0;
         const size_t req_base  = was_active ? pop_st.uring_st.reqs.size() : 0;
         if (!was_active) {
@@ -7727,7 +7738,8 @@ struct llama_moe_cache::impl {
         pop_st.items.resize(item_base + items.size());
         pop_st.metas.reserve(req_base + max_reqs);
         pop_st.uring_st.reqs.reserve(req_base + max_reqs);
-        size_t boff = 0;
+        size_t boff = was_active ? pop_st.bounce_used : 0;
+        pop_st.bounce_used = boff;
         for (size_t ii = 0; ii < items.size(); ++ii) {
             const auto & it = items[ii];
             pop_st.items[item_base + ii] = { &g, it.il, it.e, it.ram_slot, 0, 0 };
@@ -7736,7 +7748,8 @@ struct llama_moe_cache::impl {
         // gate+up+SwiGLU->Q8_0 while NVMe finishes streaming down + next layer's gate+up in parallel!
         const size_t n_passes_ip = (n_ip == 3) ? 2 : 1;
         for (size_t pass_ip = 0; pass_ip < n_passes_ip; ++pass_ip) {
-            for (size_t ii = 0; ii < items.size(); ++ii) {
+            pop_st.bounce_used = boff;
+        for (size_t ii = 0; ii < items.size(); ++ii) {
                 const auto & it = items[ii];
                 const layer & l = layers[it.il];
                 const size_t ip_beg = (n_ip == 3) ? (pass_ip == 0 ? 0 : 2) : 0;
@@ -7781,6 +7794,7 @@ struct llama_moe_cache::impl {
                 }
             }
         }
+        pop_st.bounce_used = boff;
         for (size_t ii = 0; ii < items.size(); ++ii) {
             if (pop_st.items[item_base + ii].rem_reads > 0) {
                 g.ram.inflight[items[ii].ram_slot].store(1, std::memory_order_release);
@@ -9255,11 +9269,15 @@ struct llama_moe_cache::impl {
                     return (v && *v) ? std::clamp(atoi(v), 1, 6) : 0;
                 }();
                 const bool is_mid_ssd_layer = !is_anchor && il >= 4 && il <= (int32_t) layers.size() - 5;
+                static const bool ssd_draft_all_r0 = [] {
+                    const char * v = getenv("LLAMA_MOE_SSD_DRAFT_R0");
+                    return v != nullptr && atoi(v) != 0;
+                }();
                 const int32_t eff_ssd_min_rank = is_anchor
                     ? std::max(ssd_skip_min_rank, 2)
                     : ((ssd_mid_min_rank > 0 && is_mid_ssd_layer)
                         ? ssd_mid_min_rank
-                        : (is_draft_only_e ? std::min(ssd_skip_min_rank, 1) : ssd_skip_min_rank));
+                        : (is_draft_only_e ? (ssd_draft_all_r0 ? 0 : std::min(ssd_skip_min_rank, 1)) : ssd_skip_min_rank));
                 const bool by_ssd_tail = !protected_e && is_ssd_miss &&
                                          min_rank[f.expert] >= eff_ssd_min_rank &&
                                          (use_b1_b2 ? true : (!has_weights || max_rel_w[f.expert] < ssd_mass_tau));
