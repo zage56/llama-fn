@@ -8774,7 +8774,7 @@ struct llama_moe_cache::impl {
                     const int32_t s_eph = eph_base + k;
                     sm[e] = s_eph;
                     l.eph_experts.push_back(e);
-                    fills.push_back({ s_eph, e });
+                    fills.push_back({ e, s_eph });
                     auto it_c = std::find_if(cpu.begin(), cpu.end(), [e](const auto & cf) { return cf.expert == e; });
                     if (it_c != cpu.end()) { cpu.erase(it_c); }
                 }
