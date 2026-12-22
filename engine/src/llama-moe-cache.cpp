@@ -3761,11 +3761,6 @@ struct llama_moe_cache::impl {
     std::vector<uint8_t> skip_mark;  // [n_expert] 1 if the expert is dropped in the current layer
     size_t n_skipped_arm[2] = {0, 0}, n_cpu_arm[2] = {0, 0}; // dropped / CPU-miss experts in one-token ubatches, by arm
     size_t n_skipped_total = 0, n_cpu_total = 0;
-    // i500 (Pillar B — Uniform Interior Top-K): Applies Top-K (K=3..5) UNIFORMLY to t==0 and t>=1 on interior
-    // layers L2..L37 (eliminating t==0 vs t>=1 speculative acceptance mismatch!), while keeping L0/1/38/39,
-    // RISK_CRITICAL XML/JS/math tokens, all VRAM hits, and the 2 shared experts 100% exact, with GPU renorm.
-    const int32_t uniform_topk = [] { const char * v = getenv("LLAMA_MOE_UNIFORM_TOPK"); return v && *v ? std::clamp(atoi(v), 0, 5) : 0; }();
-    size_t utopk_skipped_cpu = 0, utopk_cand_cpu = 0;
     // i18: LLAMA_MOE_CACHE_PF_COLD=N - skip the CPU-miss prefetch of experts the CPU split touched in the last N tokens
     // (their pages are likely still resident); on by itself with N > 0, or on the A/B arm with LLAMA_MOE_CACHE_AB_WHAT bit 4
     const int pf_cold_n = [] { const char * v = getenv("LLAMA_MOE_CACHE_PF_COLD"); return v ? std::max(0, atoi(v)) : 0; }();
@@ -5760,7 +5755,7 @@ struct llama_moe_cache::impl {
             for (int32_t il : g.layers) {
                 if (is_supergraph_layer(il) || route_bias_alpha > 0.0f || base_layer_rb_alpha(il) > 0.0f) { n_rb++; }
             }
-            const bool need_renorm_g = skip_wt_ratio > 0.0f || ssd_async_tail || tat_ram_tau > 0.0f || uniform_topk > 0 || adap_k_enable || phase_routing_enable || dyn_sg_enable || batch_cpu_cap > 0;
+            const bool need_renorm_g = skip_wt_ratio > 0.0f || ssd_async_tail || tat_ram_tau > 0.0f || adap_k_enable || phase_routing_enable || dyn_sg_enable || batch_cpu_cap > 0;
             const size_t extra_dev = n_rb + std::max(n_edge_g, n_shadow_g) + n_slot_map_dev + sg_log_t + (need_renorm_g ? g.layers.size() : 0);
             // i418.2: +1 per group for the fused 4D g.gud_bank tensor (i405.1) allocated alongside the 3 bank views in devices[g.id].ctx
             n_tensors[g.id] += (g.ref.size() + n_scales)*(1 + g.layers.size()) + g.n_scalar + extra_dev + 1;
@@ -5937,7 +5932,7 @@ struct llama_moe_cache::impl {
                     l.slot_map_dev = ggml_new_tensor_2d(meta_ctx, GGML_TYPE_I32, 1, g.ref[0]->ne[2]);
                     ggml_format_name(l.slot_map_dev, "moe_cache.slot_map_dev-%d", il);
                 }
-                if (skip_wt_ratio > 0.0f || ssd_async_tail || tat_ram_tau > 0.0f || uniform_topk > 0 || adap_k_enable || phase_routing_enable || dyn_sg_enable || batch_cpu_cap > 0) {
+                if (skip_wt_ratio > 0.0f || ssd_async_tail || tat_ram_tau > 0.0f || adap_k_enable || phase_routing_enable || dyn_sg_enable || batch_cpu_cap > 0) {
                     l.renorm_dev = ggml_new_tensor_3d(meta_ctx, GGML_TYPE_F32, 1, std::max<int32_t>(1, (int32_t) model.hparams.n_expert_used((uint32_t) il)), 32);
                     ggml_format_name(l.renorm_dev, "moe_cache.renorm-%d", il);
                     l.renorm_host.assign((size_t) 32 * (size_t) l.renorm_dev->ne[1], 1.0f);
@@ -9044,7 +9039,6 @@ struct llama_moe_cache::impl {
             return (v && *v) ? std::clamp((float) atof(v), 0.0f, 0.65f) : 0.0f;
         }();
         const bool do_tat_ram  = !exact_recovery_mode && !do_dyn_sg && (tat_ram_tau > 0.0f || tat_draft_tau > 0.0f) && has_weights && has_cpu && !cpu.empty() && n_tok <= 32 && !is_draft_model && !is_anchor;
-        const bool do_utopk    = !exact_recovery_mode && !do_dyn_sg && uniform_topk > 0 && has_weights && has_cpu && !cpu.empty() && n_tok <= 32 && !is_draft_model && !is_anchor;
         const bool is_mid_adap = (il >= 6 && il <= 33);
         const bool do_adap_k   = !exact_recovery_mode && !do_dyn_sg && adap_k_enable && is_mid_adap && has_weights && has_cpu && !cpu.empty() && n_tok <= 16 && !is_draft_model && !is_anchor;
         // i345 + i355 + i371 + i373.5: Anchor-protected draft-only expert budgeting on target (n_tok=2..16),
@@ -9055,7 +9049,7 @@ struct llama_moe_cache::impl {
         const bool do_batch_cap = !exact_recovery_mode && !do_dyn_sg && eff_batch_cpu_cap > 0 && has_weights && has_cpu &&
                                   (int32_t) cpu.size() > eff_batch_cpu_cap && n_tok >= 2 && n_tok <= 16 &&
                                   (is_draft_model || !is_anchor || anchor_draft_ok);
-        if ((skip_on || do_wt_skip || do_ssd_tail || do_tat_ram || do_utopk || do_adap_k || do_dyn_sg || do_batch_cap) && has_cpu && !cpu.empty()) {
+        if ((skip_on || do_wt_skip || do_ssd_tail || do_tat_ram || do_adap_k || do_dyn_sg || do_batch_cap) && has_cpu && !cpu.empty()) {
             if (min_rank.size() < (size_t) n_expert_model) {
                 min_rank.assign(n_expert_model, 127);
                 skip_mark.assign(n_expert_model, 0);
@@ -9262,18 +9256,6 @@ struct llama_moe_cache::impl {
                     }
                 }
             }
-            std::vector<uint8_t> utopk_keep;
-            if (do_utopk) {
-                utopk_keep.assign(n_expert_model, 0);
-                for (int64_t t = 0; t < n_tok; ++t) {
-                    const uint8_t risk = (token_risk_n > 0 && t < token_risk_n) ? token_risk_mask[t] : 1u;
-                    const int32_t k_lim = (risk >= 2u) ? n_used : std::min<int32_t>(n_used, uniform_topk);
-                    for (int32_t k = 0; k < k_lim; ++k) {
-                        const int32_t e = ids[t * n_used + k];
-                        if (e >= 0 && e < n_expert_model) { utopk_keep[e] = 1; }
-                    }
-                }
-            }
             for (const auto & f : cpu) {
                 const bool by_rank = skip_on && min_rank[f.expert] >= skip_rank;
                 const bool by_wt   = do_wt_skip && min_rank[f.expert] > 0 && max_rel_w[f.expert] < skip_wt_ratio;
@@ -9306,20 +9288,15 @@ struct llama_moe_cache::impl {
                                         (is_draft_only_e
                                             ? (max_rel_w[f.expert] < std::max(tat_ram_tau, tat_draft_tau))
                                             : (tat_draft_tau <= 0.0f && max_rel_w[f.expert] < tat_ram_tau));
-                const bool by_utopk = do_utopk && !utopk_keep[f.expert];
-                if (do_utopk) { utopk_cand_cpu++; }
                 const bool by_adap_k = !protected_e && do_adap_k && !adap_k_keep_cpu[f.expert];
                 const bool by_dyn_sg = !protected_e && do_dyn_sg && min_rank[f.expert] > 0;
-                if (by_rank || by_wt || by_ssd_tail || by_tat_ram || by_utopk || by_adap_k || by_dyn_sg) {
+                if (by_rank || by_wt || by_ssd_tail || by_tat_ram || by_adap_k || by_dyn_sg) {
                     skip_mark[f.expert] = 1;
                     n_skip_layer++;
                     if (by_dyn_sg) {
                         dyn_sg_skipped_misses++;
                     } else if (by_adap_k) {
                         adap_k_skipped_cpu_exps++;
-                    } else if (by_utopk) {
-                        utopk_skipped_cpu++;
-                        if (is_ssd_miss) { ram_admit_enqueue(l.ig, il, f.expert); }
                     } else if (by_ssd_tail) {
                         ssd_tail_async_skipped++;
                         ram_admit_enqueue(l.ig, il, f.expert);
@@ -10495,10 +10472,6 @@ struct llama_moe_cache::impl {
                     io_n_stage_arm[a] ? io_stage_lat_arm_s[a]*1000.0/io_n_stage_arm[a] : 0.0, io_n_stage_arm[a]);
             }
             LLAMA_LOG_INFO("llama_moe_cache: staging half-reuse wait %.1f ms total\n", defer_spin_s*1000.0);
-        }
-        if (uniform_topk > 0 && utopk_cand_cpu > 0) {
-            LLAMA_LOG_WARN("llama_moe_cache: i500 Uniform Interior Top-K (K=%d): skipped %zu of %zu interior CPU misses (%.1f%%)\n",
-                uniform_topk, utopk_skipped_cpu, utopk_cand_cpu, 100.0 * utopk_skipped_cpu / utopk_cand_cpu);
         }
         if ((skip_rank > 0 || skip_wt_ratio > 0.0f) && n_cpu_total > 0) {
             LLAMA_LOG_INFO("llama_moe_cache: LOSSY skip (R=%d, WT=%.2f): dropped %zu of %zu CPU-miss experts (%.1f%%); generation on arm %zu/%zu, off arm %zu/%zu\n",
