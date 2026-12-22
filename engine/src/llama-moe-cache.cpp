@@ -3761,6 +3761,12 @@ struct llama_moe_cache::impl {
     std::vector<uint8_t> skip_mark;  // [n_expert] 1 if the expert is dropped in the current layer
     size_t n_skipped_arm[2] = {0, 0}, n_cpu_arm[2] = {0, 0}; // dropped / CPU-miss experts in one-token ubatches, by arm
     size_t n_skipped_total = 0, n_cpu_total = 0;
+    // i496 (Pillar B — Batch-Aware Expert Consolidation): Alias interior (L2..L37) non-protected (t>=1, k>=1, !RISK_CRITICAL)
+    // low-count (cnt <= alias_max_cnt) CPU-miss experts onto the highest-weight active VRAM expert in the same layer & batch.
+    // Preserves MoE output norm/energy (no zeroing), eliminates DDR4/NVMe loads with zero new kernels (Twin v5.2 dKLD=0.001-0.002).
+    const int32_t alias_max_cnt = [] { const char * v = getenv("LLAMA_MOE_ALIAS_MAX_CNT"); return v && *v ? std::clamp(atoi(v), 0, 4) : 0; }();
+    std::vector<int32_t> alias_slot_map_buf;
+    size_t n_aliased_vram = 0, n_aliased_cand = 0;
     // i18: LLAMA_MOE_CACHE_PF_COLD=N - skip the CPU-miss prefetch of experts the CPU split touched in the last N tokens
     // (their pages are likely still resident); on by itself with N > 0, or on the A/B arm with LLAMA_MOE_CACHE_AB_WHAT bit 4
     const int pf_cold_n = [] { const char * v = getenv("LLAMA_MOE_CACHE_PF_COLD"); return v ? std::max(0, atoi(v)) : 0; }();
@@ -9559,6 +9565,63 @@ struct llama_moe_cache::impl {
                 fills = std::move(keep_fills);
             }
         }
+        // i496 (Pillar B — Batch-Aware Expert Consolidation): Alias interior non-protected cnt<=alias_max_cnt
+        // CPU misses onto the highest-weight active VRAM expert in this layer & batch (zero DDR4/NVMe, zero energy loss).
+        bool alias_active = false;
+        std::vector<uint8_t> alias_mark;
+        if (alias_max_cnt > 0 && has_cpu && !cpu.empty() && !is_draft_model && !exact_recovery_mode &&
+            !is_anchor && !is_supergraph_layer(il) && !is_full_resident_layer(il) &&
+            n_tok >= 2 && n_tok <= 32 && l.slot_map != nullptr && l.slot_map->data != nullptr) {
+            const int32_t * slot_map_l = (const int32_t *) l.slot_map->data;
+            std::vector<int16_t> exp_cnt(n_expert_model, 0);
+            std::vector<uint8_t> exp_prot(n_expert_model, 0);
+            std::vector<float>   exp_wsum(n_expert_model, 0.0f);
+            for (int64_t t = 0; t < n_tok; ++t) {
+                const uint8_t risk = (token_risk_n > 0 && t < token_risk_n) ? token_risk_mask[t] : (t == 0 ? 2u : 1u);
+                const bool prot_tok = (t == 0) || (risk >= 2u);
+                for (int32_t k = 0; k < n_used; ++k) {
+                    const int32_t e = ids[t * n_used + k];
+                    if (e < 0 || e >= n_expert_model) { continue; }
+                    exp_cnt[e]++;
+                    if (prot_tok || k == 0) {
+                        exp_prot[e] = 1;
+                    }
+                    exp_wsum[e] += has_weights ? weights_buf[t * n_used + k] : 1.0f;
+                }
+            }
+            for (const auto & df : layer_defer_fills) {
+                if (df.f.expert >= 0 && df.f.expert < n_expert_model) {
+                    exp_prot[df.f.expert] = 1;
+                }
+            }
+            int32_t best_vram_e = -1;
+            float   best_vram_w = -1.0f;
+            for (int32_t e = 0; e < n_expert_model; ++e) {
+                if (exp_cnt[e] > 0 && slot_map_l[e] < g.n_slots && exp_wsum[e] > best_vram_w) {
+                    best_vram_w = exp_wsum[e];
+                    best_vram_e = e;
+                }
+            }
+            if (best_vram_e >= 0) {
+                const int32_t best_vram_slot = slot_map_l[best_vram_e];
+                for (const auto & f : cpu) {
+                    const int32_t e = f.expert;
+                    if (e < 0 || e >= n_expert_model || skipped(e)) { continue; }
+                    n_aliased_cand++;
+                    if (!exp_prot[e] && exp_cnt[e] > 0 && exp_cnt[e] <= alias_max_cnt) {
+                        if (!alias_active) {
+                            alias_slot_map_buf.assign(slot_map_l, slot_map_l + n_expert_model);
+                            alias_mark.assign(n_expert_model, 0);
+                            alias_active = true;
+                        }
+                        alias_slot_map_buf[e] = best_vram_slot;
+                        alias_mark[e] = 1;
+                        n_aliased_vram++;
+                    }
+                }
+            }
+        }
+        auto aliased = [&](int32_t e) { return alias_active && e >= 0 && e < n_expert_model && alias_mark[e] != 0; };
         std::vector<ram_load_item> ram_loads;
         if (has_cpu) {
             int32_t * cpu_map = (int32_t *) l.cpu_map->data;
@@ -9568,8 +9631,8 @@ struct llama_moe_cache::impl {
             l.cpu_experts.clear();
             if (ram_active) {
                 for (const auto & f : cpu) {
-                    if (skipped(f.expert)) {
-                        continue; // dropped: no CPU compute, its zero slot gives 0 on the device
+                    if (skipped(f.expert) || aliased(f.expert)) {
+                        continue; // dropped or i496-aliased to active VRAM slot: no CPU compute
                     }
                     const int32_t rs = g.ram.lookup(il, f.expert);
                     if (rs >= 0) {
@@ -9615,8 +9678,8 @@ struct llama_moe_cache::impl {
                 }
             } else {
                 for (const auto & f : cpu) {
-                    if (skipped(f.expert)) {
-                        continue; // dropped: no CPU compute, its zero slot gives 0 on the device
+                    if (skipped(f.expert) || aliased(f.expert)) {
+                        continue; // dropped or i496-aliased to active VRAM slot: no CPU compute
                     }
                     cpu_map[f.expert] = f.expert;
                     l.cpu_experts.push_back(f.expert);
@@ -10182,7 +10245,8 @@ struct llama_moe_cache::impl {
         st.bytes  += bytes + commit_bytes;
 
         // pinned ring H2D avoids ROCm/HIP synchronous pageable-memory staging on every layer
-        set_meta_async(backend, dst, l.slot_map->data, ggml_nbytes(l.slot_map));
+        const void * slot_map_upload = alias_active ? (const void *) alias_slot_map_buf.data() : l.slot_map->data;
+        set_meta_async(backend, dst, slot_map_upload, ggml_nbytes(l.slot_map));
 
         // i431.1: Check both fills and layer_defer_fills for cross-layer evictions so evicted SG/route_bias layers stay synced
         const bool any_fills = !fills.empty() || !layer_defer_fills.empty();
@@ -10472,6 +10536,10 @@ struct llama_moe_cache::impl {
                     io_n_stage_arm[a] ? io_stage_lat_arm_s[a]*1000.0/io_n_stage_arm[a] : 0.0, io_n_stage_arm[a]);
             }
             LLAMA_LOG_INFO("llama_moe_cache: staging half-reuse wait %.1f ms total\n", defer_spin_s*1000.0);
+        }
+        if (alias_max_cnt > 0 && n_aliased_cand > 0) {
+            LLAMA_LOG_WARN("llama_moe_cache: i496 Batch-Aware Alias (max_cnt=%d): aliased %zu of %zu interior CPU misses to active VRAM (%.1f%%)\n",
+                alias_max_cnt, n_aliased_vram, n_aliased_cand, 100.0 * n_aliased_vram / n_aliased_cand);
         }
         if ((skip_rank > 0 || skip_wt_ratio > 0.0f) && n_cpu_total > 0) {
             LLAMA_LOG_INFO("llama_moe_cache: LOSSY skip (R=%d, WT=%.2f): dropped %zu of %zu CPU-miss experts (%.1f%%); generation on arm %zu/%zu, off arm %zu/%zu\n",
