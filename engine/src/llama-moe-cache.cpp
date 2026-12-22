@@ -306,13 +306,13 @@ struct moe_cache_lru {
             if (tot == 0) {
                 continue;
             }
-            // i424 + i441: Edge-weighted miss-cost pressure utility — synchronous unprunable edge layers
-            // (il < 6 or il >= n_layers - 6) get 2.5x priority for VRAM slots over async/prunable middle layers.
-            const int32_t n_lay = (int32_t) floor_layer.size();
-            const double edge_w = (n_lay >= 16 && (il < 6 || il >= n_lay - 6)) ? 2.5 : 1.0;
+            // i488 (100% lossless): Anchor layers L0,1,38,39 are now 100% hard-pinned in Tier-2 RAM (i485, ssd_anc=0),
+            // so the old i424 edge_w=2.5 bonus was hoarding 317+ VRAM slots on flat-distribution edge layers while starving
+            // high-skew interior layers (L6..L33) down to 12 slots. Allocate VRAM purely by true marginal hit pressure!
+            const double edge_w = 1.0;
             const double miss_pressure = ((double) miss_cnt[il] + 0.5 * (double) weak_hit_cnt[il]) / (double) tot;
             const double marginal_hit  = (double) weak_hit_cnt[il] / (double) std::max<int32_t>(1, n_res_layer[il]);
-            const double u             = (miss_pressure + 0.02 * marginal_hit) * (double) layer_rate_w[il] * edge_w;
+            const double u             = (miss_pressure + 0.15 * marginal_hit) * (double) layer_rate_w[il] * edge_w;
             util[il] = u;
             util_sum += u;
             active.push_back(il);
