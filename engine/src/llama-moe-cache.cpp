@@ -10496,7 +10496,14 @@ bool llama_moe_cache::sg_active_for(int64_t n_tokens) const {
 }
 
 void llama_moe_cache::set_draft_mode(bool value) {
+    const bool entering = value && !pimpl->draft_mode;
     pimpl->draft_mode = value;
+    if (entering) {
+        // i477: Flush dirty route_bias_sg & slot_map_dev across all layers once on entering Shadow40L draft_mode (<0.1 ms)
+        for (int32_t il = 0; il < (int32_t) pimpl->layers.size(); ++il) {
+            pimpl->sync_route_bias(il);
+        }
+    }
 }
 
 bool llama_moe_cache::is_draft_mode() const {

@@ -2103,6 +2103,8 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     uint32_t small_idx = ubatch.n_tokens <= max_small ? ubatch.n_tokens : 0u;
     if (ubatch.tree_parent != nullptr && ubatch.n_tokens >= 2 && ubatch.n_tokens <= max_small) {
         small_idx = 18u + ubatch.n_tokens; // i444: dedicated tree buckets 20..34 for B = 2..16
+    } else if (draft_mode && ubatch.n_tokens >= 2 && ubatch.n_tokens <= max_small) {
+        small_idx = 34u + ubatch.n_tokens; // i477: dedicated Shadow40L draft_mode buckets 36..50 (zero collision w/ target)
     }
     if (ubatch.n_tokens == 1 && n_outputs == 1 && !cparams.training && !model.no_alloc()) {
         const uint32_t b0 = draft_mode ? 18u : 1u;

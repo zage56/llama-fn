@@ -435,7 +435,7 @@ private:
 
     // Lazy per-bucket schedulers for small decode/verify batches (n_tokens = 1..16) + alt-1 (17) + 2 draft_mode buckets (18, 19)
     // + 15 dedicated tree buckets (20..34 for tree B = 2..16, i444) so linear <-> tree transitions never collide or reset HIP graphs.
-    static constexpr size_t N_SCHED_SMALL = 35;
+    static constexpr size_t N_SCHED_SMALL = 52; // i477: 35..50 dedicated Shadow40L draft_mode buckets (B=1..16)
     std::array<ggml_backend_sched_ptr, N_SCHED_SMALL> sched_small;
     std::array<bool, N_SCHED_SMALL> sched_small_active = {};
     ggml_backend_sched_t sched_cur = nullptr;
