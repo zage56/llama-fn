@@ -2250,21 +2250,15 @@ static void ggml_compute_forward_mul_mat_id_impl(
                         const bool glu_is_clamp = fused_down && (ggml_get_glu_op(glu_node) == GGML_GLU_OP_SWIGLU_CLAMP);
                         const float glu_limit = glu_is_clamp ? ggml_get_op_params_f32(glu_node, 3) : 0.0f;
                         char * down_q8_base = fused_down ? ((char *) params->wdata + down_wdata_off) : NULL;
-                        int64_t nchunk0 = (nr_local >= 4 * (int64_t) nth_node) ? MIN(nr_local / 4, 4 * (int64_t) nth_node) : MAX(1, nr_local / 4);
-                        if (nr_local < 4) { nchunk0 = nr_local; }
-                        int64_t dr0 = (nr_local + nchunk0 - 1) / nchunk0;
-                        if (dr0 > 4) { dr0 = (dr0 + 3) & ~3LL; }
-                        if (fused_down) {
-                            if (dr0 < 32) { dr0 = 32; }
-                            dr0 = (dr0 + 31) & ~31LL;
-                            nchunk0 = (nr_local + dr0 - 1) / dr0;
-                        }
-                        atomic_int * ctr = (atomic_int *)(atomic_current_chunk + k * 2 + my_node);
-                        int current_chunk = atomic_fetch_add_explicit(ctr, 1, memory_order_relaxed);
-                        while (current_chunk < nchunk0) {
-                            const int64_t ir0_start = row_beg + dr0 * current_chunk;
-                            if (ir0_start >= row_end) { break; }
-                            const int64_t ir0_end = MIN(ir0_start + dr0, row_end);
+                        // i471 (W3 NUMA-Pin-Fused, 100% bit-exact): zero-atomic contiguous per-thread row slice on local socket
+                        const int my_local_ith = ith / 2;
+                        const int64_t align_r = fused_down ? 32 : 4;
+                        const int64_t n_blks  = (nr_local + align_r - 1) / align_r;
+                        const int64_t blk_beg = (n_blks * my_local_ith) / nth_node;
+                        const int64_t blk_end = (n_blks * (my_local_ith + 1)) / nth_node;
+                        const int64_t ir0_start = row_beg + blk_beg * align_r;
+                        const int64_t ir0_end   = MIN(row_beg + blk_end * align_r, row_end);
+                        if (ir0_start < ir0_end) {
                             ggml_compute_forward_mul_mat_id_one_chunk(
                                 d0, s0, src1, ir0_start, ir0_end, 0, nr1,
                                 src0_cur0, k_rows, row_size, src1_cont, wdata, strata_cache_ptr
@@ -2332,7 +2326,6 @@ static void ggml_compute_forward_mul_mat_id_impl(
                                     }
                                 }
                             }
-                            current_chunk = atomic_fetch_add_explicit(ctr, 1, memory_order_relaxed);
                         }
                     } else {
                         for (int op = 0; op < n_ops; ++op) {
@@ -2377,9 +2370,6 @@ static void ggml_compute_forward_mul_mat_id_impl(
                 if (n_phases == 1 && ith == 0 && g_ram_hook_wait_slots != NULL) {
                     g_ram_hook_wait_slots(g_ram_hook_ctx, ds0, act_a, NULL, n_act);
                 }
-                for (int k = ith; k < n_act * 2; k += nth) {
-                    *(atomic_int *)(atomic_current_chunk + k) = 0;
-                }
                 ggml_barrier(params->threadpool);
                 const int64_t d_nr0 = ds0->ne[1];
                 const int64_t d_half_nr0 = d_nr0 / 2;
@@ -2389,10 +2379,11 @@ static void ggml_compute_forward_mul_mat_id_impl(
                 const size_t d_row_size = ggml_row_size(vec_dot_type, ds0->ne[0]);
                 const bool d_src1_cont = true;
                 const void * d_wdata = (const char *) params->wdata + down_wdata_off;
-                int64_t d_nchunk0 = (d_nr_local >= 4 * (int64_t) nth_node) ? MIN(d_nr_local / 4, 4 * (int64_t) nth_node) : MAX(1, d_nr_local / 4);
-                if (d_nr_local < 4) { d_nchunk0 = d_nr_local; }
-                int64_t d_dr0 = (d_nr_local + d_nchunk0 - 1) / d_nchunk0;
-                if (d_dr0 > 4) { d_dr0 = (d_dr0 + 3) & ~3LL; }
+                // i471 (W3 NUMA-Pin-Fused): zero-atomic contiguous per-thread slice for down_node
+                const int d_my_ith = ith / 2;
+                const int64_t d_n_blks = (d_nr_local + 3) / 4;
+                const int64_t d_ir0_start = d_row_beg + ((d_n_blks * d_my_ith) / nth_node) * 4;
+                const int64_t d_ir0_end   = MIN(d_row_beg + ((d_n_blks * (d_my_ith + 1)) / nth_node) * 4, d_row_end);
                 for (int phase = 0; phase < n_phases; ++phase) {
                     if (phase == 1 && n_phases == 2) {
                         if (ith == 0 && g_ram_hook_wait_slots != NULL) {
@@ -2400,26 +2391,20 @@ static void ggml_compute_forward_mul_mat_id_impl(
                         }
                         ggml_barrier(params->threadpool);
                     }
-                    for (int k = 0; k < n_act; ++k) {
-                        if (n_phases == 2 && (phase2_flag[k] != 0) != (phase == 1)) { continue; }
-                        const int cur_a = act_a[k];
-                        const int64_t cne1 = act_cnt[k];
-                        const struct mmid_row_mapping * k_rows = &act_rows[act_off[k]];
-                        if (strata_cache_ptr != NULL) {
-                            memset(strata_cache_ptr->valid, 0, sizeof(strata_cache_ptr->valid));
-                        }
-                        const char * d_src0_cur = (const char *) ds0->data + cur_a * ds0->nb[2];
-                        atomic_int * ctr = (atomic_int *)(atomic_current_chunk + k * 2 + my_node);
-                        int current_chunk = atomic_fetch_add_explicit(ctr, 1, memory_order_relaxed);
-                        while (current_chunk < d_nchunk0) {
-                            const int64_t ir0_start = d_row_beg + d_dr0 * current_chunk;
-                            if (ir0_start >= d_row_end) { break; }
-                            const int64_t ir0_end = MIN(ir0_start + d_dr0, d_row_end);
+                    if (d_ir0_start < d_ir0_end) {
+                        for (int k = 0; k < n_act; ++k) {
+                            if (n_phases == 2 && (phase2_flag[k] != 0) != (phase == 1)) { continue; }
+                            const int cur_a = act_a[k];
+                            const int64_t cne1 = act_cnt[k];
+                            const struct mmid_row_mapping * k_rows = &act_rows[act_off[k]];
+                            if (strata_cache_ptr != NULL) {
+                                memset(strata_cache_ptr->valid, 0, sizeof(strata_cache_ptr->valid));
+                            }
+                            const char * d_src0_cur = (const char *) ds0->data + cur_a * ds0->nb[2];
                             ggml_compute_forward_mul_mat_id_one_chunk(
-                                down_node, ds0, glu_node, ir0_start, ir0_end, 0, cne1,
+                                down_node, ds0, glu_node, d_ir0_start, d_ir0_end, 0, cne1,
                                 d_src0_cur, k_rows, d_row_size, d_src1_cont, d_wdata, strata_cache_ptr
                             );
-                            current_chunk = atomic_fetch_add_explicit(ctr, 1, memory_order_relaxed);
                         }
                     }
                 }
