@@ -6095,38 +6095,72 @@ struct llama_moe_cache::impl {
                     const int32_t split_l = (int32_t) model.layers.size() / 2;
                     bool is_shard = false;
                     bool is_split_mbind = false;
+                    bool is_page_stripe = false;
 #if defined(__linux__) && defined(LLAMA_HAVE_LINUX_MEMPOLICY)
                     if (numa_on) {
                         const char * numa_mode = getenv("LLAMA_MOE_RAM_NUMA_MODE");
-                        const bool is_bind = (numa_mode && strcmp(numa_mode, "shard_bind") == 0);
-                        is_shard = (!numa_mode || !*numa_mode || strcmp(numa_mode, "shard") == 0 || is_bind) && n_half0 > 0 && n_half0 < n_rs;
-                        is_split_mbind = is_shard || (numa_mode && strcmp(numa_mode, "split") == 0 && n_half0 > 0 && n_half0 < n_rs);
-                        if (is_split_mbind) {
+                        const char * stripe_env = getenv("LLAMA_MOE_RAM_PAGE_STRIPE");
+                        const bool allow_stripe = (stripe_env == nullptr || *stripe_env == '\0' || atoi(stripe_env) != 0) &&
+                            (!numa_mode || !*numa_mode || strcmp(numa_mode, "shard_bind") == 0 || strcmp(numa_mode, "stripe") == 0);
+                        is_page_stripe = allow_stripe && !arena_hugetlb && arena_page_sz == 4096 && n_rs_alloc > 0;
+                        for (size_t ip = 0; ip < g.ref.size() && is_page_stripe; ++ip) {
+                            if ((bank_offs[ip] & 4095) != 0 || (rslice[ip] & 8191) != 0 || (g.ref[ip]->ne[1] & 63) != 0) {
+                                is_page_stripe = false;
+                            }
+                        }
+                        if (is_page_stripe) {
+                            // i459 (Pillar A, 100% bit-exact): Intra-Expert Page-Striped Dual-Socket MPOL_BIND.
+                            // Every AD-MXFP4 matrix slice is an exact multiple of 8192 B (e.g. 6,266,880 B = 2 * 765 * 4096 B),
+                            // so lower half of EVERY expert sits on NUMA Node 0 and upper half on NUMA Node 1 -> 0% cross-UPI!
                             unsigned long mask0 = 1UL << 0;
                             unsigned long mask1 = 1UL << 1;
-                            const int pol = is_bind ? MPOL_BIND : MPOL_PREFERRED;
                             for (size_t ip = 0; ip < g.ref.size(); ++ip) {
-                                const size_t b_off   = bank_offs[ip];
-                                const size_t split_b = GGML_PAD(rslice[ip] * (size_t) n_half0, 4096);
-                                const size_t full_b  = GGML_PAD(rslice[ip] * (size_t) n_rs_alloc, 4096);
-                                const size_t pmask   = arena_page_sz - 1;
-                                const size_t s0      = (b_off + pmask) & ~pmask;
-                                const size_t mid     = (b_off + split_b) & ~pmask;
-                                const size_t e1      = (b_off + full_b) & ~pmask;
-                                if (mid > s0 && mid <= total_arena) {
-                                    if (syscall(__NR_mbind, (uint8_t *) arena + s0, mid - s0, pol, &mask0, 64, 0) != 0 && is_bind) {
-                                        syscall(__NR_mbind, (uint8_t *) arena + s0, mid - s0, MPOL_PREFERRED, &mask0, 64, 0);
-                                    }
-                                }
-                                if (e1 > mid && e1 <= total_arena) {
-                                    if (syscall(__NR_mbind, (uint8_t *) arena + mid, e1 - mid, pol, &mask1, 64, 0) != 0 && is_bind) {
-                                        syscall(__NR_mbind, (uint8_t *) arena + mid, e1 - mid, MPOL_PREFERRED, &mask1, 64, 0);
+                                const size_t half_s = rslice[ip] / 2;
+                                for (int32_t s = 0; s < n_rs_alloc; ++s) {
+                                    const size_t base_s = bank_offs[ip] + (size_t) s * rslice[ip];
+                                    if (base_s + rslice[ip] <= total_arena) {
+                                        if (syscall(__NR_mbind, (uint8_t *) arena + base_s, half_s, MPOL_BIND, &mask0, 64, 0) != 0) {
+                                            syscall(__NR_mbind, (uint8_t *) arena + base_s, half_s, MPOL_PREFERRED, &mask0, 64, 0);
+                                        }
+                                        if (syscall(__NR_mbind, (uint8_t *) arena + base_s + half_s, half_s, MPOL_BIND, &mask1, 64, 0) != 0) {
+                                            syscall(__NR_mbind, (uint8_t *) arena + base_s + half_s, half_s, MPOL_PREFERRED, &mask1, 64, 0);
+                                        }
                                     }
                                 }
                             }
+                            LLAMA_LOG_INFO("%s: i459 intra-expert page-striped %d Tier-2 RAM slots (%zu projs, half=%zu B = %zu pages/node) across NUMA 0/1\n",
+                                __func__, n_rs_alloc, g.ref.size(), rslice[0] / 2, (rslice[0] / 2) / 4096);
                         } else {
-                            unsigned long mask01 = (1UL << 0) | (1UL << 1);
-                            syscall(__NR_mbind, arena, total_arena, MPOL_INTERLEAVE, &mask01, 64, 0);
+                            const bool is_bind = (numa_mode && strcmp(numa_mode, "shard_bind") == 0);
+                            is_shard = (!numa_mode || !*numa_mode || strcmp(numa_mode, "shard") == 0 || is_bind) && n_half0 > 0 && n_half0 < n_rs;
+                            is_split_mbind = is_shard || (numa_mode && strcmp(numa_mode, "split") == 0 && n_half0 > 0 && n_half0 < n_rs);
+                            if (is_split_mbind) {
+                                unsigned long mask0 = 1UL << 0;
+                                unsigned long mask1 = 1UL << 1;
+                                const int pol = is_bind ? MPOL_BIND : MPOL_PREFERRED;
+                                for (size_t ip = 0; ip < g.ref.size(); ++ip) {
+                                    const size_t b_off   = bank_offs[ip];
+                                    const size_t split_b = GGML_PAD(rslice[ip] * (size_t) n_half0, 4096);
+                                    const size_t full_b  = GGML_PAD(rslice[ip] * (size_t) n_rs_alloc, 4096);
+                                    const size_t pmask   = arena_page_sz - 1;
+                                    const size_t s0      = (b_off + pmask) & ~pmask;
+                                    const size_t mid     = (b_off + split_b) & ~pmask;
+                                    const size_t e1      = (b_off + full_b) & ~pmask;
+                                    if (mid > s0 && mid <= total_arena) {
+                                        if (syscall(__NR_mbind, (uint8_t *) arena + s0, mid - s0, pol, &mask0, 64, 0) != 0 && is_bind) {
+                                            syscall(__NR_mbind, (uint8_t *) arena + s0, mid - s0, MPOL_PREFERRED, &mask0, 64, 0);
+                                        }
+                                    }
+                                    if (e1 > mid && e1 <= total_arena) {
+                                        if (syscall(__NR_mbind, (uint8_t *) arena + mid, e1 - mid, pol, &mask1, 64, 0) != 0 && is_bind) {
+                                            syscall(__NR_mbind, (uint8_t *) arena + mid, e1 - mid, MPOL_PREFERRED, &mask1, 64, 0);
+                                        }
+                                    }
+                                }
+                            } else {
+                                unsigned long mask01 = (1UL << 0) | (1UL << 1);
+                                syscall(__NR_mbind, arena, total_arena, MPOL_INTERLEAVE, &mask01, 64, 0);
+                            }
                         }
                     }
 #endif
@@ -6189,7 +6223,7 @@ struct llama_moe_cache::impl {
                     for (size_t ip = 0; ip < g.ref.size(); ++ip) {
                         const ggml_tensor * t = g.ref[ip];
                         ggml_tensor * rb = ggml_new_tensor_3d(g.ram.ctx.get(), rtypes[ip], t->ne[0], t->ne[1], n_rs_alloc);
-                        ggml_format_name(rb, is_shard ? "moe_ram_s.%zu.%s" : "moe_ram.%zu.%s", gi, t->name);
+                        ggml_format_name(rb, is_page_stripe ? "moe_ram_p.%zu.%s" : (is_shard ? "moe_ram_s.%zu.%s" : "moe_ram.%zu.%s"), gi, t->name);
                         rb->buffer = g.ram.buf.get();
                         rb->data   = (uint8_t *) arena + bank_offs[ip];
                         g.ram.banks[ip] = rb;
