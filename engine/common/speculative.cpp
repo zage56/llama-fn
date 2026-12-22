@@ -1959,7 +1959,8 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
             tok += (tokens - tok) / 16.0;
             ms  += (pms - ms) / 16.0;
             const double d = 0.94;
-            const double x = (double) rows;
+            // i470 (100% lossless Affine-Power OLS): fit step_ms = a + b * rows^0.65 (coupon-collector MoE scaling)
+            const double x = std::pow((double) std::max(1, rows), 0.65);
             s0  = d * s0  + 1.0;
             sx  = d * sx  + x;
             sy  = d * sy  + pms;
@@ -1981,7 +1982,7 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
         bool   pava_enabled   = false;
         bool   lut_locked     = false;
         size_t warm_steps     = 0;
-        double dspark_pass_ms = 3.2;
+        double dspark_pass_ms = 10.5; // i470: calibrated to measured R9700+Xeon DSpark pass latency (was 3.2 ms)
         std::array<double, kMaxRows + 1> raw_ms{};
         std::array<double, kMaxRows + 1> row_obs{};
         std::array<double, kMaxRows + 1> floor_cum{};
@@ -2139,13 +2140,15 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
         }
 
         double dc() const {
-            // prior: 4 pseudo-passes at 2 rows (66.2 ms), 4 at 7 rows (100.2 ms), scaled by prior_w
+            // i470: Affine-Power OLS prior: 4 pseudo-passes at 2 rows (66.2 ms), 4 at 7 rows (100.2 ms) in x = rows^0.65
             const double w   = prior_w;
+            const double x2  = std::pow(2.0, 0.65);
+            const double x7  = std::pow(7.0, 0.65);
             const double S   = s0  + w * 8.0;
-            const double X   = sx  + w * (4.0 * 2.0 + 4.0 * 7.0);
+            const double X   = sx  + w * (4.0 * x2 + 4.0 * x7);
             const double Y   = sy  + w * (4.0 * 66.2 + 4.0 * 100.2);
-            const double XX  = sxx + w * (4.0 * 4.0 + 4.0 * 49.0);
-            const double XY  = sxy + w * (4.0 * 2.0 * 66.2 + 4.0 * 7.0 * 100.2);
+            const double XX  = sxx + w * (4.0 * x2 * x2 + 4.0 * x7 * x7);
+            const double XY  = sxy + w * (4.0 * x2 * 66.2 + 4.0 * x7 * 100.2);
             const double den = S * XX - X * X;
             static const double min_dc_env = [] {
                 double v_min = 1.0;
@@ -2158,17 +2161,18 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
                 }
                 return v_min;
             }();
-            const double b   = den > 1e-9 ? (S * XY - X * Y) / den : 6.8;
-            return std::clamp(b, min_dc_env, 40.0);
+            // Slope b in ms / (rows^0.65); convert to equivalent marginal ms at rows=2..3 for callers of dc()
+            const double b_pow = den > 1e-9 ? (S * XY - X * Y) / den : 17.2;
+            const double b_lin = b_pow * (std::pow(3.0, 0.65) - std::pow(2.0, 0.65));
+            return std::clamp(b_lin, min_dc_env, 40.0);
         }
 
-        // i321: Coupon-collector sublinear marginal cost for Pass-2/3 rows (pos >= 5)
+        // i321 + i470: Exact Affine-Power OLS marginal cost b * ((pos+2)^0.65 - (pos+1)^0.65)
         double dc_at(int pos) const {
             const double base = dc();
-            if (pos < 5) {
-                return base;
-            }
-            return base * std::pow((double) (pos + 2) / 7.0, dc_exp_val());
+            const double ref_step = std::pow(3.0, 0.65) - std::pow(2.0, 0.65);
+            const double m_step   = std::pow((double) (pos + 2), 0.65) - std::pow((double) (pos + 1), 0.65);
+            return std::max(1.0, base * (m_step / ref_step));
         }
     };
 
@@ -3102,7 +3106,7 @@ public:
             const int32_t dspark_only_k = (int32_t) result.size();
             bool sam_skipped_pass2 = false;
             if (common_speculative_dspark_suffix_extend_enabled() && ext_sams != nullptr &&
-                dspark_only_k == single_block_max && !gate_truncated[seq_id]) {
+                dspark_only_k >= 2 && !gate_truncated[seq_id]) {
                 dsv41_sam * sam_ptr = (seq_id >= 0 && (size_t) seq_id < ext_sams->size()) ? &(*ext_sams)[seq_id] : nullptr;
                 // i328.1/i369/i456: Pre-Pass-2 SAM Rollout with per-seq SAM + persistent cross-turn session_sam (100% lossless)
                 bool sam_ext_ok = (sam_ptr != nullptr && common_speculative_dspark_suffix_extend(dp, ext_vocab_tgt, ext_cap, sam_ptr, 5, 2));
