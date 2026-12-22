@@ -6979,6 +6979,7 @@ private:
                     const int32_t n_vocab = llama_vocab_n_tokens(vocab);
                     SlotRegimeState sim = slot.regime;
                     int32_t t_star = -1;
+                    bool    b3_hard_defect = false;
                     for (size_t t = 0; t < accepted.size(); ++t) {
                         const llama_token v_acc = accepted[t];
                         const int32_t u_idx = spec_i_batch[t] - off;
@@ -6991,6 +6992,7 @@ private:
                                 ((fa & VF_ARTIFACT_END) != 0);
                             if (xml_defect_acc || bad_close_acc) {
                                 t_star = (int32_t) t;
+                                b3_hard_defect = true;
                                 break;
                             }
                             if (step_skips[u_idx] > 0 && !sim.in_think) {
@@ -7033,9 +7035,9 @@ private:
                             }
                         }
                         slot.n_b3_cuts++;
-                        // i458: Force 1-step exact Top-6 (ROUTE_BIAS=0) recovery for the cut token so
-                        // ROUTE_BIAS cannot re-emit the exact same malformed XML/JS/stray-</think> token on t==0!
-                        if (slot.ctx_tgt && slot.loop_recovery_rem == 0) {
+                        // i458.1: Force 1-step exact Top-6 (ROUTE_BIAS=0) recovery ONLY on hard structural XML/stray-</think>
+                        // defects (never on routine crit_flip/prose_flip, which would drop speed into 2 t/s NVMe mode).
+                        if (b3_hard_defect && slot.ctx_tgt && slot.loop_recovery_rem == 0) {
                             slot.loop_recovery_rem = 1;
                             llama_set_exact_recovery(slot.ctx_tgt, true);
                         }
