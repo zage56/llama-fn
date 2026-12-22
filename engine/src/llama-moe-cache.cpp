@@ -37,6 +37,7 @@
 #if defined(__linux__)
 #include <dirent.h>
 #include <dlfcn.h>
+#include <fcntl.h>
 #include <sched.h>
 #include <unistd.h>
 #include <sys/mman.h>
