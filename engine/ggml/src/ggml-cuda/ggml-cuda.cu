@@ -892,9 +892,8 @@ ggml_backend_cuda_context::ggml_backend_cuda_context(int device) :
 ggml_cuda_graph * ggml_backend_cuda_context::cuda_graph(const void * first_node_ptr, int64_t time_now) {
     last_graph_use_time = time_now;
 
-    // i334/i360/i451.1: True LRU eviction at MAX_CACHED_GRAPHS = 1600 (DeepSeek-V4.1 has 82 GPU splits/step;
-    // with i451 Split-MMVQ enabling HIP graphs for all B = 1..16, 16 * 82 = 1312 graphs fit with zero LRU thrash).
-    static constexpr size_t MAX_CACHED_GRAPHS = 1600;
+    // i334/i360/i451.1/i467: True LRU eviction at MAX_CACHED_GRAPHS = 4096 (N_SCHED_SMALL=35 * 82 splits = 2870 graphs)
+    static constexpr size_t MAX_CACHED_GRAPHS = 4096;
     auto it = cuda_graphs.find(first_node_ptr);
     if (it == cuda_graphs.end()) {
         if (cuda_graphs.size() >= MAX_CACHED_GRAPHS) {
@@ -3287,7 +3286,8 @@ static const void * ggml_cuda_graph_get_key(ggml_cgraph * cgraph) {
     // (e.g. ngram-cache n_tokens=1..8) keeps separate captured CUDA graphs instead of thrashing warmup_complete.
     const ggml_tensor * n0 = cgraph->nodes[0];
     const ggml_tensor * nl = cgraph->nodes[cgraph->n_nodes - 1];
-    if (n0 != nullptr && n0->ne[1] <= 16 && n0->ne[2] <= 16) {
+    // i467: Hash whenever either first or last node has small-batch dim <= 16 (prevents nt=1..15 key collisions)
+    if (n0 != nullptr && (n0->ne[1] <= 16 || n0->ne[2] <= 16 || (nl != nullptr && (nl->ne[1] <= 16 || nl->ne[2] <= 16)))) {
         uint64_t h = (uint64_t)(uintptr_t) n0;
         h ^= ((uint64_t) n0->ne[0] << 52) ^ ((uint64_t) n0->ne[1] << 44) ^ ((uint64_t) n0->ne[2] << 36);
         h ^= ((uint64_t) cgraph->n_nodes * 0x9e3779b97f4a7c15ULL);
@@ -3882,10 +3882,11 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
             } else {
                 // Post-warmup: normal CUDA graph operation
                 if (properties_changed) {
-                    // Properties changed - reset warmup, execute directly until stable again
-                    graph->warmup_complete = false;
+                    // i467 (100% lossless): Already warmed up — re-capture/update immediately instead of dropping to 2 ungraphed eager passes
+                    use_cuda_graph = true;
+                    cuda_graph_update_required = true;
                     if (ggml_cuda_graph_debug_enabled()) {
-                        GGML_LOG_DEBUG("%s: CUDA graph warmup reset\n", __func__);
+                        GGML_LOG_DEBUG("%s: CUDA graph immediate re-capture on properties_changed\n", __func__);
                     }
                 } else {
                     use_cuda_graph = true;
