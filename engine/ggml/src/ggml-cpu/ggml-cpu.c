@@ -1605,14 +1605,13 @@ static void ggml_compute_forward_mul_mat_id_one_chunk(
     const int64_t blck_1 = 16;
 
 #if defined(__x86_64__) && defined(__AVX2__) && defined(__FMA__)
-    // i261/i279/i494: Pure-AVX2 single-pass MXFP4 weight/activation reuse (handles cne1 == 1 and 2..16 in 1 DDR4 pass).
+    // i261/i279: 2-row + multi-token AVX2 MXFP4 weight/activation reuse (handles cne1 == 1 and 2..8).
     if (type == GGML_TYPE_MXFP4) {
-        const int64_t mxfp4_tile = ((ne00 & 255) == 0 && ne00 <= 8192) ? 16 : 8;
-        for (int64_t iir1 = ir1_start; iir1 < ir1_end; iir1 += mxfp4_tile) {
-            const int n_y = (int) MIN(mxfp4_tile, ir1_end - iir1);
-            const void * vys[16];
-            float * dst_cols[16];
-            int64_t i12s[16];
+        for (int64_t iir1 = ir1_start; iir1 < ir1_end; iir1 += 8) {
+            const int n_y = (int) MIN(8, ir1_end - iir1);
+            const void * vys[8];
+            float * dst_cols[8];
+            int64_t i12s[8];
             for (int k = 0; k < n_y; ++k) {
                 struct mmid_row_mapping rm = expert_rows[iir1 + k];
                 const int64_t i1  = rm.i1;
@@ -1626,7 +1625,7 @@ static void ggml_compute_forward_mul_mat_id_one_chunk(
                 dst_cols[k] = (float *) ((char *) dst->data + (i1*nb1 + i12*nb2));
             }
             if ((ne00 & 255) == 0 && ne00 <= 8192) {
-                const uint8_t * acts[16];
+                const uint8_t * acts[8];
                 if (strata_cache != NULL && ((ne11 == 1 && ne12 <= 16) || (ne11 != 1 && ir1_end <= 16))) {
                     for (int k = 0; k < n_y; ++k) {
                         const int64_t slot_idx = (ne11 == 1) ? i12s[k] : (iir1 + k);
@@ -1639,7 +1638,7 @@ static void ggml_compute_forward_mul_mat_id_one_chunk(
                     }
                     ggml_vec_dot_mxfp4_q8_0_strata_rows((int) ne00, dst_cols, ir0_start, ir0_end, src0_cur, nb01, acts, n_y);
                 } else {
-                    _Alignas(32) uint8_t act_buf[16][8192 + 2048];
+                    _Alignas(32) uint8_t act_buf[8][8192 + 2048];
                     for (int k = 0; k < n_y; ++k) {
                         ggml_vec_dot_mxfp4_q8_0_strata_pack((int) ne00, vys[k], act_buf[k]);
                         acts[k] = act_buf[k];

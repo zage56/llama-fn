@@ -1563,76 +1563,20 @@ GGML_MXFP4_STRATA_DEFINE_ROWS(3)
 GGML_MXFP4_STRATA_DEFINE_ROWS(4)
 GGML_MXFP4_STRATA_DEFINE_ROWS(5)
 GGML_MXFP4_STRATA_DEFINE_ROWS(6)
-
-// i494 (100% lossless Pure-AVX2 Single-Pass N=7..16, 0 ZMM):
-// Processes 1 weight row at a time across all N=7..16 tokens in a single DDR4 pass,
-// eliminating 2x-3x DDR4 weight re-reads on heavy multi-token experts (24.7% of unique experts on B=13..16).
-#define GGML_MXFP4_STRATA_DEFINE_ROWS_1R(N)                                                                             \
-static void ggml_mxfp4_strata_rows_##N(int n, float * const * GGML_RESTRICT dst_cols, int64_t r0, int64_t r1,           \
-        const char * GGML_RESTRICT w, size_t rb, const uint8_t * const * GGML_RESTRICT acts) {                          \
-    const __m256i lut  = _mm256_setr_epi8(12, 13, 14, 15, 16, 18, 20, 24, 12, 11, 10, 9, 8, 6, 4, 0,                    \
-                                          12, 13, 14, 15, 16, 18, 20, 24, 12, 11, 10, 9, 8, 6, 4, 0);                   \
-    const __m256i m4   = _mm256_set1_epi8(0x0f);                                                                        \
-    const __m256i mone = _mm256_set1_epi16(1);                                                                          \
-    const int ng = n / 256;                                                                                             \
-    const int8_t  * xq[N];                                                                                              \
-    const float   * xd[N];                                                                                              \
-    const int32_t * xc[N];                                                                                              \
-    for (int i = 0; i < N; ++i) {                                                                                       \
-        xq[i] = (const int8_t  *) acts[i];                                                                              \
-        xd[i] = (const float   *) (acts[i] + n);                                                                        \
-        xc[i] = (const int32_t *) (acts[i] + n + (n / 8));                                                              \
-    }                                                                                                                   \
-    for (int64_t r = r0; r < r1; ++r) {                                                                                 \
-        const uint8_t * p  = (const uint8_t *) (w + (size_t) r * rb);                                                   \
-        const char    * pa = (const char    *) (p + rb);                                                                \
-        __m256 acc[N];                                                                                                  \
-        for (int i = 0; i < N; ++i) { acc[i] = _mm256_setzero_ps(); }                                                   \
-        for (int G = 0; G < ng; ++G, p += 8 * 17, pa += 8 * 17) {                                                       \
-            _mm_prefetch(pa,      _MM_HINT_T0);                                                                         \
-            _mm_prefetch(pa + 64, _MM_HINT_T0);                                                                         \
-            if ((G & 7) == 7) { _mm_prefetch(pa + 128, _MM_HINT_T0); }                                                  \
-            GGML_MXFP4_STRATA_STEP(N, p, acc);                                                                          \
-        }                                                                                                               \
-        for (int i = 0; i < N; ++i) { dst_cols[i][r] = hsum_float_8(acc[i]); }                                          \
-    }                                                                                                                   \
-}
-
-GGML_MXFP4_STRATA_DEFINE_ROWS_1R(7)
-GGML_MXFP4_STRATA_DEFINE_ROWS_1R(8)
-GGML_MXFP4_STRATA_DEFINE_ROWS_1R(9)
-GGML_MXFP4_STRATA_DEFINE_ROWS_1R(10)
-GGML_MXFP4_STRATA_DEFINE_ROWS_1R(11)
-GGML_MXFP4_STRATA_DEFINE_ROWS_1R(12)
-GGML_MXFP4_STRATA_DEFINE_ROWS_1R(13)
-GGML_MXFP4_STRATA_DEFINE_ROWS_1R(14)
-GGML_MXFP4_STRATA_DEFINE_ROWS_1R(15)
-GGML_MXFP4_STRATA_DEFINE_ROWS_1R(16)
-#undef GGML_MXFP4_STRATA_DEFINE_ROWS_1R
 #undef GGML_MXFP4_STRATA_DEFINE_ROWS
 #undef GGML_MXFP4_STRATA_STEP
 
 void ggml_vec_dot_mxfp4_q8_0_strata_rows(int n, float * const * GGML_RESTRICT dst_cols, int64_t r0, int64_t r1,
         const char * GGML_RESTRICT w, size_t rb, const uint8_t * const * GGML_RESTRICT acts, int n_y) {
-    for (int i0 = 0; i0 < n_y; i0 += 16) {
-        const int c = n_y - i0 < 16 ? n_y - i0 : 16;
+    for (int i0 = 0; i0 < n_y; i0 += 6) {
+        const int c = n_y - i0 < 6 ? n_y - i0 : 6;
         switch (c) {
-            case 1:  ggml_mxfp4_strata_rows_1 (n, dst_cols + i0, r0, r1, w, rb, acts + i0); break;
-            case 2:  ggml_mxfp4_strata_rows_2 (n, dst_cols + i0, r0, r1, w, rb, acts + i0); break;
-            case 3:  ggml_mxfp4_strata_rows_3 (n, dst_cols + i0, r0, r1, w, rb, acts + i0); break;
-            case 4:  ggml_mxfp4_strata_rows_4 (n, dst_cols + i0, r0, r1, w, rb, acts + i0); break;
-            case 5:  ggml_mxfp4_strata_rows_5 (n, dst_cols + i0, r0, r1, w, rb, acts + i0); break;
-            case 6:  ggml_mxfp4_strata_rows_6 (n, dst_cols + i0, r0, r1, w, rb, acts + i0); break;
-            case 7:  ggml_mxfp4_strata_rows_7 (n, dst_cols + i0, r0, r1, w, rb, acts + i0); break;
-            case 8:  ggml_mxfp4_strata_rows_8 (n, dst_cols + i0, r0, r1, w, rb, acts + i0); break;
-            case 9:  ggml_mxfp4_strata_rows_9 (n, dst_cols + i0, r0, r1, w, rb, acts + i0); break;
-            case 10: ggml_mxfp4_strata_rows_10(n, dst_cols + i0, r0, r1, w, rb, acts + i0); break;
-            case 11: ggml_mxfp4_strata_rows_11(n, dst_cols + i0, r0, r1, w, rb, acts + i0); break;
-            case 12: ggml_mxfp4_strata_rows_12(n, dst_cols + i0, r0, r1, w, rb, acts + i0); break;
-            case 13: ggml_mxfp4_strata_rows_13(n, dst_cols + i0, r0, r1, w, rb, acts + i0); break;
-            case 14: ggml_mxfp4_strata_rows_14(n, dst_cols + i0, r0, r1, w, rb, acts + i0); break;
-            case 15: ggml_mxfp4_strata_rows_15(n, dst_cols + i0, r0, r1, w, rb, acts + i0); break;
-            default: ggml_mxfp4_strata_rows_16(n, dst_cols + i0, r0, r1, w, rb, acts + i0); break;
+            case 1: ggml_mxfp4_strata_rows_1(n, dst_cols + i0, r0, r1, w, rb, acts + i0); break;
+            case 2: ggml_mxfp4_strata_rows_2(n, dst_cols + i0, r0, r1, w, rb, acts + i0); break;
+            case 3: ggml_mxfp4_strata_rows_3(n, dst_cols + i0, r0, r1, w, rb, acts + i0); break;
+            case 4: ggml_mxfp4_strata_rows_4(n, dst_cols + i0, r0, r1, w, rb, acts + i0); break;
+            case 5: ggml_mxfp4_strata_rows_5(n, dst_cols + i0, r0, r1, w, rb, acts + i0); break;
+            default: ggml_mxfp4_strata_rows_6(n, dst_cols + i0, r0, r1, w, rb, acts + i0); break;
         }
     }
 }
