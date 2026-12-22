@@ -3761,6 +3761,12 @@ struct llama_moe_cache::impl {
     std::vector<uint8_t> skip_mark;  // [n_expert] 1 if the expert is dropped in the current layer
     size_t n_skipped_arm[2] = {0, 0}, n_cpu_arm[2] = {0, 0}; // dropped / CPU-miss experts in one-token ubatches, by arm
     size_t n_skipped_total = 0, n_cpu_total = 0;
+    // i498 (Pillar B — AdaMoE Cumulative-Mass Top-K Tail Pruning): On interior layers (L2..L37), non-critical t>=1 tokens
+    // keep all VRAM hits + rank < adamoe_min_r (default 3) + highest-weight misses until cumulative mass >= adamoe_tau;
+    // drops only ultra-low-weight tail misses (2.5% of slots -> -19.1% unique CPU experts, kld=0.0035) and renormalizes on GPU.
+    const float   adamoe_tau   = [] { const char * v = getenv("LLAMA_MOE_ADAMOE_TAU");   return v && *v ? std::clamp((float) atof(v), 0.0f, 0.99f) : 0.0f; }();
+    const int32_t adamoe_min_r = [] { const char * v = getenv("LLAMA_MOE_ADAMOE_MIN_R"); return v && *v ? std::clamp(atoi(v), 1, 5) : 3; }();
+    size_t adamoe_skipped_cpu = 0, adamoe_cand_cpu = 0;
     // i18: LLAMA_MOE_CACHE_PF_COLD=N - skip the CPU-miss prefetch of experts the CPU split touched in the last N tokens
     // (their pages are likely still resident); on by itself with N > 0, or on the A/B arm with LLAMA_MOE_CACHE_AB_WHAT bit 4
     const int pf_cold_n = [] { const char * v = getenv("LLAMA_MOE_CACHE_PF_COLD"); return v ? std::max(0, atoi(v)) : 0; }();
@@ -5755,7 +5761,7 @@ struct llama_moe_cache::impl {
             for (int32_t il : g.layers) {
                 if (is_supergraph_layer(il) || route_bias_alpha > 0.0f || base_layer_rb_alpha(il) > 0.0f) { n_rb++; }
             }
-            const bool need_renorm_g = skip_wt_ratio > 0.0f || ssd_async_tail || tat_ram_tau > 0.0f || adap_k_enable || phase_routing_enable || dyn_sg_enable || batch_cpu_cap > 0;
+            const bool need_renorm_g = skip_wt_ratio > 0.0f || ssd_async_tail || tat_ram_tau > 0.0f || adamoe_tau > 0.0f || adap_k_enable || phase_routing_enable || dyn_sg_enable || batch_cpu_cap > 0;
             const size_t extra_dev = n_rb + std::max(n_edge_g, n_shadow_g) + n_slot_map_dev + sg_log_t + (need_renorm_g ? g.layers.size() : 0);
             // i418.2: +1 per group for the fused 4D g.gud_bank tensor (i405.1) allocated alongside the 3 bank views in devices[g.id].ctx
             n_tensors[g.id] += (g.ref.size() + n_scales)*(1 + g.layers.size()) + g.n_scalar + extra_dev + 1;
@@ -5932,7 +5938,7 @@ struct llama_moe_cache::impl {
                     l.slot_map_dev = ggml_new_tensor_2d(meta_ctx, GGML_TYPE_I32, 1, g.ref[0]->ne[2]);
                     ggml_format_name(l.slot_map_dev, "moe_cache.slot_map_dev-%d", il);
                 }
-                if (skip_wt_ratio > 0.0f || ssd_async_tail || tat_ram_tau > 0.0f || adap_k_enable || phase_routing_enable || dyn_sg_enable || batch_cpu_cap > 0) {
+                if (skip_wt_ratio > 0.0f || ssd_async_tail || tat_ram_tau > 0.0f || adamoe_tau > 0.0f || adap_k_enable || phase_routing_enable || dyn_sg_enable || batch_cpu_cap > 0) {
                     l.renorm_dev = ggml_new_tensor_3d(meta_ctx, GGML_TYPE_F32, 1, std::max<int32_t>(1, (int32_t) model.hparams.n_expert_used((uint32_t) il)), 32);
                     ggml_format_name(l.renorm_dev, "moe_cache.renorm-%d", il);
                     l.renorm_host.assign((size_t) 32 * (size_t) l.renorm_dev->ne[1], 1.0f);
@@ -9039,6 +9045,7 @@ struct llama_moe_cache::impl {
             return (v && *v) ? std::clamp((float) atof(v), 0.0f, 0.65f) : 0.0f;
         }();
         const bool do_tat_ram  = !exact_recovery_mode && !do_dyn_sg && (tat_ram_tau > 0.0f || tat_draft_tau > 0.0f) && has_weights && has_cpu && !cpu.empty() && n_tok <= 32 && !is_draft_model && !is_anchor;
+        const bool do_adamoe   = !exact_recovery_mode && !do_dyn_sg && adamoe_tau > 0.0f && has_weights && has_cpu && !cpu.empty() && n_tok >= 2 && n_tok <= 32 && !is_draft_model && !is_anchor;
         const bool is_mid_adap = (il >= 6 && il <= 33);
         const bool do_adap_k   = !exact_recovery_mode && !do_dyn_sg && adap_k_enable && is_mid_adap && has_weights && has_cpu && !cpu.empty() && n_tok <= 16 && !is_draft_model && !is_anchor;
         // i345 + i355 + i371 + i373.5: Anchor-protected draft-only expert budgeting on target (n_tok=2..16),
@@ -9049,7 +9056,7 @@ struct llama_moe_cache::impl {
         const bool do_batch_cap = !exact_recovery_mode && !do_dyn_sg && eff_batch_cpu_cap > 0 && has_weights && has_cpu &&
                                   (int32_t) cpu.size() > eff_batch_cpu_cap && n_tok >= 2 && n_tok <= 16 &&
                                   (is_draft_model || !is_anchor || anchor_draft_ok);
-        if ((skip_on || do_wt_skip || do_ssd_tail || do_tat_ram || do_adap_k || do_dyn_sg || do_batch_cap) && has_cpu && !cpu.empty()) {
+        if ((skip_on || do_wt_skip || do_ssd_tail || do_tat_ram || do_adamoe || do_adap_k || do_dyn_sg || do_batch_cap) && has_cpu && !cpu.empty()) {
             if (min_rank.size() < (size_t) n_expert_model) {
                 min_rank.assign(n_expert_model, 127);
                 skip_mark.assign(n_expert_model, 0);
@@ -9256,6 +9263,50 @@ struct llama_moe_cache::impl {
                     }
                 }
             }
+            std::vector<uint8_t> adamoe_keep;
+            if (do_adamoe) {
+                adamoe_keep.assign(n_expert_model, 0);
+                for (int64_t t = 0; t < n_tok; ++t) {
+                    const uint8_t risk = (token_risk_n > 0 && t < token_risk_n) ? token_risk_mask[t] : (t == 0 ? 2u : 1u);
+                    if (t == 0 || risk >= 2u) {
+                        for (int32_t k = 0; k < n_used; ++k) {
+                            const int32_t e = ids[t * n_used + k];
+                            if (e >= 0 && e < n_expert_model) { adamoe_keep[e] = 1; }
+                        }
+                        continue;
+                    }
+                    float w_tot = 0.0f, w_kept = 0.0f;
+                    uint16_t tok_kept = 0;
+                    for (int32_t k = 0; k < n_used && k < 16; ++k) {
+                        const int32_t e = ids[t * n_used + k];
+                        if (e < 0 || e >= n_expert_model) { continue; }
+                        const float w = weights_buf[t * n_used + k];
+                        w_tot += w;
+                        if (slots[e] < g.n_slots || k < adamoe_min_r) {
+                            tok_kept |= (uint16_t) (1u << k);
+                            w_kept += w;
+                            adamoe_keep[e] = 1;
+                        }
+                    }
+                    if (w_kept < adamoe_tau * w_tot) {
+                        int32_t ord[16], n_rem = 0;
+                        for (int32_t k = 0; k < n_used && k < 16; ++k) {
+                            if (!(tok_kept & (1u << k))) { ord[n_rem++] = k; }
+                        }
+                        std::sort(ord, ord + n_rem, [&](int32_t a, int32_t b) {
+                            return weights_buf[t * n_used + a] > weights_buf[t * n_used + b];
+                        });
+                        for (int32_t ci = 0; ci < n_rem && w_kept < adamoe_tau * w_tot; ++ci) {
+                            const int32_t k = ord[ci];
+                            const int32_t e = ids[t * n_used + k];
+                            if (e >= 0 && e < n_expert_model) {
+                                adamoe_keep[e] = 1;
+                                w_kept += weights_buf[t * n_used + k];
+                            }
+                        }
+                    }
+                }
+            }
             for (const auto & f : cpu) {
                 const bool by_rank = skip_on && min_rank[f.expert] >= skip_rank;
                 const bool by_wt   = do_wt_skip && min_rank[f.expert] > 0 && max_rel_w[f.expert] < skip_wt_ratio;
@@ -9288,15 +9339,20 @@ struct llama_moe_cache::impl {
                                         (is_draft_only_e
                                             ? (max_rel_w[f.expert] < std::max(tat_ram_tau, tat_draft_tau))
                                             : (tat_draft_tau <= 0.0f && max_rel_w[f.expert] < tat_ram_tau));
+                const bool by_adamoe = do_adamoe && !adamoe_keep[f.expert];
+                if (do_adamoe) { adamoe_cand_cpu++; }
                 const bool by_adap_k = !protected_e && do_adap_k && !adap_k_keep_cpu[f.expert];
                 const bool by_dyn_sg = !protected_e && do_dyn_sg && min_rank[f.expert] > 0;
-                if (by_rank || by_wt || by_ssd_tail || by_tat_ram || by_adap_k || by_dyn_sg) {
+                if (by_rank || by_wt || by_ssd_tail || by_tat_ram || by_adamoe || by_adap_k || by_dyn_sg) {
                     skip_mark[f.expert] = 1;
                     n_skip_layer++;
                     if (by_dyn_sg) {
                         dyn_sg_skipped_misses++;
                     } else if (by_adap_k) {
                         adap_k_skipped_cpu_exps++;
+                    } else if (by_adamoe) {
+                        adamoe_skipped_cpu++;
+                        if (is_ssd_miss) { ram_admit_enqueue(l.ig, il, f.expert); }
                     } else if (by_ssd_tail) {
                         ssd_tail_async_skipped++;
                         ram_admit_enqueue(l.ig, il, f.expert);
@@ -10472,6 +10528,10 @@ struct llama_moe_cache::impl {
                     io_n_stage_arm[a] ? io_stage_lat_arm_s[a]*1000.0/io_n_stage_arm[a] : 0.0, io_n_stage_arm[a]);
             }
             LLAMA_LOG_INFO("llama_moe_cache: staging half-reuse wait %.1f ms total\n", defer_spin_s*1000.0);
+        }
+        if (adamoe_tau > 0.0f && adamoe_cand_cpu > 0) {
+            LLAMA_LOG_WARN("llama_moe_cache: i498 AdaMoE (tau=%.2f, min_r=%d): skipped %zu of %zu interior CPU misses (%.1f%%)\n",
+                adamoe_tau, adamoe_min_r, adamoe_skipped_cpu, adamoe_cand_cpu, 100.0 * adamoe_skipped_cpu / adamoe_cand_cpu);
         }
         if ((skip_rank > 0 || skip_wt_ratio > 0.0f) && n_cpu_total > 0) {
             LLAMA_LOG_INFO("llama_moe_cache: LOSSY skip (R=%d, WT=%.2f): dropped %zu of %zu CPU-miss experts (%.1f%%); generation on arm %zu/%zu, off arm %zu/%zu\n",
