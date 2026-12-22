@@ -254,7 +254,7 @@ struct common_speculative_impl {
     virtual void set_burst_active(llama_seq_id /*seq_id*/, bool /*active*/) {}
 
     // i328: Pre-Pass-2 SAM rollout hook (skips Pass-2 GPU call when SAM already holds exact suffix)
-    virtual void set_sam_ext(std::vector<dsv41_sam> * /*sams*/, const llama_vocab * /*vocab_tgt*/, int32_t /*extend_cap*/, uint64_t * /*sam_extends_out*/) {}
+    virtual void set_sam_ext(std::vector<dsv41_sam> * /*sams*/, dsv41_sam * /*session_sam*/, const llama_vocab * /*vocab_tgt*/, int32_t /*extend_cap*/, uint64_t * /*sam_extends_out*/) {}
 
     // (optional) serialize/restore per-seq internal state (e.g. eagle3's deferred boundary).
     virtual bool get_state(llama_seq_id /*seq_id*/, std::vector<uint8_t> & /*data*/) const { return false; }
@@ -2178,6 +2178,7 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
     std::vector<int32_t>                             last_k_dspark;
     std::vector<bool>                                burst_active;
     std::vector<dsv41_sam> *                         ext_sams        = nullptr;
+    dsv41_sam *                                      ext_session_sam = nullptr;
     const llama_vocab *                              ext_vocab_tgt   = nullptr;
     int32_t                                          ext_cap         = 15;
     uint64_t *                                       ext_sam_extends = nullptr;
@@ -2489,8 +2490,9 @@ public:
         }
     }
 
-    void set_sam_ext(std::vector<dsv41_sam> * sams, const llama_vocab * vocab_tgt, int32_t extend_cap, uint64_t * sam_extends_out) override {
+    void set_sam_ext(std::vector<dsv41_sam> * sams, dsv41_sam * session_sam, const llama_vocab * vocab_tgt, int32_t extend_cap, uint64_t * sam_extends_out) override {
         ext_sams        = sams;
+        ext_session_sam = session_sam;
         ext_vocab_tgt   = vocab_tgt;
         ext_cap         = extend_cap;
         ext_sam_extends = sam_extends_out;
@@ -3101,8 +3103,12 @@ public:
             if (common_speculative_dspark_suffix_extend_enabled() && ext_sams != nullptr &&
                 dspark_only_k == single_block_max && !gate_truncated[seq_id]) {
                 dsv41_sam * sam_ptr = (seq_id >= 0 && (size_t) seq_id < ext_sams->size()) ? &(*ext_sams)[seq_id] : nullptr;
-                // i328.1/i369: Pre-Pass-2 SAM Rollout with min_match>=5, min_ext>=2 (high precision without 4-tok collisions)
-                if (sam_ptr != nullptr && common_speculative_dspark_suffix_extend(dp, ext_vocab_tgt, ext_cap, sam_ptr, 5, 2)) {
+                // i328.1/i369/i456: Pre-Pass-2 SAM Rollout with per-seq SAM + persistent cross-turn session_sam (100% lossless)
+                bool sam_ext_ok = (sam_ptr != nullptr && common_speculative_dspark_suffix_extend(dp, ext_vocab_tgt, ext_cap, sam_ptr, 5, 2));
+                if (!sam_ext_ok && ext_session_sam != nullptr) {
+                    sam_ext_ok = common_speculative_dspark_suffix_extend(dp, ext_vocab_tgt, ext_cap, ext_session_sam, 5, 2);
+                }
+                if (sam_ext_ok) {
                     if (ext_sam_extends) { (*ext_sam_extends)++; }
                     sam_skipped_pass2 = true;
                     pre_p2_sam_skips++;
@@ -6175,7 +6181,7 @@ common_speculative * common_speculative_init(common_params_speculative & params,
 
     for (auto & impl : result->impls) {
         if (impl->type == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK) {
-            impl->set_sam_ext(sam_active ? &result->sams : nullptr, vocab_tgt, dspark_extend_cap, &result->sam_extends);
+            impl->set_sam_ext(sam_active ? &result->sams : nullptr, sam_active ? &result->session_sam : nullptr, vocab_tgt, dspark_extend_cap, &result->sam_extends);
         }
     }
 

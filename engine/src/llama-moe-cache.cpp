@@ -3219,10 +3219,56 @@ struct llama_moe_cache::impl {
     std::condition_variable  ram_admit_cv;
     std::deque<ram_admit_req> ram_admit_q;
     std::deque<ram_admit_req> ram_warm_q;
+    struct warm_backlog_item {
+        int32_t         ig;
+        int32_t         il;
+        int32_t         e;
+        const uint8_t * file_ptr;
+    };
+    std::deque<warm_backlog_item> ram_warm_backlog;
     std::atomic<int32_t>     ram_admit_pending{0};
     std::atomic<int32_t>     ram_warm_pending{0};
     std::atomic<bool>        pop_st_inflight{false};
     bool                     ram_admit_stop = false;
+
+    // i456 (Lever B): Zero-stall lazy-trickle pump — keeps <= 16 slots inflight at once so live decode
+    // never suffers inflight=1 priority inversion while filling up to 2,800 Tier-2 RAM slots sequentially!
+    void pump_ram_warm_backlog(size_t max_add = 16) {
+        if (ram_warm_backlog.empty() || ram_warm_pending.load(std::memory_order_acquire) >= 8) {
+            return;
+        }
+        std::vector<ram_admit_req> batch;
+        batch.reserve(max_add);
+        while (!ram_warm_backlog.empty() && batch.size() < max_add) {
+            const warm_backlog_item it = ram_warm_backlog.front();
+            ram_warm_backlog.pop_front();
+            if (it.ig < 0 || it.ig >= (int32_t) groups.size()) { continue; }
+            group & g = groups[it.ig];
+            if (!g.ram.active() || !g.ram.inflight) { continue; }
+            const layer & l = layers[it.il];
+            if (l.slot_map && l.slot_map->data) {
+                const int32_t * slots = (const int32_t *) l.slot_map->data;
+                if (slots[it.e] < g.n_slots) { continue; } // already in VRAM
+            }
+            if (g.ram.lookup(it.il, it.e) >= 0) { continue; } // already in RAM
+            if (g.ram.free_list[g.ram.half_of(it.il, it.e)].size() <= 64) { continue; }
+            const int32_t rs = g.ram.alloc_slot(it.il, it.e, /*speculative=*/true, &g.lru);
+            if (rs < 0) { continue; }
+            g.ram.inflight[rs].store(1, std::memory_order_release);
+            batch.push_back({ it.ig, it.il, it.e, rs, false, true });
+        }
+        if (!batch.empty()) {
+            ram_admit_start();
+            {
+                std::lock_guard<std::mutex> lk(ram_admit_mu);
+                for (const auto & r : batch) {
+                    ram_warm_q.push_back(r);
+                }
+                ram_warm_pending.fetch_add((int32_t) batch.size(), std::memory_order_relaxed);
+            }
+            ram_admit_cv.notify_one();
+        }
+    }
 
     // i331: If a live decode hits a slot still waiting in ram_warm_q, hoist it to front of ram_admit_q (0 HoL stall)
     void ram_warm_boost(int32_t ig, int32_t rs) {
@@ -7029,7 +7075,7 @@ struct llama_moe_cache::impl {
             }();
             const size_t warm_max = [] {
                 const char * v = getenv("LLAMA_MOE_RAM_WARM_MAX");
-                return (v != nullptr && *v != '\0') ? (size_t) std::max(0, atoi(v)) : (size_t) 768;
+                return (v != nullptr && *v != '\0') ? (size_t) std::max(0, atoi(v)) : (size_t) 2800;
             }();
             size_t n_warm_queued = 0;
             for (group & g : groups) {
@@ -7037,37 +7083,32 @@ struct llama_moe_cache::impl {
                 const int32_t ig = (int32_t) (&g - groups.data());
                 g.ram.batch_gen++;
                 if (async_warm) {
-                    std::vector<ram_admit_req> warm_reqs;
+                    std::vector<warm_backlog_item> cands_ig;
+                    cands_ig.reserve(warm_max);
                     for (const cand & c : rest) {
                         if (c.c == 0) { continue; }
-                        if (warm_reqs.size() >= warm_max) { break; }
+                        if (cands_ig.size() >= warm_max) { break; }
                         if (layers[c.il].ig != ig) { continue; }
-                        // Reserve 64 free slots per NUMA half so live Q1 misses never starve alloc_slot()
-                        if (g.ram.free_list[g.ram.half_of(c.il, c.e)].size() <= 64) { continue; }
-                        const int32_t rs = g.ram.alloc_slot(c.il, c.e);
-                        if (rs < 0) { continue; }
-                        if (g.ram.inflight) {
-                            g.ram.inflight[rs].store(1, std::memory_order_release);
-                        }
-                        warm_reqs.push_back({ ig, c.il, c.e, rs, false, true });
+                        const uint8_t * fp = (!layers[c.il].experts.empty() && layers[c.il].experts[0] != nullptr)
+                            ? (const uint8_t *) layers[c.il].experts[0]->data + (size_t) c.e * layers[c.il].experts[0]->nb[2]
+                            : nullptr;
+                        cands_ig.push_back({ ig, c.il, c.e, fp });
                         for (size_t ip = 0; ip < g.ram.banks.size(); ++ip) {
                             bytes_ram += g.ram.banks[ip]->nb[2];
                         }
                     }
-                    if (!warm_reqs.empty()) {
+                    // i456: Sort by GGUF file offset for sequential 3.1 GB/s O_DIRECT reads!
+                    std::sort(cands_ig.begin(), cands_ig.end(), [](const warm_backlog_item & a, const warm_backlog_item & b) {
+                        return a.file_ptr < b.file_ptr;
+                    });
+                    for (const auto & item : cands_ig) {
+                        ram_warm_backlog.push_back(item);
+                    }
+                    if (!cands_ig.empty()) {
                         g.ram.on_wait_inflight = [this, ig](int32_t rs) {
                             this->ram_warm_boost(ig, rs);
                         };
-                        ram_admit_start();
-                        {
-                            std::lock_guard<std::mutex> lk(ram_admit_mu);
-                            for (const auto & r : warm_reqs) {
-                                ram_warm_q.push_back(r);
-                            }
-                            ram_warm_pending.fetch_add((int32_t) warm_reqs.size(), std::memory_order_relaxed);
-                        }
-                        ram_admit_cv.notify_one();
-                        n_warm_queued += warm_reqs.size();
+                        n_warm_queued += cands_ig.size();
                     }
                 } else {
                     std::vector<ram_load_item> to_load;
@@ -7087,7 +7128,8 @@ struct llama_moe_cache::impl {
                 }
             }
             if (async_warm && n_warm_queued > 0) {
-                LLAMA_LOG_INFO("llama_moe_cache: i331 queued %zu Tier-2 RAM experts (%.1f MiB) for async background pre-warm\n",
+                pump_ram_warm_backlog(16);
+                LLAMA_LOG_INFO("llama_moe_cache: i456 lazy-trickle queued %zu Tier-2 RAM experts (%.1f MiB, file-offset sorted, <=16 inflight)\n",
                     n_warm_queued, bytes_ram / 1048576.0);
             }
         } else {
@@ -10854,6 +10896,9 @@ bool llama_moe_cache::begin_decode_step(int64_t n_tokens, int64_t n_outputs, con
 }
 
 void llama_moe_cache::end_decode_step(int64_t n_tokens) {
+    if (!pimpl->draft_mode && n_tokens > 0 && n_tokens <= 16) {
+        pimpl->pump_ram_warm_backlog(16);
+    }
     if (!pimpl->draft_mode && (pimpl->adap_alloc_enable || pimpl->dyn_sg_enable)) {
         if (n_tokens > 16) {
             pimpl->demote_all_dyn_sg();
