@@ -5,6 +5,7 @@
 #include "llama-moe-cache.h"
 
 #include <algorithm>
+#include <deque>
 #include <atomic>
 #include <cerrno>
 #include <cinttypes>
@@ -1614,11 +1615,14 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
     ggml_tensor * engram_dep = ggml_view_1d(ctx0, inp, 1, 0);
     std::vector<ggml_tensor *> engram_all_rows;
 
-    // i370.1 + i432.5 (mHC-exact 1-Layer Async CPU-GPU Expert Deferral):
-    // Track both cpu_moe(il-1) [n_embd, n_tok] and its exact ffn_mix.post(il-1) [hc, n_tok]
-    // so deferred cpu_moe is projected into all 4 mHC streams with exact post-mix weights.
-    ggml_tensor * prev_cpu_sum  = nullptr;
-    ggml_tensor * prev_cpu_post = nullptr;
+    // i370.1 + i432.5 + i492 (mHC-exact Multi-Layer Async CPU-GPU Expert Deferral FIFO Ring):
+    // Track cpu_moe(il) [n_embd, n_tok] and its exact ffn_mix.post(il) [hc, n_tok] in a depth-D FIFO
+    // (LLAMA_MOE_DEFER_DEPTH=1..3, default 1) so GPU overlaps cpu_moe across D layers via ggml_sched's 4-slot ring.
+    static const int32_t defer_depth = [] {
+        const char * v = getenv("LLAMA_MOE_DEFER_DEPTH");
+        return (v != nullptr && *v != '\0') ? std::clamp(atoi(v), 1, 3) : 1;
+    }();
+    std::deque<std::pair<ggml_tensor *, ggml_tensor *>> deferred_cpu_q;
 
     for (int il = 0; il < n_layer; ++il) {
         const auto & layer = model.layers[il];
@@ -1819,22 +1823,30 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
         cb(cur, "ffn_out", il);
 
         inpL = build_hc_post(cur, residual, ffn_mix.post, ffn_mix.comb, il);
-        if (prev_cpu_sum != nullptr && prev_cpu_post != nullptr) {
-            // i432.5: Project deferred cpu_moe(il-1) into the 4-stream mHC residual using ffn_mix.post(il-1)
+        auto flush_one_deferred = [&]() {
+            ggml_tensor * d_sum  = deferred_cpu_q.front().first;
+            ggml_tensor * d_post = deferred_cpu_q.front().second;
+            deferred_cpu_q.pop_front();
             ggml_tensor * def_rep = ggml_repeat_4d(ctx0,
-                ggml_reshape_3d(ctx0, prev_cpu_sum, n_embd, 1, n_tokens), n_embd, hc, n_tokens, 1);
+                ggml_reshape_3d(ctx0, d_sum, n_embd, 1, n_tokens), n_embd, hc, n_tokens, 1);
             ggml_tensor * def_4s = ggml_mul(ctx0, def_rep,
-                ggml_reshape_3d(ctx0, prev_cpu_post, 1, hc, n_tokens));
+                ggml_reshape_3d(ctx0, d_post, 1, hc, n_tokens));
             inpL = ggml_add(ctx0, inpL, def_4s);
-            prev_cpu_sum  = nullptr;
-            prev_cpu_post = nullptr;
+        };
+        if ((int32_t) deferred_cpu_q.size() >= defer_depth) {
+            flush_one_deferred();
         }
         if (moe_cache != nullptr) {
             ggml_tensor * def_sum = nullptr;
             ggml_tensor * def_w   = nullptr;
             if (moe_cache->take_deferred_cpu_info(def_sum, def_w)) {
-                prev_cpu_sum  = def_sum;
-                prev_cpu_post = ffn_mix.post;
+                deferred_cpu_q.push_back({ def_sum, ffn_mix.post });
+            }
+        }
+        // Flush any remaining deferred CPU residuals before anchor layers L37..L39
+        if (il >= n_layer - 4) {
+            while (!deferred_cpu_q.empty()) {
+                flush_one_deferred();
             }
         }
         inpL = build_cvec(inpL, il);
