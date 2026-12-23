@@ -208,9 +208,9 @@ fi
 # Lossless DSpark + SAM-Decoding + AdapMoE + Live E[tok]/ms Draft Gate
 # i421.1 + i454: Set DSpark cpu_share=1.0 (eliminates 16.82 ms/ubatch PCIe upload thrash) and shrink DSpark
 # VRAM cache 1200 -> 256 MiB, reclaiming +944 MiB (+52 hot target experts) directly into the target VRAM cache.
-export LLAMA_DSPARK_MOE_CACHE_MIB="${LLAMA_DSPARK_MOE_CACHE_MIB:-256}"
-export LLAMA_DSPARK_MOE_CACHE_CPU_SHARE="${LLAMA_DSPARK_MOE_CACHE_CPU_SHARE:-1.0}"
-export LLAMA_DSPARK_ROUTE_BIAS="${LLAMA_DSPARK_ROUTE_BIAS:-0}"
+export LLAMA_DSPARK_MOE_CACHE_MIB="${LLAMA_DSPARK_MOE_CACHE_MIB:-1024}"
+export LLAMA_DSPARK_MOE_CACHE_CPU_SHARE="${LLAMA_DSPARK_MOE_CACHE_CPU_SHARE:-0.5}"
+export LLAMA_DSPARK_ROUTE_BIAS="${LLAMA_DSPARK_ROUTE_BIAS:-0.06}"
 export LLAMA_SPEC_CONF_SKIP_TIER3="${LLAMA_SPEC_CONF_SKIP_TIER3:-1}"
 export LLAMA_SPEC_CONF_MIN_L="${LLAMA_SPEC_CONF_MIN_L:-6}"
 export LLAMA_SPEC_NGRAM_CACHE_NDRAFT="${LLAMA_SPEC_NGRAM_CACHE_NDRAFT:-15}"
@@ -299,7 +299,7 @@ else
     export LLAMA_MOE_SSD_MASS_TAU="${LLAMA_MOE_SSD_MASS_TAU:-1.01}"
     export LLAMA_MOE_SSD_ANCHOR_LAYERS="${LLAMA_MOE_SSD_ANCHOR_LAYERS:-0,1,-2,-1}"
     export LLAMA_MOE_ADAP_K_ENABLE="${LLAMA_MOE_ADAP_K_ENABLE:-0}"
-    export LLAMA_DEER_ENABLE="${LLAMA_DEER_ENABLE:-1}"
+    export LLAMA_DEER_ENABLE="${LLAMA_DEER_ENABLE:-0}"
     # Model-gated inside server-context.cpp (only active on deepseek41 architecture; opt-in, 0 by default)
     export LLAMA_SINK_REJECT="${LLAMA_SINK_REJECT:-0}"
     export LLAMA_LOOP_RECOVERY="${LLAMA_LOOP_RECOVERY:-1}"
