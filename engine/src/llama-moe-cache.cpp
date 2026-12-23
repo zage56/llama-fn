@@ -8795,6 +8795,73 @@ struct llama_moe_cache::impl {
 
     int32_t prune_prefill_ssd_experts(ggml_backend_t backend, const ggml_tensor * w, const ggml_tensor * ids,
                                       std::vector<int32_t> & ids_data, std::vector<bool> & used, bool rewrite_gpu_ids = true) {
+        // i539 (100% lossless Pillar A Prefill Topic-Adaptive Cache Seeding):
+        // Record prompt routing hotness during prefill (ids->ne[1] >= 17), boost VRAM CRF for RAM-resident topic experts,
+        // and asynchronously pre-admit top-hot prompt SSD experts into Tier-2 RAM so decode step 1 starts warm on new topics.
+        static const int32_t prefill_seed_budget = [] {
+            const char * v = getenv("LLAMA_MOE_PREFILL_SEED_MAX");
+            return (v && *v) ? std::clamp(atoi(v), 0, 16) : 4;
+        }();
+        if (prefill_seed_budget > 0 && !is_draft_model && ids != nullptr && ids->ne[1] >= 17 && w != nullptr) {
+            const auto it_s = bindings.find(w);
+            if (it_s != bindings.end() && it_s->second.ip == 0) {
+                const int32_t il_s = it_s->second.il;
+                if (il_s >= 0 && il_s < (int32_t) layers.size() && layers[il_s].ig >= 0) {
+                    const int32_t ig_s = layers[il_s].ig;
+                    group & g_s = groups[ig_s];
+                    const int32_t n_exp = (int32_t) used.size();
+                    const int32_t * slots_s = (il_s < (int32_t) g_s.lru.slot_map.size()) ? g_s.lru.slot_map[il_s] : nullptr;
+                    std::vector<int32_t> hw(n_exp, 0);
+                    const size_t ss0 = ids->nb[0] / sizeof(int32_t);
+                    const size_t ss1 = ids->nb[1] / sizeof(int32_t);
+                    for (int64_t i1 = 0; i1 < ids->ne[1]; ++i1) {
+                        for (int64_t i0 = 0; i0 < ids->ne[0]; ++i0) {
+                            const int32_t id = ids_data[i1 * ss1 + i0 * ss0];
+                            if (id >= 0 && id < n_exp) {
+                                hw[id] += (i0 == 0 ? 3 : (i0 == 1 ? 2 : 1));
+                            }
+                        }
+                    }
+                    std::vector<std::pair<int32_t, int32_t>> hot;
+                    hot.reserve(32);
+                    for (int32_t e = 0; e < n_exp; ++e) {
+                        if (hw[e] >= 3) {
+                            hot.emplace_back(hw[e], e);
+                        }
+                    }
+                    std::sort(hot.begin(), hot.end(), [](const auto & a, const auto & b) {
+                        return a.first != b.first ? a.first > b.first : a.second < b.second;
+                    });
+                    int32_t seeded_ram = 0;
+                    int32_t boosted_crf = 0;
+                    for (const auto & kv : hot) {
+                        const int32_t e = kv.second;
+                        const bool in_vram = (slots_s != nullptr && slots_s[e] < g_s.n_slots);
+                        if (in_vram) { continue; }
+                        if (boosted_crf < prefill_seed_budget * 2) {
+                            const int32_t key = g_s.lru.make_key(il_s, e);
+                            if (key >= 0 && key < (int32_t) g_s.lru.crf.size()) {
+                                g_s.lru.crf[key] = std::max(g_s.lru.crf[key], 2.5f) + 0.5f;
+                                g_s.lru.last_use[key] = g_s.lru.clock[il_s];
+                            }
+                            boosted_crf++;
+                        }
+                        if (g_s.ram.active() && seeded_ram < prefill_seed_budget) {
+                            const int32_t rslot = g_s.ram.lookup(il_s, e);
+                            if (rslot >= 0) {
+                                g_s.ram.touch(rslot);
+                            } else {
+                                ram_admit_enqueue(ig_s, il_s, e, /*is_tail=*/true);
+                                seeded_ram++;
+                            }
+                        }
+                        if (boosted_crf >= prefill_seed_budget * 2 && seeded_ram >= prefill_seed_budget) {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
         if (prefill_ssd_keep <= 0.0f || prefill_ssd_keep >= 1.0f || is_draft_model || exact_recovery_mode) {
             return -1;
         }
