@@ -4285,6 +4285,35 @@ struct llama_moe_cache::impl {
         if (ram_resident_dyn && !evict_env_set) { return false; }
         return evict_enabled && !(!is_supergraph_layer(il) && has_sg_edges());
     }
+    // i537 (100% lossless KFD MMU-notifier freeze fix): use POSIX_FADV_DONTNEED instead of madvise(MADV_DONTNEED)
+    // so clean file page cache is reclaimed WITHOUT firing MMU notifiers that trigger amdgpu KFD 18-38s queue evictions.
+    const bool evict_fadvise_only = [] {
+        const char * v = getenv("LLAMA_MOE_EVICT_FADVISE_ONLY");
+#ifdef __linux__
+        return !v || !*v || atoi(v) != 0;
+#else
+        return v && *v && atoi(v) != 0;
+#endif
+    }();
+    void evict_ranges(const llama_memory_ranges & mr) const {
+#ifdef __linux__
+        if (evict_fadvise_only && reader != nullptr && reader->ok && !reader->files.empty()) {
+            for (const auto & range : mr) {
+                if (!range.addr || range.size == 0) { continue; }
+                const uintptr_t p = (uintptr_t) range.addr;
+                for (const auto & rf : reader->files) {
+                    const uintptr_t b = (uintptr_t) rf.addr;
+                    if (rf.fd >= 0 && p >= b && p + range.size <= b + rf.size) {
+                        (void) posix_fadvise(rf.fd, (off_t) (p - b), (off_t) range.size, POSIX_FADV_DONTNEED);
+                        break;
+                    }
+                }
+            }
+            return;
+        }
+#endif
+        llama_evict(mr);
+    }
     static bool is_gpu_requant_pair(ggml_type dst_t, ggml_type src_t) {
         return (dst_t == GGML_TYPE_Q3_K || dst_t == GGML_TYPE_Q2_K || dst_t == GGML_TYPE_Q2_0) &&
                (src_t == GGML_TYPE_Q4_K || src_t == GGML_TYPE_Q5_K || src_t == GGML_TYPE_Q6_K ||
@@ -4907,7 +4936,7 @@ struct llama_moe_cache::impl {
             const auto t0 = std::chrono::steady_clock::now();
             size_t cold_read = 0;
             if (job.evict) {
-                llama_evict(job.mr);
+                evict_ranges(job.mr);
             } else if (job.cached) {
                 static thread_local std::vector<uint8_t> res;
                 llama_ranges_resident(job.mr, res);
@@ -7657,7 +7686,7 @@ struct llama_moe_cache::impl {
                 }
                 n_up += fills.size();
                 if (!use_dio && should_evict_layer(il)) {
-                    llama_evict(mr);
+                    evict_ranges(mr);
                 }
             }
             if (reader != nullptr && reader->ok) {
@@ -9249,7 +9278,7 @@ struct llama_moe_cache::impl {
                 if (to_worker) {
                     worker_push(true, std::move(mr_ev));
                 } else {
-                    llama_evict(mr_ev);
+                    evict_ranges(mr_ev);
                 }
             }
         }
@@ -10791,7 +10820,7 @@ struct llama_moe_cache::impl {
             if (to_worker) {
                 worker_push(true, std::move(mr));
             } else {
-                llama_evict(mr);
+                evict_ranges(mr);
             }
         }
         lap(tm.evict);
