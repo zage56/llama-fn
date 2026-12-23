@@ -5486,18 +5486,39 @@ static bool ggml_backend_cuda_try_read_router_mailbox(
     if (wt_data != nullptr && cuda_ctx->router_mailbox_last_wt_ptr[s] != wt_data) {
         return false;
     }
-    const int64_t max_spin_us = std::max<int64_t>(50000, ggml_cuda_spin_us());
+    const int64_t max_spin_us = ggml_cuda_spin_us();
     const int64_t t0 = ggml_time_us();
+    int64_t t_sync0 = t0;
+    bool did_sync = false;
+    int stream_err = 0;
     while (__atomic_load_n(&mb->seq, __ATOMIC_ACQUIRE) < want_seq) {
         if (ggml_time_us() - t0 >= max_spin_us) {
+            t_sync0 = ggml_time_us();
+            did_sync = true;
+#if defined(GGML_USE_HIP)
+            const hipError_t q = hipStreamQuery(cuda_ctx->stream());
+            stream_err = (int) q;
+            if (q != hipSuccess) {
+                CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
+            }
+#else
             CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
+#endif
             break;
         }
 #if defined(__x86_64__) || defined(_M_X64)
         __builtin_ia32_pause();
 #endif
     }
-    if (__atomic_load_n(&mb->seq, __ATOMIC_ACQUIRE) < want_seq) {
+    const uint64_t got_seq = __atomic_load_n(&mb->seq, __ATOMIC_ACQUIRE);
+    const int64_t t_end = ggml_time_us();
+    if (t_end - t0 > 500000) {
+        GGML_LOG_WARN("router_mailbox STALL: spin=%.1fms sync=%.1fms (did_sync=%d q=%d) mb_seq=%" PRIu64 " want_seq=%" PRIu64 " n_elem=%zu\n",
+                      (did_sync ? (t_sync0 - t0) : (t_end - t0)) / 1000.0,
+                      did_sync ? (t_end - t_sync0) / 1000.0 : 0.0,
+                      did_sync ? 1 : 0, stream_err, got_seq, want_seq, n_elem);
+    }
+    if (got_seq < want_seq) {
         return false;
     }
     if (mb->ids_dev_addr != (uint64_t) (uintptr_t) sel_data ||

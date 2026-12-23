@@ -180,6 +180,8 @@ fi
 # AMD ROCm MES multi-queue stall workaround (ROCm/TheRock#9297, rocm-systems#18400) — gated to AMD GPUs (0x1002)
 if grep -q "0x1002" /sys/class/drm/card*/device/vendor 2>/dev/null; then
     export GPU_MAX_HW_QUEUES="${GPU_MAX_HW_QUEUES:-2}"
+    # Avoid hipDeviceScheduleSpin starving amdgpu KFD restore_userptr/svm workers & MES queues on gfx1201
+    export GGML_CUDA_SPIN="${GGML_CUDA_SPIN:-0}"
 fi
 export LLAMA_MOE_RAM_QUANT="${LLAMA_MOE_RAM_QUANT:-native}"
 export LLAMA_MOE_RAM_NUMA="${LLAMA_MOE_RAM_NUMA:-$HAS_MULTI_NUMA}"
