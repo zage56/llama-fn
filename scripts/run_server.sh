@@ -3,6 +3,7 @@
 #
 # Usage:
 #   MODEL_PATH=/path/to/model.gguf DSPARK_PATH=/path/to/dspark.gguf ./scripts/run_server.sh --preset lossless
+#   MODEL_PATH=/path/to/model.gguf DSPARK_PATH=/path/to/dspark.gguf ./scripts/run_server.sh --preset safe-fast
 #   MODEL_PATH=/path/to/model.gguf DSPARK_PATH=/path/to/dspark.gguf ./scripts/run_server.sh --preset fast
 #
 # Optional environment variables:
@@ -43,8 +44,8 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
-if [[ "$PRESET" != "lossless" && "$PRESET" != "fast" ]]; then
-    echo "Error: --preset must be 'lossless' or 'fast' (got '$PRESET')" >&2
+if [[ "$PRESET" != "lossless" && "$PRESET" != "safe-fast" && "$PRESET" != "fast" ]]; then
+    echo "Error: --preset must be 'lossless', 'safe-fast', or 'fast' (got '$PRESET')" >&2
     exit 1
 fi
 
@@ -72,9 +73,9 @@ UBATCH_SIZE="${UBATCH_SIZE:-2048}"
 VRAM_RESERVE_MIB="${VRAM_RESERVE_MIB:-2500}"
 RAM_RESERVE_MIB="${RAM_RESERVE_MIB:-16384}"
 export LLAMA_VRAM_DYNAMIC="${LLAMA_VRAM_DYNAMIC:-1}"
-# i546 (D-P1-07 Almond CPU/NVMe Wake): keep Xeon cores on performance governor & NVMe APST awake
-if [[ "${LLAMA_ALMOND_WAKE:-0}" == "1" && -x /home/helium/llama-fn/scripts/almond_wake.sh ]]; then
-    /home/helium/llama-fn/scripts/almond_wake.sh enable >/dev/null 2>&1 || true
+# i546 (D-P1-07 Almond CPU/NVMe Wake): keep CPU cores on performance governor & NVMe APST awake
+if [[ "${LLAMA_ALMOND_WAKE:-0}" == "1" && -x "$SCRIPT_DIR/almond_wake.sh" ]]; then
+    "$SCRIPT_DIR/almond_wake.sh" enable >/dev/null 2>&1 || true
 fi
 if (( VRAM_RESERVE_MIB < 2400 )); then
     echo "Error: VRAM_RESERVE_MIB ($VRAM_RESERVE_MIB) violates hard 2400 MiB safety floor" >&2
@@ -135,7 +136,7 @@ if [[ -z "${MOE_CACHE_MIB:-}" ]]; then
     if [[ -n "${MOE_OVERHEAD_MIB:-}" ]]; then
         OVERHEAD_MIB="$MOE_OVERHEAD_MIB"
     elif [[ "${LLAMA_VRAM_DYNAMIC}" == "1" ]]; then
-        # i407 + i445.1 + i454: Tuned to measured VRAM (desktop+Antigravity=399 MiB, runtime HIP graph growth=+825 MiB,
+        # i407 + i445.1 + i454: Tuned to measured VRAM (desktop compositor=399 MiB, runtime HIP graph growth=+825 MiB,
         # amdgpu cmd-submission margin=1000 MiB -> ~2450-2550 MiB post-boot free, ~1500+ MiB warm free).
         OVERHEAD_MIB=8800
         if (( CTX <= 32768 )); then OVERHEAD_MIB=8200; fi
@@ -209,11 +210,15 @@ if [[ "${LLAMA_MOE_PROFILE_PERSIST:-1}" != "0" ]]; then
     fi
 fi
 
-# Lossless DSpark + SAM-Decoding + AdapMoE + Live E[tok]/ms Draft Gate
-# i421.1 + i454: Set DSpark cpu_share=1.0 (eliminates 16.82 ms/ubatch PCIe upload thrash) and shrink DSpark
-# VRAM cache 1200 -> 256 MiB, reclaiming +944 MiB (+52 hot target experts) directly into the target VRAM cache.
-export LLAMA_DSPARK_MOE_CACHE_MIB="${LLAMA_DSPARK_MOE_CACHE_MIB:-1024}"
+# Lossless DSpark + SAM-Decoding + AdapMoE + Wave D1-D3 / P1 / C1 Exact Foundation
+export LLAMA_DSPARK_MOE_CACHE_MIB="${LLAMA_DSPARK_MOE_CACHE_MIB:-1536}"
 export LLAMA_DSPARK_MOE_CACHE_CPU_SHARE="${LLAMA_DSPARK_MOE_CACHE_CPU_SHARE:-0.5}"
+export LLAMA_DSPARK_EXACT_FILL_MAX="${LLAMA_DSPARK_EXACT_FILL_MAX:-2}"
+export LLAMA_DSPARK_EXACT_VICT_RATIO="${LLAMA_DSPARK_EXACT_VICT_RATIO:-1.10}"
+export LLAMA_DSPARK_EXACT_MIN_CRF="${LLAMA_DSPARK_EXACT_MIN_CRF:-0.50}"
+export LLAMA_DSPARK_NUMA_STRIPE="${LLAMA_DSPARK_NUMA_STRIPE:-1}"
+export LLAMA_DSPARK_RAM_RING="${LLAMA_DSPARK_RAM_RING:-1}"
+export LLAMA_DSPARK_POLL="${LLAMA_DSPARK_POLL:-1}"
 export LLAMA_DSPARK_ROUTE_BIAS="${LLAMA_DSPARK_ROUTE_BIAS:-0.06}"
 export LLAMA_SPEC_CONF_SKIP_TIER3="${LLAMA_SPEC_CONF_SKIP_TIER3:-1}"
 export LLAMA_SPEC_CONF_MIN_L="${LLAMA_SPEC_CONF_MIN_L:-6}"
@@ -221,22 +226,48 @@ export LLAMA_SPEC_NGRAM_CACHE_NDRAFT="${LLAMA_SPEC_NGRAM_CACHE_NDRAFT:-15}"
 export LLAMA_DSPARK_SUFFIX_EXTEND="${LLAMA_DSPARK_SUFFIX_EXTEND:-1}"
 export LLAMA_SPEC_SAM="${LLAMA_SPEC_SAM:-1}"
 export LLAMA_SPEC_SAM_SKIP_L="${LLAMA_SPEC_SAM_SKIP_L:-6}"
-export LLAMA_SPEC_SAM_NDRAFT="${LLAMA_SPEC_SAM_NDRAFT:-15}"
+export LLAMA_SPEC_SAM_NDRAFT="${LLAMA_SPEC_SAM_NDRAFT:-$([[ "$PRESET" == "lossless" ]] && echo 3 || echo 15)}"
+export LLAMA_SPEC_DRAFT_N_MAX="${LLAMA_SPEC_DRAFT_N_MAX:-$([[ "$PRESET" == "lossless" ]] && echo 3 || echo 15)}"
 export LLAMA_DSPARK_2PASS="${LLAMA_DSPARK_2PASS:-1}"
 export LLAMA_DSPARK_2PASS_THRESH="${LLAMA_DSPARK_2PASS_THRESH:-0.42}"
 export LLAMA_DSPARK_GATE="${LLAMA_DSPARK_GATE:-1}"
-# i421: Unblock GateCost on warm Tier-2/Tideway (lower MIN_DC/MIN_THR, enable fast split)
 export LLAMA_DSPARK_GATE_MIN_DC="${LLAMA_DSPARK_GATE_MIN_DC:-3.0}"
 export LLAMA_DSPARK_GATE_MIN_THR="${LLAMA_DSPARK_GATE_MIN_THR:-0.16}"
 export LLAMA_DSPARK_GATE_NO_FAST_SPLIT="${LLAMA_DSPARK_GATE_NO_FAST_SPLIT:-0}"
 export LLAMA_STEP_PROFILE="${LLAMA_STEP_PROFILE:-1}"
-# i485: Leak-free exclusive Tier-2 RAM (d2h_ring drain prevents victim leaks + post-DMA release works with PIN_FULL=1)
 export LLAMA_MOE_TIDEWAY="${LLAMA_MOE_TIDEWAY:-1}"
 export LLAMA_MOE_TIDEWAY_D2H="${LLAMA_MOE_TIDEWAY_D2H:-1}"
+export LLAMA_MOE_ADAP_RAM="${LLAMA_MOE_ADAP_RAM:-1}"
+export LLAMA_MOE_AM_EVICT="${LLAMA_MOE_AM_EVICT:-1}"
+export LLAMA_MOE_COLD_RAM_B_CAP="${LLAMA_MOE_COLD_RAM_B_CAP:-4}"
+export LLAMA_MOE_ENGRAM_NO_DRAIN="${LLAMA_MOE_ENGRAM_NO_DRAIN:-1}"
+export LLAMA_MOE_ZERO_DOORBELL="${LLAMA_MOE_ZERO_DOORBELL:-1}"
+export LLAMA_BACKEND_SAMPLING="${LLAMA_BACKEND_SAMPLING:-1}"
+export LLAMA_GPU_B3_TOP2="${LLAMA_GPU_B3_TOP2:-1}"
+export LLAMA_TOKEN_RECYCLE="${LLAMA_TOKEN_RECYCLE:-1}"
+export LLAMA_SAGUARO_TREE="${LLAMA_SAGUARO_TREE:-1}"
+export LLAMA_DSPARK_SPECFIT_SNELL="${LLAMA_DSPARK_SPECFIT_SNELL:-1}"
+export LLAMA_DSPARK_RENEWAL_STOP="${LLAMA_DSPARK_RENEWAL_STOP:-1}"
+export LLAMA_DSPARK_UNIVER_OT="${LLAMA_DSPARK_UNIVER_OT:-1}"
+export LLAMA_TRT_OVERLAP_SCHED="${LLAMA_TRT_OVERLAP_SCHED:-1}"
+export LLAMA_VRAM_BORROW_4TIER="${LLAMA_VRAM_BORROW_4TIER:-1}"
 export LLAMA_DSPARK_BURST="${LLAMA_DSPARK_BURST:-1}"
-export LLAMA_DSPARK_TREE="${LLAMA_DSPARK_TREE:-0}"
+export LLAMA_DSPARK_TREE="${LLAMA_DSPARK_TREE:-1}"
+export LLAMA_DSPARK_TREE_WIDTH2="${LLAMA_DSPARK_TREE_WIDTH2:-1}"
+export LLAMA_DSPARK_TREE_PASS2="${LLAMA_DSPARK_TREE_PASS2:-0}"
+export LLAMA_DSPARK_TREE_FORK0_B8="${LLAMA_DSPARK_TREE_FORK0_B8:-1}"
+export LLAMA_DSPARK_TREE_FORK0_MIN_W="${LLAMA_DSPARK_TREE_FORK0_MIN_W:-0.04}"
 export LLAMA_DSPARK_EVICT_PAVA="${LLAMA_DSPARK_EVICT_PAVA:-1}"
 export LLAMA_MOE_ADAP_ALLOC="${LLAMA_MOE_ADAP_ALLOC:-1}"
+export LLAMA_CED_CONE_TAPER="${LLAMA_CED_CONE_TAPER:-1}"
+export LLAMA_CED_MERKLE_SKIP_SWA="${LLAMA_CED_MERKLE_SKIP_SWA:-1}"
+export LLAMA_CED_CACHE_DIR="${LLAMA_CED_CACHE_DIR:-${HOME:-/tmp}/.cache/llama-fn/ced_merkle}"
+export LLAMA_LAYERED_PREFILL="${LLAMA_LAYERED_PREFILL:-1}"
+export STRATA_KV_GROW_HOLD="${STRATA_KV_GROW_HOLD:-1}"
+export LLAMA_DSV41_CAND_SEL_2STAGE="${LLAMA_DSV41_CAND_SEL_2STAGE:-1}"
+export LLAMA_DSPARK_REWIND_W="${LLAMA_DSPARK_REWIND_W:-4096}"
+export LLAMA_DSV41_WAVEKV_HAAR="${LLAMA_DSV41_WAVEKV_HAAR:-1}"
+export LLAMA_DSV41_HISPARSE_LOOMKV="${LLAMA_DSV41_HISPARSE_LOOMKV:-1}"
 
 export GGML_CUDA_ENABLE_UNIFIED_MEMORY=0
 export GGML_CUDA_GRAPH_CHUNK_SIZE=0
@@ -292,6 +323,33 @@ if [[ "$PRESET" == "lossless" ]]; then
     export LLAMA_MOE_COMMIT_WEIGHT=0
     export LLAMA_DSPARK_CPU_CAP=0
     export LLAMA_QUALITY_GUARD=0
+elif [[ "$PRESET" == "safe-fast" ]]; then
+    export CTK="${CTK:-f16}"
+    export CTV="${CTV:-f16}"
+    # Verified zero-typo 5/5 --thinking-gate preset (0 CPU/SSD caps, 0.050 route bias, anchor-protected SSD tail)
+    export LLAMA_MOE_CACHE_ROUTE_BIAS="${LLAMA_MOE_CACHE_ROUTE_BIAS:-0.050}"
+    export LLAMA_MOE_CACHE_RB_ZERO_LAYERS="${LLAMA_MOE_CACHE_RB_ZERO_LAYERS:--2,-1}"
+    export LLAMA_MOE_SSD_ASYNC_TAIL="${LLAMA_MOE_SSD_ASYNC_TAIL:-1}"
+    export LLAMA_MOE_SSD_SKIP_MIN_RANK="${LLAMA_MOE_SSD_SKIP_MIN_RANK:-2}"
+    export LLAMA_MOE_SSD_SYM_MAX_RANK="${LLAMA_MOE_SSD_SYM_MAX_RANK:-2}"
+    export LLAMA_MOE_SSD_MASS_TAU="${LLAMA_MOE_SSD_MASS_TAU:-1.01}"
+    export LLAMA_MOE_SSD_ANCHOR_LAYERS="${LLAMA_MOE_SSD_ANCHOR_LAYERS:-0,1,-2,-1}"
+    export LLAMA_MOE_SSD_DRAFT_R0="${LLAMA_MOE_SSD_DRAFT_R0:-1}"
+    export LLAMA_MOE_ADAP_K_ENABLE="${LLAMA_MOE_ADAP_K_ENABLE:-0}"
+    export LLAMA_DEER_ENABLE="${LLAMA_DEER_ENABLE:-0}"
+    export LLAMA_SINK_REJECT="${LLAMA_SINK_REJECT:-0}"
+    export LLAMA_LOOP_RECOVERY="${LLAMA_LOOP_RECOVERY:-1}"
+    export LLAMA_LOOP_RECOVERY_STEPS="${LLAMA_LOOP_RECOVERY_STEPS:-32}"
+    export LLAMA_CONF_ROUTING="${LLAMA_CONF_ROUTING:-0}"
+    export LLAMA_PHASE_ROUTING="${LLAMA_PHASE_ROUTING:-0}"
+    export LLAMA_MOE_DYNAMIC_SG="${LLAMA_MOE_DYNAMIC_SG:-0}"
+    export LLAMA_MOE_BATCH_CPU_CAP="${LLAMA_MOE_BATCH_CPU_CAP:-0}"
+    export LLAMA_MOE_BATCH_SSD_CAP="${LLAMA_MOE_BATCH_SSD_CAP:-0}"
+    export LLAMA_MOE_DEFER_CPU="${LLAMA_MOE_DEFER_CPU:-4}"
+    export LLAMA_MOE_DEFER_DEPTH="${LLAMA_MOE_DEFER_DEPTH:-1}"
+    export LLAMA_MOE_COMMIT_WEIGHT="${LLAMA_MOE_COMMIT_WEIGHT:-0}"
+    export LLAMA_MOE_CACHE_RAM_BIAS="${LLAMA_MOE_CACHE_RAM_BIAS:-0}"
+    export LLAMA_MOE_ACCEPTED_COMMIT="${LLAMA_MOE_ACCEPTED_COMMIT:-0}"
 else
     export CTK="${CTK:-f16}"
     export CTV="${CTV:-f16}"
