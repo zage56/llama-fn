@@ -1699,7 +1699,7 @@ void llm_graph_result::set_outputs(const llm_graph_params & params) {
         const auto & embeddings_layer_inp = params.cparams.embeddings_layer_inp;
         for (size_t il = 0; il < embeddings_layer_inp.size() && !params.cparams.embeddings_layer_inp_dev; ++il) {
             if (embeddings_layer_inp[il]) {
-                if (t_layer_inp[il] == nullptr && params.cparams.ced_encoder_only) {
+                if (t_layer_inp[il] == nullptr && (params.cparams.ced_encoder_only || (params.cparams.ced_max_layer >= 20 && il > (size_t) params.cparams.ced_max_layer))) {
                     continue;
                 }
                 GGML_ASSERT(t_layer_inp[il] != nullptr && "layer input tensor is null");
@@ -5001,7 +5001,7 @@ void llm_graph_context::build_layer_inp_dev() const {
         }
 
         ggml_tensor * src = res->t_layer_inp[il];
-        if (src == nullptr && cparams.ced_encoder_only) {
+        if (src == nullptr && (cparams.ced_encoder_only || (cparams.ced_max_layer >= 20 && il > (size_t) cparams.ced_max_layer))) {
             if (zero_src == nullptr) {
                 zero_src = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_embd, n_tokens), 0.0f);
             }

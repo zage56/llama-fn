@@ -3777,11 +3777,11 @@ struct llama_moe_cache::impl {
                         const bool pop_busy = pop_st_inflight.load(std::memory_order_acquire);
                         const bool dec_busy = decode_active.load(std::memory_order_acquire);
                         const bool l1_busy  = g_engram_l1_busy.load(std::memory_order_acquire);
+                        const bool pf_busy  = vram_borrowed_atomic.load(std::memory_order_acquire);
                         const bool dec_seen = saw_decode_step.load(std::memory_order_acquire);
                         const bool gap_ok   = !dec_seen || admit_gap_budget.load(std::memory_order_acquire) > 0;
-                        // i503 + Batch #7: Yield non-urgent NVMe reads while decode, pop_st, or Engram L1 owns NVMe,
-                        // and pace to <= admit_gap_budget_max reads per DSpark gap so bursts never spill into Wave 0.
-                        const bool bg_ok       = !pop_busy && !dec_busy && !l1_busy && gap_ok;
+                        // i503 + Batch #7 + i552: Yield non-urgent NVMe reads while decode, prefill borrow, pop_st, or Engram L1 owns NVMe.
+                        const bool bg_ok       = !pop_busy && !dec_busy && !l1_busy && !pf_busy && gap_ok;
                         const bool admit_ready = !ram_admit_q.empty() && (ram_admit_q.front().urgent || bg_ok);
                         const bool warm_ready  = !ram_warm_q.empty() && bg_ok;
                         return ram_admit_stop || admit_ready || warm_ready;
@@ -3809,9 +3809,10 @@ struct llama_moe_cache::impl {
                     const bool pop_busy = pop_st_inflight.load(std::memory_order_acquire);
                     const bool dec_busy = decode_active.load(std::memory_order_acquire);
                     const bool l1_busy  = g_engram_l1_busy.load(std::memory_order_acquire);
+                    const bool pf_busy  = vram_borrowed_atomic.load(std::memory_order_acquire);
                     const bool dec_seen = saw_decode_step.load(std::memory_order_acquire);
                     int32_t gap_rem     = dec_seen ? std::max<int32_t>(0, admit_gap_budget.load(std::memory_order_acquire)) : ram_admit_batch_max;
-                    const bool bg_ok    = !pop_busy && !dec_busy && !l1_busy && (!dec_seen || gap_rem > 0);
+                    const bool bg_ok    = !pop_busy && !dec_busy && !l1_busy && !pf_busy && (!dec_seen || gap_rem > 0);
                     int32_t bg_taken    = 0;
                     while (!ram_admit_q.empty() && (int32_t) batch.size() < ram_admit_batch_max) {
                         const bool is_urg = ram_admit_q.front().urgent;
@@ -5233,6 +5234,7 @@ struct llama_moe_cache::impl {
         size_t          buf_off = 0;
         bool            ok = false;
     };
+    // i552: 2x Double-Buffered ping-pong ab_wave (overlaps NVMe read of chunk k+1 with async H2D DMA of chunk k)
     struct prefill_ab_wave {
         std::mutex              mu;
         std::condition_variable cv_work;
@@ -5242,9 +5244,13 @@ struct llama_moe_cache::impl {
         bool                    stop    = false;
         bool                    busy    = false;
         uint64_t                gen     = 0;
+        int                     prod    = 0;
+        int                     cons    = 0;
+        bool                    dma_pending[2] = { false, false };
+        ggml_backend_t          dma_backend[2] = { nullptr, nullptr };
         moe_cache_reader *      rd      = nullptr;
-        std::vector<uint8_t>    buf;
-        std::vector<ab_wave_entry> entries;
+        std::vector<uint8_t>    buf[2];
+        std::vector<ab_wave_entry> entries[2];
         size_t                  hit_bytes = 0;
         size_t                  hit_chunks = 0;
 
@@ -5255,15 +5261,17 @@ struct llama_moe_cache::impl {
             worker = std::thread([this]() {
                 uint64_t seen = 0;
                 for (;;) {
+                    int slot = 0;
                     {
                         std::unique_lock<std::mutex> lk(mu);
                         cv_work.wait(lk, [&]() { return stop || gen != seen; });
                         if (stop) { return; }
                         seen = gen;
+                        slot = prod;
                     }
-                    for (auto & e : entries) {
+                    for (auto & e : entries[slot]) {
                         if (stop) { break; }
-                        e.ok = (rd != nullptr) && rd->read_to_host(e.src, e.size, buf.data() + e.buf_off);
+                        e.ok = (rd != nullptr) && rd->read_to_host(e.src, e.size, buf[slot].data() + e.buf_off);
                     }
                     {
                         std::lock_guard<std::mutex> lk(mu);
@@ -5280,6 +5288,14 @@ struct llama_moe_cache::impl {
             cv_done.wait(lk, [&]() { return !busy; });
         }
 
+        void drain_dma(int slot) {
+            if (dma_pending[slot] && dma_backend[slot] != nullptr) {
+                ggml_backend_synchronize(dma_backend[slot]);
+                dma_pending[slot] = false;
+                dma_backend[slot] = nullptr;
+            }
+        }
+
         void shutdown() {
             if (!started) { return; }
             {
@@ -5290,9 +5306,13 @@ struct llama_moe_cache::impl {
             cv_work.notify_all();
             if (worker.joinable()) { worker.join(); }
             started = false;
-            entries.clear();
-            buf.clear();
-            buf.shrink_to_fit();
+            for (int k = 0; k < 2; ++k) {
+                dma_pending[k] = false;
+                dma_backend[k] = nullptr;
+                entries[k].clear();
+                buf[k].clear();
+                buf[k].shrink_to_fit();
+            }
         }
     };
     prefill_ab_wave ab_wave;
@@ -8789,6 +8809,7 @@ struct llama_moe_cache::impl {
     }
 
     bool vram_borrowed = false; // i404: true while top of d.buf is lent to sched for -ub 2048 prefill
+    std::atomic<bool> vram_borrowed_atomic { false }; // i552: pause ram_admit_thread during prefill borrow
 
     llama_vram_slice borrow_for_prefill(ggml_backend_t backend, size_t need_bytes) {
         if (!backend || need_bytes == 0) {
@@ -8832,6 +8853,7 @@ struct llama_moe_cache::impl {
                     gud_g->borrowed_from_slot = new_cap;
                 }
                 vram_borrowed = true;
+                vram_borrowed_atomic.store(true, std::memory_order_release);
                 ggml_backend_buffer_set_usage(d.buf.get(), GGML_BACKEND_BUFFER_USAGE_COMPUTE);
                 void * base = (uint8_t *) gud_g->gud_bank->data + (size_t) gud_g->borrowed_from_slot * slot_nb;
                 const size_t avail = (size_t) (tot_s - gud_g->borrowed_from_slot) * slot_nb;
@@ -8851,6 +8873,7 @@ struct llama_moe_cache::impl {
                 }
             }
             vram_borrowed = true;
+            vram_borrowed_atomic.store(true, std::memory_order_release);
             ggml_backend_buffer_set_usage(d.buf.get(), GGML_BACKEND_BUFFER_USAGE_COMPUTE);
             const size_t tail_off = (d.buf_size - need_bytes) & ~255ULL;
             void * base = (uint8_t *) ggml_backend_buffer_get_base(d.buf.get()) + tail_off;
@@ -8899,7 +8922,12 @@ struct llama_moe_cache::impl {
                 ggml_backend_buffer_set_usage(devices[id].buf.get(), GGML_BACKEND_BUFFER_USAGE_ANY);
             }
         }
+        ab_wave.wait();
+        ab_wave.drain_dma(0);
+        ab_wave.drain_dma(1);
         vram_borrowed = false;
+        vram_borrowed_atomic.store(false, std::memory_order_release);
+        ram_admit_cv.notify_one();
     }
 
     int64_t copy_experts(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, int64_t e, int64_t last, int64_t dst_e_off = 0) {
@@ -12819,18 +12847,19 @@ bool llama_moe_cache::upload_experts_at(const ggml_tensor * w, ggml_tensor * dst
 void llama_moe_cache::flush_uploads(ggml_backend_t backend) {
     if (!pimpl->uploads.empty()) {
         pimpl->ab_wave.wait();
-        if (!pimpl->ab_wave.entries.empty()) {
+        const int slot = pimpl->ab_wave.prod;
+        if (!pimpl->ab_wave.entries[slot].empty()) {
             std::vector<moe_cache_reader::range> misses;
             misses.reserve(pimpl->uploads.size());
             bool any_hit = false;
             for (const auto & r : pimpl->uploads) {
                 bool hit = false;
                 if (r.requant_fn == nullptr) {
-                    for (const auto & e : pimpl->ab_wave.entries) {
+                    for (const auto & e : pimpl->ab_wave.entries[slot]) {
                         if (e.ok && r.src >= e.src && (size_t) (r.src - e.src) + r.size <= e.size) {
                             const size_t rel = (size_t) (r.src - e.src);
                             ggml_backend_tensor_set_async(backend, r.dst,
-                                pimpl->ab_wave.buf.data() + e.buf_off + rel, r.offs, r.size);
+                                pimpl->ab_wave.buf[slot].data() + e.buf_off + rel, r.offs, r.size);
                             pimpl->ab_wave.hit_bytes += r.size;
                             hit = true;
                             any_hit = true;
@@ -12843,11 +12872,12 @@ void llama_moe_cache::flush_uploads(ggml_backend_t backend) {
                 }
             }
             if (any_hit) {
-                // Synchronize before ab_wave.buf is overwritten by the next chunk's prefetch
-                ggml_backend_synchronize(backend);
+                // i552: Defer sync to next reuse of this ping-pong slot so H2D overlaps with GPU compute!
+                pimpl->ab_wave.dma_pending[slot] = true;
+                pimpl->ab_wave.dma_backend[slot] = backend;
                 pimpl->ab_wave.hit_chunks++;
             }
-            pimpl->ab_wave.entries.clear();
+            pimpl->ab_wave.entries[slot].clear();
             if (!misses.empty()) {
                 pimpl->reader->upload(backend, misses);
             }
@@ -12863,7 +12893,9 @@ void llama_moe_cache::prefetch_prefill_chunk(const ggml_tensor * w, int64_t c0, 
         const char * en = getenv("LLAMA_MOE_PREFILL_AB_WAVES");
         if (en != nullptr && atoi(en) == 0) { return 0; }
         const char * mv = getenv("LLAMA_MOE_PREFILL_AB_MIB");
-        return (mv != nullptr && *mv != '\0') ? std::max(0, atoi(mv)) : 128;
+        if (mv != nullptr && *mv != '\0') { return std::max(0, atoi(mv)); }
+        const char * lp = getenv("LLAMA_LAYERED_PREFILL");
+        return (lp != nullptr && atoi(lp) != 0) ? 256 : 128;
     }();
     if (ab_mib <= 0 || !pimpl->reader || !pimpl->reader->ok || w == nullptr || c0 >= c1) {
         return;
@@ -12882,7 +12914,12 @@ void llama_moe_cache::prefetch_prefill_chunk(const ggml_tensor * w, int64_t c0, 
     const size_t cap_bytes   = (size_t) ab_mib * 1024ULL * 1024ULL;
 
     pimpl->ab_wave.wait();
-    pimpl->ab_wave.entries.clear();
+    const int next_slot = 1 - pimpl->ab_wave.prod;
+    pimpl->ab_wave.drain_dma(next_slot);
+    pimpl->ab_wave.prod = next_slot;
+    auto & w_entries = pimpl->ab_wave.entries[next_slot];
+    auto & w_buf     = pimpl->ab_wave.buf[next_slot];
+    w_entries.clear();
 
     size_t used_bytes = 0;
     const int64_t n_expert = w->ne[2];
@@ -12911,21 +12948,21 @@ void llama_moe_cache::prefetch_prefill_chunk(const ggml_tensor * w, int64_t c0, 
             if (rem >= expert_size) {
                 const int64_t fit = (int64_t) (rem / expert_size);
                 const size_t fit_sz = (size_t) fit * expert_size;
-                pimpl->ab_wave.entries.push_back({ (const uint8_t *) w->data + (size_t) first * expert_size, fit_sz, used_bytes, false });
+                w_entries.push_back({ (const uint8_t *) w->data + (size_t) first * expert_size, fit_sz, used_bytes, false });
                 used_bytes += fit_sz;
             }
             break;
         }
-        pimpl->ab_wave.entries.push_back({ (const uint8_t *) w->data + (size_t) first * expert_size, sz, used_bytes, false });
+        w_entries.push_back({ (const uint8_t *) w->data + (size_t) first * expert_size, sz, used_bytes, false });
         used_bytes += sz;
         first = last + 1;
     }
 
-    if (pimpl->ab_wave.entries.empty()) {
+    if (w_entries.empty()) {
         return;
     }
-    if (pimpl->ab_wave.buf.size() < used_bytes) {
-        pimpl->ab_wave.buf.resize(std::min(cap_bytes, std::max(used_bytes, (size_t) 32ULL << 20)));
+    if (w_buf.size() < used_bytes) {
+        w_buf.resize(std::min(cap_bytes, std::max(used_bytes, (size_t) 32ULL << 20)));
     }
     pimpl->ab_wave.start_if_needed(pimpl->reader.get());
     {

@@ -64,6 +64,7 @@ struct llama_cparams {
     bool embeddings_layer_inp_dev; // write enabled layer inputs to a device buffer instead of host
     bool embeddings_nextn_dev;     // write the unmasked h_nextn rows to a device buffer instead of host, see llama_set_embeddings_nextn_dev()
     bool ced_encoder_only = false; // i284: CED prefill: skip Decoder L20..39 attention/MoE (keep L20 kv_hca)
+    int32_t ced_max_layer = -1;    // i552: CED causal-cone pyramid tapering (20..38 = stop after il, -1 = full 40L)
 
     enum llama_context_type ctx_type;
     enum llama_rope_scaling_type rope_scaling_type;

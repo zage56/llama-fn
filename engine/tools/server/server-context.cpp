@@ -5446,38 +5446,52 @@ private:
                         // i419.2 + i467 (StrixFold 128-tok + adrienbrault/gufo NVMe L3 KV):
                         // Persistent NVMe CED Prefix Store (LLAMA_CED_CACHE_DIR, stride via LLAMA_CED_CACHE_STRIDE or LLAMA_STRIXFOLD_CKPT_128=1)
                         {
-                            const char * ced_dir = getenv("LLAMA_CED_CACHE_DIR");
+                            static const std::string ced_dir_str = []() -> std::string {
+                                if (const char * d = getenv("LLAMA_CED_CACHE_DIR"); d != nullptr && *d != '\0') { return d; }
+                                const char * mk = getenv("LLAMA_CED_MERKLE_SKIP_SWA");
+                                if (mk != nullptr && atoi(mk) != 0) {
+                                    const char * h = getenv("HOME");
+                                    return std::string(h ? h : "/tmp") + "/.cache/llama-fn/ced_merkle";
+                                }
+                                return "";
+                            }();
                             static const size_t ced_stride = []() -> size_t {
                                 if (const char * s = getenv("LLAMA_CED_CACHE_STRIDE"); s != nullptr && *s != '\0') {
                                     const int v = atoi(s);
                                     if (v >= 128) { return (size_t) v; }
+                                }
+                                if (const char * mk = getenv("LLAMA_CED_MERKLE_SKIP_SWA"); mk != nullptr && atoi(mk) != 0) {
+                                    return 128u;
                                 }
                                 if (const char * sf = getenv("LLAMA_STRIXFOLD_CKPT_128"); sf != nullptr && atoi(sf) != 0) {
                                     return 128u;
                                 }
                                 return 2048u;
                             }();
-                            if (ced_dir != nullptr && *ced_dir != '\0' && !slot.task->tokens.has_mtmd &&
+                            if (!ced_dir_str.empty() && !slot.task->tokens.has_mtmd &&
                                 slot.task->tokens.size() > ced_stride) {
+                                // i553: Single-pass O(N) rolling Merkle prefix probe across ALL 128-tok boundaries
                                 const auto & ptoks = slot.task->tokens.get_text_tokens();
-                                const size_t max_chunk = ((ptoks.size() - 1) / ced_stride) * ced_stride;
-                                // Scan longest-prefix down up to 8 stride boundaries for multi-turn warm-hit restore
-                                for (size_t probe = 0; probe < 8 && max_chunk >= ced_stride + probe * ced_stride; ++probe) {
-                                    const size_t n_chunk = max_chunk - probe * ced_stride;
-                                    if (n_past >= (int) n_chunk) {
-                                        break;
+                                const size_t max_lim = ptoks.size() - 1;
+                                std::vector<std::pair<size_t, std::string>> cands;
+                                uint64_t h1 = 14695981039346656037ULL ^ (uint64_t) llama_vocab_n_tokens(vocab);
+                                uint64_t h2 = 0x9e3779b97f4a7c15ULL;
+                                for (size_t i = 0; i < max_lim; ++i) {
+                                    const uint64_t x = (uint64_t) (uint32_t) ptoks[i];
+                                    h1 = (h1 ^ x) * 1099511628211ULL;
+                                    h2 = (h2 ^ (x + 0x9e3779b97f4a7c15ULL + (h2 << 6) + (h2 >> 2)));
+                                    const size_t n_cur = i + 1;
+                                    if (n_cur >= ced_stride && (n_cur % ced_stride == 0) && (int) n_cur > n_past) {
+                                        char fname[64];
+                                        snprintf(fname, sizeof(fname), "%016llx%016llx_%zu.dsv4ced",
+                                                 (unsigned long long) h1, (unsigned long long) (h2 ^ (uint64_t) n_cur), n_cur);
+                                        cands.push_back({ n_cur, fname });
                                     }
-                                    uint64_t h1 = 14695981039346656037ULL ^ (uint64_t) llama_vocab_n_tokens(vocab);
-                                    uint64_t h2 = 0x9e3779b97f4a7c15ULL ^ (uint64_t) n_chunk;
-                                    for (size_t i = 0; i < n_chunk; ++i) {
-                                        const uint64_t x = (uint64_t) (uint32_t) ptoks[i];
-                                        h1 = (h1 ^ x) * 1099511628211ULL;
-                                        h2 = (h2 ^ (x + 0x9e3779b97f4a7c15ULL + (h2 << 6) + (h2 >> 2)));
-                                    }
-                                    char fname[64];
-                                    snprintf(fname, sizeof(fname), "%016llx%016llx_%zu.dsv4ced",
-                                             (unsigned long long) h1, (unsigned long long) h2, n_chunk);
-                                    std::string cpath = std::string(ced_dir) + "/" + fname;
+                                }
+                                for (auto it = cands.rbegin(); it != cands.rend(); ++it) {
+                                    const size_t n_chunk = it->first;
+                                    const std::string & fname = it->second;
+                                    std::string cpath = ced_dir_str + "/" + fname;
                                     std::error_code ec_ex;
                                     if (std::filesystem::exists(cpath, ec_ex) && !ec_ex) {
                                         const int64_t t_ced0 = ggml_time_us();
@@ -5491,14 +5505,14 @@ private:
                                                 slot.prompt.tokens.push_back(tk);
                                             }
                                             n_past = (int) n_chunk;
-                                            SLT_INF(slot, "i467 CED NVMe prefix HIT (stride=%zu): restored %zu tokens in %.1f ms (%s)\n",
-                                                    ced_stride, n_chunk, (ggml_time_us() - t_ced0) * 1e-3, fname);
+                                            SLT_INF(slot, "i553 Merkle CED NVMe prefix HIT (stride=%zu): restored %zu tokens in %.1f ms (%s)\n",
+                                                    ced_stride, n_chunk, (ggml_time_us() - t_ced0) * 1e-3, fname.c_str());
                                             break;
                                         } else {
                                             slot.prompt.clear();
                                             n_past = 0;
-                                            SLT_WRN(slot, "i467 CED NVMe prefix load mismatch (nread=%zu n_loaded=%zu want=%zu %s)\n",
-                                                    nread, n_loaded, n_chunk, fname);
+                                            SLT_WRN(slot, "i553 Merkle CED NVMe prefix load mismatch (nread=%zu n_loaded=%zu want=%zu %s)\n",
+                                                    nread, n_loaded, n_chunk, fname.c_str());
                                         }
                                     }
                                 }
@@ -5655,8 +5669,21 @@ private:
 
                     const int32_t n_decision_first = slot.task->type == SERVER_TASK_TYPE_DECISION ? slot.task->decision.pos_first() : -1;
 
+                    // i553: Align final prefill chunk to 128-tok Merkle boundary (rem < 128 -> exact 40L SWA) for instant NVMe prefix save
+                    static const bool ced_merkle_align = [] {
+                        const char * d = getenv("LLAMA_CED_CACHE_DIR");
+                        const char * m = getenv("LLAMA_CED_MERKLE_SKIP_SWA");
+                        return (d != nullptr && *d != '\0') || (m != nullptr && atoi(m) != 0);
+                    }();
+                    int32_t prompt_batch_cap = slot.task->n_tokens();
+                    if (ced_merkle_align && !input_tokens.has_mtmd && slot.task->n_tokens() >= 256) {
+                        const int32_t ckpt_target = ((slot.task->n_tokens() - 1) / 128) * 128;
+                        if (slot.prompt.n_tokens() < ckpt_target && ckpt_target <= slot.prompt.n_tokens() + (int32_t) n_batch) {
+                            prompt_batch_cap = ckpt_target;
+                        }
+                    }
                     // add prompt tokens for processing in the current batch
-                    while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_batch) {
+                    while (slot.prompt.n_tokens() < prompt_batch_cap && batch.size() < n_batch) {
                         // get next token to process
                         llama_token cur_tok = input_tokens[slot.prompt.n_tokens()];
                         if (cur_tok == LLAMA_TOKEN_NULL) {
@@ -6905,25 +6932,39 @@ private:
                 }
                 // i419.2 + i467 (StrixFold 128-tok + adrienbrault/gufo NVMe L3 KV):
                 // Save stride-aligned DSV4 CED prefix state to NVMe right after final full chunk completes
+                static const std::string ced_save_dir = []() -> std::string {
+                    if (const char * d = getenv("LLAMA_CED_CACHE_DIR"); d != nullptr && *d != '\0') { return d; }
+                    const char * mk = getenv("LLAMA_CED_MERKLE_SKIP_SWA");
+                    if (mk != nullptr && atoi(mk) != 0) {
+                        const char * h = getenv("HOME");
+                        return std::string(h ? h : "/tmp") + "/.cache/llama-fn/ced_merkle";
+                    }
+                    return "";
+                }();
                 static const size_t ced_save_stride = []() -> size_t {
                     if (const char * s = getenv("LLAMA_CED_CACHE_STRIDE"); s != nullptr && *s != '\0') {
                         const int v = atoi(s);
                         if (v >= 128) { return (size_t) v; }
+                    }
+                    if (const char * mk = getenv("LLAMA_CED_MERKLE_SKIP_SWA"); mk != nullptr && atoi(mk) != 0) {
+                        return 128u;
                     }
                     if (const char * sf = getenv("LLAMA_STRIXFOLD_CKPT_128"); sf != nullptr && atoi(sf) != 0) {
                         return 128u;
                     }
                     return 2048u;
                 }();
-                if (slot.state == SLOT_STATE_PROCESSING_PROMPT && !slot.task->tokens.has_mtmd &&
-                    slot.task->tokens.size() > ced_save_stride) {
-                    const char * ced_dir = getenv("LLAMA_CED_CACHE_DIR");
-                    const size_t n_chunk = ((slot.task->tokens.size() - 1) / ced_save_stride) * ced_save_stride;
-                    if (ced_dir != nullptr && *ced_dir != '\0' && n_chunk >= ced_save_stride &&
-                        slot.prompt.tokens.size() == n_chunk) {
-                        const auto & ptoks = slot.prompt.tokens.get_text_tokens();
+                // i553: Save exact Merkle checkpoint at any non-tapered stride boundary (rem < 128 -> all 40L SWA exact!)
+                if (!ced_save_dir.empty() && !slot.task->tokens.has_mtmd &&
+                    slot.prompt.tokens.size() >= ced_save_stride &&
+                    (slot.prompt.tokens.size() % ced_save_stride == 0) &&
+                    slot.task->tokens.size() >= slot.prompt.tokens.size() &&
+                    (slot.task->tokens.size() - slot.prompt.tokens.size()) < 128) {
+                    const size_t n_chunk = slot.prompt.tokens.size();
+                    const auto & ptoks = slot.prompt.tokens.get_text_tokens();
+                    if (ptoks.size() >= n_chunk) {
                         uint64_t h1 = 14695981039346656037ULL ^ (uint64_t) llama_vocab_n_tokens(vocab);
-                        uint64_t h2 = 0x9e3779b97f4a7c15ULL ^ (uint64_t) n_chunk;
+                        uint64_t h2 = 0x9e3779b97f4a7c15ULL;
                         for (size_t i = 0; i < n_chunk; ++i) {
                             const uint64_t x = (uint64_t) (uint32_t) ptoks[i];
                             h1 = (h1 ^ x) * 1099511628211ULL;
@@ -6931,10 +6972,10 @@ private:
                         }
                         char fname[64];
                         snprintf(fname, sizeof(fname), "%016llx%016llx_%zu.dsv4ced",
-                                 (unsigned long long) h1, (unsigned long long) h2, n_chunk);
+                                 (unsigned long long) h1, (unsigned long long) (h2 ^ (uint64_t) n_chunk), n_chunk);
                         std::error_code ec_fs;
-                        std::filesystem::create_directories(ced_dir, ec_fs);
-                        std::string cpath = std::string(ced_dir) + "/" + fname;
+                        std::filesystem::create_directories(ced_save_dir, ec_fs);
+                        std::string cpath = ced_save_dir + "/" + fname;
                         if (!ec_fs && !std::filesystem::exists(cpath, ec_fs) && !ec_fs) {
                             std::string tpath = cpath + ".tmp." + std::to_string(slot.id) + "." + std::to_string(ggml_time_us());
                             const int64_t t_ced0 = ggml_time_us();
@@ -6943,7 +6984,7 @@ private:
                                 std::error_code ec;
                                 std::filesystem::rename(tpath, cpath, ec);
                                 if (!ec) {
-                                    SLT_INF(slot, "i419.2 CED NVMe prefix SAVED: %zu tokens (%.1f MiB) in %.1f ms (%s)\n",
+                                    SLT_INF(slot, "i553 Merkle CED NVMe prefix SAVED: %zu tokens (%.1f MiB) in %.1f ms (%s)\n",
                                             n_chunk, nw / 1048576.0, (ggml_time_us() - t_ced0) * 1e-3, fname);
                                 } else {
                                     std::filesystem::remove(tpath, ec);

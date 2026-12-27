@@ -1818,7 +1818,8 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
 
     ggml_tensor * inp = build_inp_embd(model.tok_embd);
     ggml_tensor * inp_pos = build_inp_pos();
-    ggml_tensor * inp_out_ids = cparams.ced_encoder_only ? nullptr : build_inp_out_ids();
+    const bool ced_cone_taper = !cparams.ced_encoder_only && cparams.ced_max_layer >= 20 && cparams.ced_max_layer < n_layer - 1;
+    ggml_tensor * inp_out_ids = (cparams.ced_encoder_only || ced_cone_taper) ? nullptr : build_inp_out_ids();
     llm_graph_input_dsv4 * inp_dsv4 = build_inp_dsv4();
     ggml_build_forward_expand(gf, inp_dsv4->get_raw()->self_attn_mask.raw);
 
@@ -2135,9 +2136,12 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
             flush_one_deferred();
         }
         // i504: Drain any remaining deferred CPU residuals (incl. DEFER_CPU=5 L38) before build_hc_pre()
-        if (il >= n_layer - 1) {
+        if (il >= n_layer - 1 || (ced_cone_taper && il == cparams.ced_max_layer)) {
             while (!deferred_cpu_q.empty()) {
                 flush_one_deferred();
+            }
+            if (ced_cone_taper && il == cparams.ced_max_layer) {
+                return;
             }
         }
         inpL = build_cvec(inpL, il);

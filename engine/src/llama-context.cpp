@@ -2827,8 +2827,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     const int64_t ced_replay = ced_replay_env > 0 ? std::max(ced_replay_env, ced_min_lossless) : 0;
     struct ced_reset_guard {
         bool & flag;
-        ~ced_reset_guard() { flag = false; }
-    } ced_guard { cparams.ced_encoder_only };
+        int32_t & max_l;
+        ~ced_reset_guard() { flag = false; max_l = -1; }
+    } ced_guard { cparams.ced_encoder_only, cparams.ced_max_layer };
 
     const auto & batch_flat = balloc->get_batch();
     std::unordered_map<llama_seq_id, int64_t> seq_rem;
@@ -2878,16 +2879,26 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                 ced_arch_ok = false;
             }
         }
-        cparams.ced_encoder_only =
+        const bool ced_base_ok =
             ced_arch_ok &&
             !cparams.training &&
             !cparams.embeddings &&
             !cparams.embeddings_nextn &&
             cparams.ctx_type != LLAMA_CONTEXT_TYPE_MTP &&
             n_outputs == 0 &&
-            ubatch.n_tokens > 1 &&
-            ced_replay > 0 &&
-            ced_rem >= ced_replay;
+            ubatch.n_tokens > 1;
+        cparams.ced_encoder_only = ced_base_ok && ced_replay > 0 && ced_rem >= ced_replay;
+        static const bool ced_cone_taper_on = [] {
+            const char * v = getenv("LLAMA_CED_CONE_TAPER");
+            return v == nullptr || *v == '\0' || atoi(v) != 0;
+        }();
+        const int64_t d_swa_cone = std::max<int64_t>(128, (int64_t) model.hparams.n_swa);
+        if (ced_cone_taper_on && ced_base_ok && !cparams.ced_encoder_only && ced_rem >= d_swa_cone) {
+            const int64_t k_skip = ced_rem / d_swa_cone;
+            cparams.ced_max_layer = std::clamp<int32_t>(39 - (int32_t) k_skip, 20, 39);
+        } else {
+            cparams.ced_max_layer = -1;
+        }
 
         ggml_status status;
 
@@ -3410,7 +3421,7 @@ bool llama_context::extract_layer_inputs(const llm_graph_result * res, size_t to
         }
         ggml_tensor * t = res->get_layer_inp((int) il);
         if (!t) {
-            if (cparams.ced_encoder_only) {
+            if (cparams.ced_encoder_only || (cparams.ced_max_layer >= 20 && il > (uint32_t) cparams.ced_max_layer)) {
                 const size_t nfloats = (size_t) n_tokens * model.hparams.n_embd;
                 const size_t dst_offset = token_offset * model.hparams.n_embd;
                 GGML_ASSERT(n_tokens > 0);
