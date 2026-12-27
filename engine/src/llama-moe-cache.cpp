@@ -1373,7 +1373,16 @@ struct linux_uring_ctx {
                     LLAMA_LOG_WARN("moe_cache: io_uring_setup failed (errno=%d: %s); falling back to pread\n", err, strerror(err));
                 }
             }
+            const char * strict_env = getenv("LLAMA_MOE_IO_URING_STRICT");
+            if (strict_env != nullptr && atoi(strict_env) != 0) {
+                throw std::runtime_error(format("moe_cache: LLAMA_MOE_IO_URING_STRICT=1 and io_uring_setup failed (errno=%d: %s)", err, strerror(err)));
+            }
             return false;
+        }
+        static std::atomic<bool> logged_uring_ok{false};
+        if (!logged_uring_ok.exchange(true, std::memory_order_relaxed)) {
+            LLAMA_LOG_INFO("moe_cache: io_uring startup probe OK (sq_entries=%u, features=0x%x)\n",
+                           p.sq_entries, p.features);
         }
         sq_entries = p.sq_entries;
         sq_sz = p.sq_off.array + p.sq_entries * sizeof(uint32_t);
@@ -3013,8 +3022,14 @@ struct llama_moe_cache::impl {
                     const auto tw0 = std::chrono::steady_clock::now();
                     bool reboosted = false;
                     bool warned    = false;
+                    uint32_t spin  = 0;
                     while (inflight[s].load(std::memory_order_acquire) != 0) {
-                        std::this_thread::yield();
+                        // i541 (D-P0-05 / PR #35018): sleep after brief spin so SCHED_FIFO callers cannot livelock lower-prio I/O workers
+                        if (++spin < 64u) {
+                            std::this_thread::yield();
+                        } else {
+                            std::this_thread::sleep_for(std::chrono::microseconds(50));
+                        }
                         const double ms = std::chrono::duration<double>(std::chrono::steady_clock::now() - tw0).count() * 1000.0;
                         if (!reboosted && ms >= 10.0) {
                             reboosted = true;
@@ -3769,6 +3784,32 @@ struct llama_moe_cache::impl {
                 }
 
                 for (const auto & r : batch) {
+                    // i541 (D-P1-16 / ro99/strata): Off-critical-path E8M0 0xFF (NaN) scale-byte admission guard on MXFP4 experts
+                    static const bool e8m0_guard_on = [] {
+                        const char * v = getenv("LLAMA_MOE_E8M0_GUARD");
+                        return v == nullptr || *v == '\0' || atoi(v) != 0;
+                    }();
+                    if (e8m0_guard_on && r.ig >= 0 && r.ig < (int32_t) groups.size() &&
+                        r.il >= 0 && r.il < (int32_t) layers.size()) {
+                        group & g = groups[r.ig];
+                        const layer & l = layers[r.il];
+                        if (g.ram.active() && r.rs >= 0 && r.rs < g.ram.n_slots) {
+                            for (size_t ip = 0; ip < l.experts.size() && ip < g.ram.banks.size(); ++ip) {
+                                ggml_tensor * rb = g.ram.banks[ip];
+                                if (rb->type == GGML_TYPE_MXFP4) {
+                                    const uint8_t * ptr = (const uint8_t *) rb->data + (size_t) r.rs * rb->nb[2];
+                                    const size_t nbytes = llama_moe_expert_bytes(l.experts[ip]);
+                                    for (size_t off = 0; off + 17 <= nbytes; off += 17) {
+                                        if (ptr[off] == 0xFFu) {
+                                            LLAMA_LOG_ERROR("moe_cache: E8M0 NaN scale byte (0xFF) detected on admission (il=%d, e=%d, bank=%zu, off=%zu)\n",
+                                                            r.il, r.e, ip, off);
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                     if (r.ig >= 0 && r.ig < (int32_t) groups.size() && groups[r.ig].ram.inflight &&
                         r.rs >= 0 && r.rs < groups[r.ig].ram.n_slots) {
                         groups[r.ig].ram.inflight[r.rs].store(0, std::memory_order_release);
@@ -9585,8 +9626,13 @@ struct llama_moe_cache::impl {
             const int h = (int) (tok_gen & 1);
             if (ds.tok[h] != tok_gen) {
                 const auto ts = std::chrono::steady_clock::now();
+                uint32_t ds_spin = 0;
                 while (ds.outstanding[h].load(std::memory_order_acquire) > 0) {
-                    std::this_thread::yield(); // a staging job of two ubatches ago is still copying
+                    if (++ds_spin < 64u) {
+                        std::this_thread::yield(); // a staging job of two ubatches ago is still copying
+                    } else {
+                        std::this_thread::sleep_for(std::chrono::microseconds(50));
+                    }
                 }
                 const double ds_dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - ts).count();
                 defer_spin_s += ds_dt;
@@ -10331,6 +10377,8 @@ struct llama_moe_cache::impl {
                     } else {
                         const int32_t ns = g.ram.alloc_slot(il, f.expert, /*speculative=*/false, &g.lru);
                         if (ns >= 0) {
+                            // i541 (D-P1-16 / Strata #5814): hard mutual-exclusion assertion — sync admission must never alias an async inflight slot
+                            GGML_ASSERT(!g.ram.inflight || g.ram.inflight[ns].load(std::memory_order_acquire) == 0);
                             ram_loads.push_back({ il, f.expert, ns });
                             cpu_map[f.expert] = ns;
                             l.cpu_experts.push_back(f.expert);
@@ -11503,8 +11551,13 @@ bool llama_moe_cache::begin_decode_step(int64_t n_tokens, int64_t n_outputs, con
     const int32_t prev = pimpl->sg_refresh_mode;
     auto wait_stage = [&]() {
         if (pimpl->sg_stage_done) {
+            uint32_t sp = 0;
             while (!pimpl->sg_stage_done->load(std::memory_order_acquire)) {
-                std::this_thread::yield();
+                if (++sp < 64u) {
+                    std::this_thread::yield();
+                } else {
+                    std::this_thread::sleep_for(std::chrono::microseconds(50));
+                }
             }
         }
     };

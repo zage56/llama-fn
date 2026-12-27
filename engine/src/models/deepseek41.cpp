@@ -394,6 +394,12 @@ struct dsv41_engram_reader {
             const int64_t n_blk = head_dim / 32;
             for (int64_t b = 0; b < n_blk; ++b) {
                 const uint8_t * blk = src + (size_t) b * 33;
+                if (blk[0] == 0xFFu) {
+                    static std::atomic<bool> logged_nan_scale{false};
+                    if (!logged_nan_scale.exchange(true, std::memory_order_relaxed)) {
+                        LLAMA_LOG_ERROR("dsv41_engram_reader: E8M0 NaN scale byte (0xFF) detected in MXFP8 Engram row!\n");
+                    }
+                }
                 const float d = e8m0_lut[blk[0]];
                 const uint8_t * qs = blk + 1;
                 float * out = dst + (size_t) b * 32;

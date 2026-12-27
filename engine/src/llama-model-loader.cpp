@@ -17,6 +17,7 @@
 #include <future>
 #if defined(__linux__)
 #include <fcntl.h>
+#include <unistd.h>
 #endif
 #include <regex>
 #include <climits>
@@ -815,6 +816,56 @@ llama_model_loader::llama_model_loader(
 
     LLAMA_LOG_INFO("%s: loaded meta data with %d key-value pairs and %d tensors from %s (version %s)\n",
             __func__, n_kv, n_tensors, fname.empty() ? "(file*)" : fname.c_str(), llama_file_version_name(fver));
+
+    // i541 (D-P0-03): Fast 128-bit multi-shard GGUF pack fingerprint guard against silent 1214/1017 shard collisions
+#if defined(__linux__)
+    if (!files.empty()) {
+        uint64_t h1 = 14695981039346656037ULL;
+        uint64_t h2 = 0x6a09e667f3bcc908ULL;
+        auto mix_u64 = [&](uint64_t v) {
+            for (int b = 0; b < 8; ++b) {
+                const uint8_t byte = (uint8_t) ((v >> (b * 8)) & 0xFFu);
+                h1 ^= byte; h1 *= 1099511628211ULL;
+                h2 ^= (uint64_t) byte + 0x9e3779b97f4a7c15ULL + (h2 << 6) + (h2 >> 2);
+            }
+        };
+        mix_u64((uint64_t) files.size());
+        mix_u64((uint64_t) n_tensors);
+        mix_u64((uint64_t) n_kv);
+        std::vector<uint8_t> buf(65536);
+        for (const auto & fp_uptr : files) {
+            if (!fp_uptr) { continue; }
+            const int fd = fp_uptr->file_id();
+            const size_t fsz = fp_uptr->size();
+            mix_u64((uint64_t) fsz);
+            if (fd < 0 || fsz == 0) { continue; }
+            auto mix_slice = [&](size_t off, size_t len) {
+                if (len == 0) { return; }
+                const ssize_t rd = pread(fd, buf.data(), len, (off_t) off);
+                for (ssize_t i = 0; i < rd; ++i) {
+                    const uint8_t byte = buf[(size_t) i];
+                    h1 ^= byte; h1 *= 1099511628211ULL;
+                    h2 ^= (uint64_t) byte + 0x9e3779b97f4a7c15ULL + (h2 << 6) + (h2 >> 2);
+                }
+            };
+            const size_t sl = std::min<size_t>(buf.size(), fsz);
+            mix_slice(0, sl);
+            if (fsz > sl * 2) { mix_slice(fsz / 2, sl); }
+            if (fsz > sl)     { mix_slice(fsz - sl, sl); }
+        }
+        char pack_hex[33];
+        snprintf(pack_hex, sizeof(pack_hex), "%016" PRIx64 "%016" PRIx64, h1, h2);
+        LLAMA_LOG_INFO("%s: pack_fingerprint=%s (%zu shards, %d tensors)\n",
+                __func__, pack_hex, files.size(), n_tensors);
+        if (const char * want = getenv("LLAMA_PACK_FINGERPRINT"); want != nullptr && *want != '\0') {
+            if (strcasecmp(want, pack_hex) != 0) {
+                throw std::runtime_error(format(
+                    "%s: GGUF pack_fingerprint mismatch (got %s, expected %s) — possible 1214/1017 shard collision!",
+                    __func__, pack_hex, want));
+            }
+        }
+    }
+#endif
 
     // determine file type based on the number of tensors for each quantization and print meta data
     // TODO: make optional
