@@ -1567,6 +1567,12 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
 
     const int32_t * target_layer_ids   = nullptr; // model_dft's extract layer indices
     uint32_t        target_layer_ids_n = 0;
+    // i555 (ReWiND W=4096): per-seq sliding RoPE origin for ctx_dft so DSpark stays in [0, W) even at 1M ctx!
+    int32_t rewind_w = [] {
+        const char * v = getenv("LLAMA_DSPARK_REWIND_W");
+        return (v != nullptr && *v != '\0') ? std::max(0, atoi(v)) : 4096;
+    }();
+    std::vector<llama_pos> rewind_origin;
 
     // inject target features from the target's device buffer instead of host copies (env LLAMA_DFLASH_DEV=0 disables)
     bool use_dev_features = false;
@@ -1664,6 +1670,7 @@ protected:
         // offload draft sampling to the backend
         // i374: Always enable GPU greedy argmax on ctx_dft (native GGML_OP_ARGMAX on ROCm0, zero ARGSORT,
         // skips ~6 MB/step full-vocab F32 logits D2H copy without touching ctx_tgt!).
+        rewind_origin.assign(n_seq, 0);
         backend_chains.assign(n_seq, nullptr);
         if (opt.backend_sampling && (this->params.backend_sampling || opt.greedy_sampling)) {
             for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
@@ -1795,12 +1802,20 @@ public:
                 continue;
             }
 
-            // i540 (D-P0-06): Clean DSpark trajectory capture guard — trim any overlapping draft KV tail
-            // (pos >= p_first) before injecting so replays/rollbacks/2-pass captures never hit duplicate-pos KV collisions.
+            // i555 (ReWiND W=4096): Shift DSpark origin when target pos exceeds window so RoPE stays in [0, W) at 16K..1M!
             const llama_pos p_first = batch_in.tokens[i_batch_beg[seq_id]].pos[0];
+            if (rewind_w >= 512 && p_first >= 0 && (size_t) seq_id < rewind_origin.size()) {
+                if (p_first < rewind_origin[seq_id] || (p_first - rewind_origin[seq_id]) >= rewind_w) {
+                    rewind_origin[seq_id] = p_first;
+                    llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, -1, -1);
+                }
+            }
+            const llama_pos r_orig = ((size_t) seq_id < rewind_origin.size()) ? rewind_origin[seq_id] : 0;
+            // i540 (D-P0-06): Clean DSpark trajectory capture guard — trim any overlapping draft KV tail
+            const llama_pos p_first_rel = std::max<llama_pos>(0, p_first - r_orig);
             const llama_pos dft_pos_max = llama_memory_seq_pos_max(llama_get_memory(ctx_dft), seq_id);
-            if (dft_pos_max >= p_first && p_first >= 0) {
-                llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, p_first, -1);
+            if (dft_pos_max >= p_first_rel && p_first >= 0) {
+                llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, p_first_rel, -1);
             }
 
             for (int32_t offset = 0; offset < n_rows; offset += n_ubatch) {
@@ -1814,7 +1829,7 @@ public:
                         const int32_t   src_row    = batch_in.tokens[batch_row].embd_row >= 0
                             ? batch_in.tokens[batch_row].embd_row
                             : batch_row;
-                        const llama_pos p          = batch_in.tokens[batch_row].pos[0];
+                        const llama_pos p          = std::max<llama_pos>(0, batch_in.tokens[batch_row].pos[0] - r_orig);
                         const llama_pos pos_arr[4] = { p, p, p, 0 };
                         batch_inject.add_embd_row(src_row, pos_arr, seq_id, false);
                     }
@@ -1850,7 +1865,7 @@ public:
 
                 batch_inject.clear();
                 for (int32_t i = 0; i < n_chunk; ++i) {
-                    const llama_pos p = batch_in.tokens[i_batch_beg[seq_id] + offset + i].pos[0];
+                    const llama_pos p = std::max<llama_pos>(0, batch_in.tokens[i_batch_beg[seq_id] + offset + i].pos[0] - r_orig);
                     const llama_pos pos_arr[4] = { p, p, p, 0 };
                     batch_inject.add_embd({ features_buf.data() + (size_t) i * n_embd_enc, 1, (size_t) n_embd_enc }, pos_arr, seq_id, false);
                 }
@@ -2838,7 +2853,8 @@ public:
 
             common_sampler_reset(smpls[seq_id].get());
 
-            const int32_t n = (int32_t) dp.pos0;
+            const llama_pos r_orig = ((size_t) seq_id < rewind_origin.size()) ? rewind_origin[seq_id] : 0;
+            const int32_t n = (int32_t) std::max<llama_pos>(0, dp.pos0 - r_orig);
 
             const int32_t n_draft_req = (dp.n_max > 0) ? std::min(params.n_max, dp.n_max) : params.n_max;
             const int32_t n_draft = std::min(n_draft_req, single_block_max);
@@ -2848,7 +2864,7 @@ public:
             const int32_t n_block_tokens = n_draft + (sample_from_anchor ? 0 : 1);
 
             // all blocks share one decode: a block that does not fit in the draft context fails every sequence's draft
-            if ((uint64_t) dp.pos0 + n_block_tokens > llama_n_ctx_seq(ctx_dft)) {
+            if ((uint64_t) n + n_block_tokens > llama_n_ctx_seq(ctx_dft)) {
                 continue;
             }
 
@@ -3251,7 +3267,7 @@ public:
                     if (tree_pass2_env && two_pass_enabled && !sam_extended_main4 && nodes[4].weight >= 0.15f &&
                         cal_main[4] >= tree_p2_tail_floor &&
                         is_valid_tok(nodes[4].tok) && n_draft_req_vec[seq_id] > 5) {
-                        const int32_t p2_pos0 = (int32_t) dp.pos0 + 5;
+                        const int32_t p2_pos0 = (int32_t) std::max<llama_pos>(0, dp.pos0 - (((size_t) seq_id < rewind_origin.size()) ? rewind_origin[seq_id] : 0)) + 5;
                         const int32_t rem_ctx = (int32_t) std::min<uint64_t>(5,
                             llama_n_ctx_seq(ctx_dft) > (uint64_t) p2_pos0 ? (llama_n_ctx_seq(ctx_dft) - (uint64_t) p2_pos0) : 0);
                         const int32_t p2_len = std::clamp<int32_t>(std::min<int32_t>(n_draft_req_vec[seq_id] - 5, rem_ctx), 0, 5);
@@ -5760,7 +5776,8 @@ static int32_t common_speculative_sam_burst_skip_l() {
 // Stores 2 inline transitions per state with an unordered_map overflow pool for high out-degree
 // states so 128K tokens (<= 262,144 states) fits comfortably under 32 MiB.
 struct dsv41_sam {
-    static constexpr size_t  MAX_TOKENS         = 131072;
+    // i555 (Segmented SAM-1M): scale suffix automaton capacity to 1M tokens for 256K-1M context (allocates lazily)
+    static constexpr size_t  MAX_TOKENS         = 1048576;
     static constexpr size_t  MAX_STATES         = MAX_TOKENS * 2;
     static constexpr int32_t MAX_LINK_PROP_HOPS = 128;
 

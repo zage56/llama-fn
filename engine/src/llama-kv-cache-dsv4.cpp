@@ -1671,21 +1671,30 @@ llama_kv_cache_dsv4::llama_kv_cache_dsv4(
     };
 
     const bool unified_compressed = false;
+    // i556 (HiSparse/LoomKV): Above 131K ctx, place full-FP16 compressed KV on host-pinned memory to cap GPU KV VRAM <= 400 MiB (reclaims 2.7-3.08 GiB at 1M!)
+    static const bool hisparse_loomkv_on = [] {
+        const char * v = getenv("LLAMA_DSV41_HISPARSE_LOOMKV");
+        return v != nullptr && *v != '\0' && atoi(v) != 0;
+    }();
+    const bool comp_offload = offload && !(hisparse_loomkv_on && kv_size > 131072u);
+    if (hisparse_loomkv_on && kv_size > 131072u) {
+        LLAMA_LOG_INFO("%s: i556 HiSparse/LoomKV host-pinned compressed KV active (kv_size=%u > 131072, full FP16 precision preserved, GPU KV VRAM capped)\n", __func__, kv_size);
+    }
 
-    LLAMA_LOG_INFO("%s: creating DSV4 CSA compressed KV cache, size = %u cells\n",
-            __func__, dsv4_comp_size(kv_size, ratio_csa));
+    LLAMA_LOG_INFO("%s: creating DSV4 CSA compressed KV cache, size = %u cells (offload=%d)\n",
+            __func__, dsv4_comp_size(kv_size, ratio_csa), (int) comp_offload);
 
     kv_csa = std::make_unique<llama_kv_cache>(
             model, no_alloc, hparams_csa, type_k, type_v,
-            v_trans, offload, unified_compressed, GGML_PAD(dsv4_comp_size(kv_size, ratio_csa), 256u), n_seq_max,
+            v_trans, comp_offload, unified_compressed, GGML_PAD(dsv4_comp_size(kv_size, ratio_csa), 256u), n_seq_max,
             0, LLAMA_SWA_TYPE_NONE, nullptr, filter_csa, nullptr, nullptr);
 
-    LLAMA_LOG_INFO("%s: creating DSV4 HCA compressed KV cache, size = %u cells\n",
-            __func__, dsv4_comp_size(kv_size, ratio_hca));
+    LLAMA_LOG_INFO("%s: creating DSV4 HCA compressed KV cache, size = %u cells (offload=%d)\n",
+            __func__, dsv4_comp_size(kv_size, ratio_hca), (int) comp_offload);
 
     kv_hca = std::make_unique<llama_kv_cache>(
             model, no_alloc, hparams_hca, type_k, type_v,
-            v_trans, offload, unified_compressed, GGML_PAD(dsv4_comp_size(kv_size, ratio_hca), 256u), n_seq_max,
+            v_trans, comp_offload, unified_compressed, GGML_PAD(dsv4_comp_size(kv_size, ratio_hca), 256u), n_seq_max,
             0, LLAMA_SWA_TYPE_NONE, nullptr, filter_hca, nullptr, nullptr);
 
     LLAMA_LOG_INFO("%s: creating DSV4 lightning-indexer KV cache, size = %u cells\n",

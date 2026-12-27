@@ -1514,14 +1514,76 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
             GGML_ASSERT(!pick_blk || cand_pin->ne[0] == n_blk);
             GGML_ASSERT(!use_blk  || cand_n_comp == n_comp);
 
+            static const bool wavekv_haar_on = [] {
+                const char * v = getenv("LLAMA_DSV41_WAVEKV_HAAR");
+                return v != nullptr && *v != '\0' && atoi(v) != 0;
+            }();
             ggml_tensor * ik_p = fused_idx ? nullptr : ggml_permute(ctx0, ik, 0, 2, 1, 3);
             std::vector<ggml_tensor *> parts_top_k;
             std::vector<ggml_tensor *> parts_sel;
+            if (wavekv_haar_on && !use_blk && !pick_blk && fused_idx && n_stream == 1 && n_tok == 1 && n_comp > 65536) {
+                // i556 (WaveKV Haar-DWT Coarse Block Indexer on L2/8/14/20 for >64K context, 16x less ik scan at 1M!)
+                const int64_t hb = 16;
+                const int64_t n_hb = n_comp / hb;
+                const int64_t n_trim = n_hb * hb;
+                ggml_tensor * ik_tr = ggml_cont(ctx0, ggml_view_2d(ctx0, ik, n_idx_embd, n_trim, ik->nb[2], 0));
+                ggml_tensor * ik_blk = ggml_reshape_3d(ctx0, ik_tr, n_idx_embd, hb, n_hb);
+                ggml_tensor * ik_coarse = ggml_scale(ctx0, ggml_sum_rows(ctx0, ggml_cont(ctx0, ggml_permute(ctx0, ik_blk, 1, 0, 2, 3))), 1.0f / (float) hb);
+                ik_coarse = ggml_reshape_4d(ctx0, ik_coarse, n_idx_embd, 1, n_hb, 1);
+                ggml_tensor * m_coarse = ggml_pool_1d(ctx0, ggml_reshape_2d(ctx0, ggml_cast(ctx0, ggml_view_2d(ctx0, ci.kq_mask, n_trim, 1, ci.kq_mask->nb[1], 0), GGML_TYPE_F32), n_trim, 1), GGML_OP_POOL_MAX, hb, hb, 0);
+                m_coarse = ggml_reshape_4d(ctx0, ggml_cast(ctx0, m_coarse, GGML_TYPE_F16), n_hb, 1, 1, 1);
+                ggml_tensor * sc_c = ggml_lightning_indexer(ctx0, iq, ik_coarse, iw, m_coarse);
+                const int64_t k_hb = std::min<int64_t>(n_hb, std::max<int64_t>(256, (hparams.indexer_top_k * 2 + hb - 1) / hb));
+                ggml_tensor * top_hb = ggml_top_k(ctx0, sc_c, k_hb);
+                const int64_t n_fine = k_hb * hb;
+                ggml_tensor * hb_f32 = ggml_scale(ctx0, ggml_cast(ctx0, ggml_reshape_2d(ctx0, top_hb, 1, k_hb), GGML_TYPE_F32), (float) hb);
+                ggml_tensor * offs_h = ggml_arange(ctx0, 0.0f, (float) hb, 1.0f);
+                ggml_tensor * pos_hf = ggml_clamp(ctx0, ggml_add(ctx0, ggml_repeat_4d(ctx0, hb_f32, hb, k_hb, 1, 1), offs_h), 0.0f, (float) (n_comp - 1));
+                ggml_tensor * pos_hi = ggml_cast(ctx0, ggml_reshape_1d(ctx0, pos_hf, n_fine), GGML_TYPE_I32);
+                ggml_tensor * ik_2d_h = ggml_view_2d(ctx0, ik, n_idx_embd, n_comp, ik->nb[2], 0);
+                ggml_tensor * ik_fine = ggml_reshape_4d(ctx0, ggml_get_rows(ctx0, ik_2d_h, pos_hi), n_idx_embd, 1, n_fine, 1);
+                ggml_tensor * m_fine = ggml_reshape_4d(ctx0, ggml_get_rows(ctx0, ggml_reshape_2d(ctx0, ggml_cont(ctx0, ci.kq_mask), 1, n_comp), pos_hi), n_fine, 1, 1, 1);
+                if (m_fine->type != GGML_TYPE_F16) { m_fine = ggml_cast(ctx0, m_fine, GGML_TYPE_F16); }
+                ggml_tensor * sc_f = ggml_lightning_indexer(ctx0, iq, ik_fine, iw, m_fine);
+                ggml_tensor * loc_tk = ggml_top_k(ctx0, sc_f, std::min<int64_t>(n_fine, hparams.indexer_top_k));
+                ggml_tensor * pos_tbl_h = ggml_reshape_2d(ctx0, ggml_reshape_1d(ctx0, pos_hf, n_fine), 1, n_fine);
+                ggml_tensor * glob_tk_h = ggml_cast(ctx0, ggml_reshape_4d(ctx0, ggml_get_rows(ctx0, pos_tbl_h, ggml_reshape_1d(ctx0, loc_tk, loc_tk->ne[0])), loc_tk->ne[0], 1, 1, 1), GGML_TYPE_I32);
+                parts_top_k.push_back(glob_tk_h);
+            } else
             for (int64_t t0 = 0; t0 < n_tok; t0 += chunk) {
                 const int64_t nc = std::min(chunk, n_tok - t0);
                 const auto rows = [&](ggml_tensor * t) {
                     return ggml_view_4d(ctx0, t, t->ne[0], nc, 1, n_stream, t->nb[1], t->nb[2], t->nb[3], t0*t->nb[1]);
                 };
+                static const bool cand_sel_2stage_on = [] {
+                    const char * v = getenv("LLAMA_DSV41_CAND_SEL_2STAGE");
+                    return v == nullptr || *v == '\0' || atoi(v) != 0;
+                }();
+                // i554: Exact 2-stage cand_sel gather on L24/28/32/36 when n_comp > 2 * (k_b * bs) (64K..1M ctx -> up to 64x less ik scan!)
+                const bool do_2stage_cand = cand_sel_2stage_on && use_blk && fused_idx && n_stream == 1 && nc == 1 &&
+                    cand_sel != nullptr && n_comp > cand_sel->ne[0] * bs * 2;
+                if (do_2stage_cand) {
+                    ggml_tensor * bsel = ggml_cont(ctx0, rows(cand_sel)); // [k_b, 1, 1, 1] I32
+                    const int64_t k_b  = bsel->ne[0];
+                    const int64_t n_sub = k_b * bs;
+                    // Expand block ids b -> global row indices clamp(b*bs + 0..bs-1, 0, n_comp-1) in exact F32 (exact up to 2^24)
+                    ggml_tensor * b_f32 = ggml_scale(ctx0, ggml_cast(ctx0, ggml_reshape_2d(ctx0, bsel, 1, k_b), GGML_TYPE_F32), (float) bs);
+                    ggml_tensor * offs  = ggml_arange(ctx0, 0.0f, (float) bs, 1.0f);
+                    ggml_tensor * pos_f = ggml_clamp(ctx0, ggml_add(ctx0, ggml_repeat_4d(ctx0, b_f32, bs, k_b, 1, 1), offs), 0.0f, (float) (n_comp - 1));
+                    ggml_tensor * pos_i = ggml_cast(ctx0, ggml_reshape_1d(ctx0, pos_f, n_sub), GGML_TYPE_I32);
+                    ggml_tensor * ik_2d = ggml_view_2d(ctx0, ik, n_idx_embd, n_comp, ik->nb[2], 0);
+                    ggml_tensor * ik_sub = ggml_reshape_4d(ctx0, ggml_get_rows(ctx0, ik_2d, pos_i), n_idx_embd, 1, n_sub, 1);
+                    ggml_tensor * m_1d  = ggml_reshape_2d(ctx0, ggml_cont(ctx0, rows(ci.kq_mask)), 1, n_comp);
+                    ggml_tensor * m_sub = ggml_reshape_4d(ctx0, ggml_get_rows(ctx0, m_1d, pos_i), n_sub, 1, 1, 1);
+                    if (m_sub->type != GGML_TYPE_F16) { m_sub = ggml_cast(ctx0, m_sub, GGML_TYPE_F16); }
+                    ggml_tensor * score_sub = ggml_lightning_indexer(ctx0, iq, ik_sub, iw, m_sub);
+                    cb(score_sub, "idx_score_2stage", il);
+                    ggml_tensor * local_tk = ggml_top_k(ctx0, score_sub, std::min<int64_t>(n_sub, hparams.indexer_top_k));
+                    ggml_tensor * pos_tbl  = ggml_reshape_2d(ctx0, ggml_reshape_1d(ctx0, pos_f, n_sub), 1, n_sub);
+                    ggml_tensor * glob_tk  = ggml_cast(ctx0, ggml_reshape_4d(ctx0, ggml_get_rows(ctx0, pos_tbl, ggml_reshape_1d(ctx0, local_tk, local_tk->ne[0])), local_tk->ne[0], 1, 1, 1), GGML_TYPE_I32);
+                    parts_top_k.push_back(glob_tk);
+                    continue;
+                }
                 ggml_tensor * score = nullptr;
                 if (fused_idx) {
                     score = ggml_lightning_indexer(ctx0, iq, ik, iw, ci.kq_mask);
