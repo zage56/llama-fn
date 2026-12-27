@@ -72,6 +72,10 @@ UBATCH_SIZE="${UBATCH_SIZE:-2048}"
 VRAM_RESERVE_MIB="${VRAM_RESERVE_MIB:-2500}"
 RAM_RESERVE_MIB="${RAM_RESERVE_MIB:-16384}"
 export LLAMA_VRAM_DYNAMIC="${LLAMA_VRAM_DYNAMIC:-1}"
+# i546 (D-P1-07 Almond CPU/NVMe Wake): keep Xeon cores on performance governor & NVMe APST awake
+if [[ "${LLAMA_ALMOND_WAKE:-0}" == "1" && -x /home/helium/llama-fn/scripts/almond_wake.sh ]]; then
+    /home/helium/llama-fn/scripts/almond_wake.sh enable >/dev/null 2>&1 || true
+fi
 if (( VRAM_RESERVE_MIB < 2400 )); then
     echo "Error: VRAM_RESERVE_MIB ($VRAM_RESERVE_MIB) violates hard 2400 MiB safety floor" >&2
     exit 1

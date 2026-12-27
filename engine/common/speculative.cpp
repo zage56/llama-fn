@@ -6303,9 +6303,15 @@ common_params common_base_params_to_speculative(const common_params & params) {
             result.cpuparams       = params_spec.cpuparams;
             result.cpuparams_batch = params_spec.cpuparams_batch.n_threads > 0 ? params_spec.cpuparams_batch : params_spec.cpuparams;
         }
-        // Avoid busy-spinning ctx_dft worker threads against ctx_tgt on 1-split draft graphs
-        result.cpuparams.poll       = 0;
-        result.cpuparams_batch.poll = 0;
+        // i544: Optional spin-poll on DSpark 3L CPU workers (LLAMA_DSPARK_POLL=1 -> 50) to cut futex wakeup latency
+        const uint32_t dspark_poll = [] {
+            const char * v = getenv("LLAMA_DSPARK_POLL");
+            if (!v || !*v) { return 0u; }
+            const int iv = atoi(v);
+            return iv <= 0 ? 0u : (uint32_t) std::clamp(iv == 1 ? 50 : iv, 1, 100);
+        }();
+        result.cpuparams.poll       = dspark_poll;
+        result.cpuparams_batch.poll = dspark_poll;
     }
 
     result.cache_type_k  = params_spec.cache_type_k;

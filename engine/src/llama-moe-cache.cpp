@@ -3403,6 +3403,11 @@ struct llama_moe_cache::impl {
     const int32_t exact_fill_max   = [] { const char * v = getenv("LLAMA_MOE_CACHE_EXACT_FILL_MAX");   return v && *v ? atoi(v) : 2; }();
     const float   exact_min_crf    = [] { const char * v = getenv("LLAMA_MOE_CACHE_EXACT_MIN_CRF");    return v && *v ? std::max(0.0f, (float) atof(v)) : 3.0f; }();
     const float   exact_vict_ratio = [] { const char * v = getenv("LLAMA_MOE_CACHE_EXACT_VICT_RATIO"); return v && *v ? std::max(0.0f, (float) atof(v)) : 1.60f; }();
+    // i544: DSpark unfrozen exact gating + pinned ram_ring H2D (opt-in; pairs with LLAMA_DSPARK_NUMA_STRIPE=1)
+    const int32_t dspark_exact_fill_max   = [] { const char * v = getenv("LLAMA_DSPARK_EXACT_FILL_MAX");   return v && *v ? atoi(v) : -1; }();
+    const float   dspark_exact_min_crf    = [] { const char * v = getenv("LLAMA_DSPARK_EXACT_MIN_CRF");    return v && *v ? std::max(0.0f, (float) atof(v)) : 0.50f; }();
+    const float   dspark_exact_vict_ratio = [] { const char * v = getenv("LLAMA_DSPARK_EXACT_VICT_RATIO"); return v && *v ? std::max(0.0f, (float) atof(v)) : 1.10f; }();
+    const bool    dspark_ram_ring         = [] { const char * v = getenv("LLAMA_DSPARK_RAM_RING");         return v && *v && atoi(v) != 0; }();
     int32_t ubatch_exact_fills = 0;
     // i327: SP-MoE Async Lookahead RAM->VRAM Pre-Staging budgets & cutoff-layer policy
     const int32_t la_vram_max    = [] { const char * v = getenv("LLAMA_MOE_LA_VRAM_MAX"); return v && *v ? std::max(0, atoi(v)) : 1; }();
@@ -6945,6 +6950,13 @@ struct llama_moe_cache::impl {
                 }
             }
         }
+        if (!no_alloc && is_draft_model && dspark_ram_ring) {
+            for (const group & g : groups) {
+                if (g.n_slots > 0 && !devices[g.id].ram_ring.ready()) {
+                    devices[g.id].ram_ring.init(devices[g.id].backend, devices[g.id].numa_node);
+                }
+            }
+        }
 
         if (!no_alloc) {
             for (group & g : groups) {
@@ -9426,7 +9438,7 @@ struct llama_moe_cache::impl {
             [&](int32_t il_g) { return is_supergraph_layer(il_g); });
         const int32_t g_zero = (g.n_slots >= (int32_t) g.layers.size() * g.lru.n_expert || sg_only_g) ? 0 : n_zero;
         const uint8_t * draft_only_ptr = nullptr;
-        if (scan_resist && scan_verify_ubatch && has_cpu && n_tok > 1 && n_tok <= 32 && g_zero > 0) {
+        if (!is_draft_model && scan_resist && scan_verify_ubatch && has_cpu && n_tok > 1 && n_tok <= 32 && g_zero > 0) {
             scan_draft_only.assign((size_t) n_expert_model, 1);
             // i313/i324: Exempt anchor token 0 AND any Wired-RAM expert hit by >= 2 tokens in the verify batch (0 heap allocs/layer)
             scan_hit_cnt.assign((size_t) n_expert_model, 0);
@@ -9464,34 +9476,37 @@ struct llama_moe_cache::impl {
         // i346: Extend no_ssd_fill to n_tok <= 32 so prompt eval routed via Tier-2 RAM never flushes VRAM with cold SSD misses
         const bool no_ssd_fill = !is_draft_model && ram_active && has_cpu && g_zero > 0 &&
             !is_supergraph_layer(il) && !is_full_resident_layer(il) && n_tok <= 32;
-        const bool exact_gating = !is_draft_model && exact_fill_max >= 0 && has_cpu && g_zero > 0 &&
+        const int32_t eff_exact_fill_max   = is_draft_model ? dspark_exact_fill_max   : exact_fill_max;
+        const float   eff_exact_min_crf    = is_draft_model ? dspark_exact_min_crf    : exact_min_crf;
+        const float   eff_exact_vict_ratio = is_draft_model ? dspark_exact_vict_ratio : exact_vict_ratio;
+        const bool exact_gating = eff_exact_fill_max >= 0 && has_cpu && g_zero > 0 &&
             !is_supergraph_layer(il) && n_tok <= 32 && g.lru.n_filled == g.lru.capacity();
         // i333 + i372 + i424: Spread RAM->VRAM promotion across heavy layers; burst-refill up to exact_fill_max+8 (10)
         // via async ram_ring (zero SSD I/O) when post-borrow slots are open or layer il is below its AdapMoE target.
         const bool fast_ram_h2d = ram_active && !g.banks.empty() && !l.experts.empty() &&
                                   g.banks[0]->type == l.experts[0]->type;
-        const bool burst_refill = fast_ram_h2d &&
+        const bool burst_refill = !is_draft_model && fast_ram_h2d &&
             g.lru.adap_alloc && il >= 0 && il < (int32_t) g.lru.target_layer.size() &&
             g.lru.n_res_layer[il] < g.lru.target_layer[il];
         const int32_t eff_ub_cap_raw = burst_refill
-            ? (exact_fill_max + 8)
-            : (fast_ram_h2d ? (exact_fill_max + (n_tok >= 4 ? 2 : 1)) : exact_fill_max);
+            ? (eff_exact_fill_max + 8)
+            : (fast_ram_h2d ? (eff_exact_fill_max + (n_tok >= 4 ? 2 : 1)) : eff_exact_fill_max);
         // i477 + i486 (S6 W-TinyLFU): cap per-step H2D promotions to <= 8 (fast domain warm-up without thrash)
         static const int32_t tinylfu_max_promo = [] {
             const char * v = getenv("LLAMA_MOE_TINYLFU_MAX_PROMO");
             return (v != nullptr && *v != '\0') ? std::clamp(atoi(v), 1, 16) : 8;
         }();
-        const int32_t eff_ub_cap = (g.lru.tinylfu_enable && !burst_refill)
+        const int32_t eff_ub_cap = (!is_draft_model && g.lru.tinylfu_enable && !burst_refill)
             ? std::min<int32_t>(eff_ub_cap_raw, tinylfu_max_promo)
             : eff_ub_cap_raw;
         const int32_t rem_fills = std::max<int32_t>(0, eff_ub_cap - ubatch_exact_fills);
         const int32_t layer_max_fills = !exact_gating ? 0 :
-            (ubatch_exact_fills >= exact_fill_max ? std::min<int32_t>(1, rem_fills) : rem_fills);
+            (ubatch_exact_fills >= eff_exact_fill_max ? std::min<int32_t>(1, rem_fills) : rem_fills);
         const moe_cache_lru::exact_gate gate {
             exact_gating,
             layer_max_fills,
-            exact_min_crf,
-            exact_vict_ratio,
+            eff_exact_min_crf,
+            eff_exact_vict_ratio,
             &exact_gate_fills,
             &exact_gate_to_cpu,
             &exact_gate_no_ram,
@@ -10331,7 +10346,11 @@ struct llama_moe_cache::impl {
             }
         }
         std::vector<ram_load_item> ram_loads;
-        if (has_cpu) {
+        static const bool zero_doorbell_on = [] {
+            const char * v = getenv("LLAMA_MOE_ZERO_DOORBELL");
+            return v != nullptr && atoi(v) != 0;
+        }();
+        if (has_cpu && (!zero_doorbell_on || !cpu.empty() || !l.cpu_experts.empty())) {
             int32_t * cpu_map = (int32_t *) l.cpu_map->data;
             for (int32_t e : l.cpu_experts) {
                 cpu_map[e] = -1;
@@ -10836,6 +10855,8 @@ struct llama_moe_cache::impl {
                 const uint8_t * src = (const uint8_t *) w->data + (size_t) fills[i].expert * w->nb[2];
                 if (reader) {
                     uploads.push_back({ bank, (size_t) fills[i].slot * dst_sz, src, n * expert_size });
+                } else if (is_draft_model && dspark_ram_ring && ring.ready() && !(bank->flags & GGML_TENSOR_FLAG_WHT32)) {
+                    ram_h2d_ops.push_back({ bank, (size_t) fills[i].slot * dst_sz, src, n * expert_size });
                 } else {
                     ggml_backend_tensor_set_async(backend, bank, src, (size_t) fills[i].slot * dst_sz, n * expert_size);
                 }
@@ -11061,10 +11082,11 @@ struct llama_moe_cache::impl {
             LLAMA_LOG_INFO("llama_moe_cache: i398 Tideway (excl=%d, d2h=%d): ram_releases = %zu, d2h_wb = %zu, d2h_skip = %zu\n",
                 (int) tideway_exclusive, (int) tideway_d2h, tideway_ram_releases, tideway_d2h_wb, tideway_d2h_skip);
         }
-        if (exact_fill_max >= 0 && (exact_gate_fills > 0 || exact_gate_to_cpu > 0)) {
+        const int32_t log_ef = is_draft_model ? dspark_exact_fill_max : exact_fill_max;
+        if (log_ef >= 0 && (exact_gate_fills > 0 || exact_gate_to_cpu > 0)) {
             LLAMA_LOG_INFO("llama_moe_cache: exact gated fills (max=%d/ub, min_crf=%.2f, vict_ratio=%.2f, n_zero=%d): "
                 "promoted = %zu, cpu = %zu (not_in_ram = %zu, low_crf = %zu, capped = %zu)\n",
-                exact_fill_max, exact_min_crf, exact_vict_ratio, n_zero,
+                log_ef, is_draft_model ? dspark_exact_min_crf : exact_min_crf, is_draft_model ? dspark_exact_vict_ratio : exact_vict_ratio, n_zero,
                 exact_gate_fills, exact_gate_to_cpu, exact_gate_no_ram, exact_gate_low_crf, exact_gate_capped);
         }
         const size_t tail_admitted = ssd_tail_async_admitted.load(std::memory_order_relaxed);

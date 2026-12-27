@@ -359,7 +359,13 @@ struct common_sampler * common_sampler_init(
         }
     }
 
-    if (params.mirostat == 0) {
+    const bool pure_greedy_backend = params.backend_sampling && params.mirostat == 0 &&
+        params.temp <= 0.0f && params.dynatemp_range == 0.0f && params.n_probs == 0 &&
+        params.penalty_repeat == 1.0f && params.penalty_freq == 0.0f && params.penalty_present == 0.0f &&
+        params.dry_multiplier == 0.0f && !grmr && !rbudget && samplers.empty();
+    if (pure_greedy_backend) {
+        samplers.push_back(llama_sampler_init_greedy());
+    } else if (params.mirostat == 0) {
 
         bool use_adaptive_p = false; // see below
 

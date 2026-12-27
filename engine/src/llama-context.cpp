@@ -700,6 +700,7 @@ llama_context::~llama_context() {
     // when training, ggml_opt allocates extra buffers through the scheduler, so the sizes no longer match the expectation
     if (!model.no_alloc() && !opt_ctx) {
         if (vram_gov.has_active_slice() && moe_cache != nullptr && !backend_ptrs.empty()) {
+        ggml_backend_sched_set_external_buffer(sched.get(), backend_ptrs[0], nullptr, nullptr, 0);
         moe_cache->restore_after_prefill(backend_ptrs[0]);
         vram_gov.clear_active_slice();
         int64_t free_mib = -1, tot_mib = -1;
@@ -929,7 +930,8 @@ void llama_context::sched_reserve() {
     // i405: Dynamic Prefill <-> Decode VRAM Handoff (opt-in via LLAMA_VRAM_DYNAMIC=1)
     // Measure worst-case PP compute size first (0 bytes allocated), then bind sched's GPU buffer
     // to the top of llama_moe_cache's VRAM arena so PP scratch doesn't permanently consume ~5.3 GiB.
-    if (vram_gov.is_enabled() && moe_cache != nullptr && !model.no_alloc() && !backend_ptrs.empty()) {
+    if (vram_gov.is_enabled() && moe_cache != nullptr && !model.no_alloc() && !backend_ptrs.empty() &&
+        model.arch != LLM_ARCH_DFLASH && model.hparams.n_layer() > 8) {
         std::vector<size_t> measure_sizes(backend_ptrs.size(), 0);
         if (graph_reserve(n_tokens, n_seqs, n_outputs_pp, mctx.get(), /*no_alloc=*/true, measure_sizes.data()) != nullptr &&
             measure_sizes[0] > 0) {
@@ -2005,7 +2007,14 @@ bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
     if (sampler && can_offload) {
         auto * buft = ggml_backend_dev_buffer_type(model.dev_output());
 
-        sampler->iface->backend_init(sampler, buft, cparams.n_outputs_max_per_seq);
+        if (!sampler->iface->backend_init(sampler, buft, cparams.n_outputs_max_per_seq)) {
+            LLAMA_LOG_WARN("%s: sampler '%s' for seq_id = %d backend_init failed; using CPU\n", __func__, llama_sampler_name(sampler), seq_id);
+            if (sampling.samplers.count(seq_id) > 0) {
+                sched_need_reserve = true;
+            }
+            sampling.samplers.erase(seq_id);
+            return false;
+        }
 
         sampling.samplers[seq_id] = sampler;
 

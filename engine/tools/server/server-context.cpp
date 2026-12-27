@@ -2715,6 +2715,16 @@ private:
             const bool need_pre_sample_logits = (task.params.sampling.n_probs > 1 && !task.params.post_sampling_probs) ||
                                                 (task.params.sampling.n_probs > 0 &&  task.params.post_sampling_probs);
 
+            static const bool env_backend_sampling = [] {
+                const char * v = getenv("LLAMA_BACKEND_SAMPLING");
+                return v != nullptr && atoi(v) != 0;
+            }();
+            if (env_backend_sampling && !need_pre_sample_logits && task.type != SERVER_TASK_TYPE_TTS &&
+                task.params.sampling.grammar.empty() && task.params.sampling.reasoning_budget_tokens < 0 &&
+                !task.params.sampling.reasoning_control && !(ctx_dft != nullptr && task.params.sampling.temp > 0.0f) &&
+                !(sink.thr > 0.0f)) {
+                task.params.sampling.backend_sampling = true;
+            }
             bool use_backend_sampling = task.params.sampling.backend_sampling;
 
             // TODO: getting pre sampling logits is not yet supported with backend sampling
@@ -7166,7 +7176,7 @@ private:
                 const bool ban_deer_close_s = slot.deer_probe_tok != LLAMA_TOKEN_NULL &&
                     (deer_post_exit_s || (quality_guard_enabled && slot.regime.active_mod.mask_think_close));
                 // i429 + i430.1: Keep smpl_save whenever B3 can cut (including xml_defect/bad_close inside <think>)
-                const bool need_b3_clone = quality_guard_enabled && vocab_risk.built() && !is_tree && !slot.spec_is_replay;
+                const bool need_b3_clone = quality_guard_enabled && vocab_risk.built() && !slot.spec_is_replay;
                 smpl_save.reset((use_ckpt_tgt || guard_slot || need_b3_clone || ban_deer_close_s) ? common_sampler_clone(slot.smpl.get()) : nullptr);
 
                 GGML_ASSERT(spec_i_batch.size() == n_draft + 1);
@@ -7259,7 +7269,7 @@ private:
                                     accepted.push_back(repl);
                                     if (is_tree && won_nodes.size() > t + 1) { won_nodes.resize(t + 1); }
                                     common_sampler_accept(smpl_try.get(), repl, /* accept_grammar = */ true);
-                                    slot.smpl = std::move(smpl_try);
+                                    common_sampler_copy(smpl_try.get(), slot.smpl.get());
                                 }
                             }
                             break;
@@ -7272,7 +7282,7 @@ private:
                 const size_t n_acc_pre_b3 = accepted.size() > 0 ? (accepted.size() - 1) : 0;
                 // Phase 2B (i412.5 + i423.5 + i429 B3): Zero-extra-pass logit-margin oracle & coalesced speculative cut.
                 // Skip 129K logit scan inside <think> where crit_flip/prose_flip are inactive (check xml_defect/bad_close on v_acc in O(1)).
-                if (quality_guard_enabled && vocab_risk.built() && !is_tree && !slot.spec_is_replay &&
+                if (quality_guard_enabled && vocab_risk.built() && !slot.spec_is_replay &&
                     synth_probs.empty() && accepted.size() > 1) {
                     const int64_t t_ns_b30 = server_non_sched_timers_on() ? ggml_time_us() : 0;
                     int32_t step_skips[16] = {};
@@ -7282,7 +7292,7 @@ private:
                     int32_t t_star = -1;
                     for (size_t t = 0; t < accepted.size(); ++t) {
                         const llama_token v_acc = accepted[t];
-                        const int32_t u_idx = spec_i_batch[t] - off;
+                        const int32_t u_idx = spec_i_batch[is_tree ? won_nodes[t] : t] - off;
                         if (t >= 1 && u_idx >= 0 && u_idx < 16) {
                             // i452: Always check structural XML/stray-</think> defects even when step_skips == 0
                             // (catches ROUTE_BIAS-induced missing quotes / stray </think> at 0.00ms O(1) cost).
@@ -7294,7 +7304,23 @@ private:
                                 t_star = (int32_t) t;
                                 break;
                             }
-                            if (step_skips[u_idx] > 0 && !sim.in_think) {
+                            if (slot.smpl_use_backend && step_skips[u_idx] > 0 && !sim.in_think) {
+                                llama_token v1 = LLAMA_TOKEN_NULL;
+                                float p1 = 0.0f;
+                                llama_get_sampled_pre_prob_ith(slot.ctx_tgt, u_idx, &v1, &p1);
+                                if (v1 == LLAMA_TOKEN_NULL) { v1 = v_acc; }
+                                const uint16_t f1 = (v1 >= 0 && (size_t) v1 < vocab_risk.flags.size()) ? vocab_risk.flags[v1] : (uint16_t) VF_NONE;
+                                const TokenRisk r1 = vocab_risk.classify_candidate((int32_t) t, v1, sim.active_mod.regime_id);
+                                const bool xml_defect = is_malformed_xml_attr_transition(sim, vocab_risk, v1);
+                                const bool bad_close = ((f1 & VF_THINK_CLOSE) && sim.active_mod.mask_think_close) ||
+                                    ((f1 & VF_ARTIFACT_END) != 0);
+                                const bool crit_flip = (p1 > 0.0f && p1 < 0.76f) && (r1 == RISK_CRITICAL);
+                                const bool prose_flip = step_skips[u_idx] >= 2 && (p1 > 0.0f && p1 < 0.67f);
+                                if (crit_flip || prose_flip || xml_defect || bad_close) {
+                                    t_star = (int32_t) t;
+                                    break;
+                                }
+                            } else if (!slot.smpl_use_backend && step_skips[u_idx] > 0 && !sim.in_think) {
                                 const float * lg = llama_get_logits_ith(slot.ctx_tgt, u_idx);
                                 if (lg != nullptr && n_vocab >= 2) {
                                     float z1 = -1e30f, z2 = -1e30f;
@@ -7323,8 +7349,11 @@ private:
                     }
                     if (t_star >= 1) {
                         accepted.resize((size_t) t_star);
+                        if (is_tree && won_nodes.size() > (size_t) t_star) {
+                            won_nodes.resize((size_t) t_star);
+                        }
                         if (smpl_save) {
-                            slot.smpl.reset(common_sampler_clone(smpl_save.get()));
+                            common_sampler_copy(smpl_save.get(), slot.smpl.get());
                             for (llama_token tk : accepted) {
                                 common_sampler_accept(slot.smpl.get(), tk, /* accept_grammar = */ true);
                             }

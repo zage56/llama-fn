@@ -2379,6 +2379,16 @@ static bool ggml_sched_try_zero_d2d(ggml_backend_sched_t sched, int bid, ggml_ba
     return backend->iface.cpy_tensor_async(backend, backend, &z, dst);
 }
 
+static bool ggml_sched_is_engram_wait_split(const struct ggml_backend_sched_split * split) {
+    if (split->graph.n_nodes != 1) { return false; }
+    const struct ggml_tensor * n0 = split->graph.nodes[0];
+    if (n0 == NULL || n0->data == NULL || n0->op != GGML_OP_MAP_CUSTOM2) { return false; }
+    if (strncmp(n0->name, "engram_rows", 11) != 0) { return false; }
+    struct ggml_map_custom2_op_params p;
+    memcpy(&p, n0->op_params, sizeof(p));
+    return p.fun != NULL && p.n_tasks == 1;
+}
+
 static bool ggml_sched_is_empty_moe_cpu_split(const struct ggml_backend_sched_split * split) {
     if (split->graph.n_nodes < 2) {
         return false;
@@ -2986,6 +2996,51 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
             t_mark = ggml_time_us();
         }
 
+        static const bool engram_no_drain_on = [] {
+            const char * v = getenv("LLAMA_MOE_ENGRAM_NO_DRAIN");
+            return v != NULL && atoi(v) != 0;
+        }();
+        const bool is_engram_no_drain = engram_no_drain_on && !sched->callback_eval && kind == 0 &&
+            sched->prefetch_split != split_id && ggml_sched_is_engram_wait_split(split);
+        if (is_engram_no_drain) {
+            struct ggml_tensor * n0 = split->graph.nodes[0];
+            bool engram_alias_overlap = false;
+            if (sched->async_cpu != NULL) {
+                const uintptr_t n0_lo = (uintptr_t) n0->data;
+                const uintptr_t n0_hi = n0_lo + ggml_nbytes(n0);
+                auto overlaps_t = [&](const struct ggml_tensor * tt) -> bool {
+                    if (tt == NULL || tt->data == NULL) { return false; }
+                    const uintptr_t lo = (uintptr_t) tt->data;
+                    const uintptr_t hi = lo + ggml_nbytes(tt);
+                    return lo < n0_hi && n0_lo < hi;
+                };
+                std::lock_guard<std::mutex> lk(sched->async_cpu->mtx);
+                for (int ri = 0; ri < sched->async_cpu->count && !engram_alias_overlap; ++ri) {
+                    const auto & it = sched->async_cpu->ring[(sched->async_cpu->head + ri) % ggml_sched_async_cpu::kRingCap];
+                    if (it.split_id < 0) { continue; }
+                    const struct ggml_backend_sched_split * asp = &splits[it.split_id];
+                    for (int ii = 0; ii < asp->n_inputs && !engram_alias_overlap; ++ii) {
+                        struct ggml_tensor * inp = asp->inputs[ii];
+                        if (overlaps_t(inp) || overlaps_t(tensor_copy(inp, asp->backend_id, sched->cur_copy))) {
+                            engram_alias_overlap = true;
+                        }
+                    }
+                    for (int ni = 0; ni < asp->graph.n_nodes && !engram_alias_overlap; ++ni) {
+                        if (overlaps_t(asp->graph.nodes[ni])) { engram_alias_overlap = true; }
+                    }
+                }
+            }
+            if (!engram_alias_overlap) {
+                struct ggml_map_custom2_op_params p;
+                memcpy(&p, n0->op_params, sizeof(p));
+                p.fun(n0, n0->src[0], n0->src[1], 0, 1, p.userdata);
+                ggml_backend_sched_prefetch_inputs(sched, split_id);
+                cur.b_comp[split_backend_id] += lap(cur.comp[kind]);
+                prev_backend_id = split_backend_id;
+                continue;
+            }
+        }
+
         // ensure the previous split's async work has completed before we start
         // this split, the allocator may have reused buffer regions across splits
         if (split->n_inputs == 0 && prev_backend_id >= 0 && prev_backend_id != split_backend_id) {
@@ -3011,6 +3066,8 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         }();
         static const bool async_cpu_ring_on = [] {
             const char * v = getenv("LLAMA_ASYNC_CPU_RING");
+            const char * v2 = getenv("LLAMA_ASYNC_RING_OVERLAP");
+            if (v2 != nullptr && *v2 != '\0') { return atoi(v2) != 0; }
             return v == nullptr || atoi(v) != 0;
         }();
         uint64_t deferred_wait_seq = 0;
