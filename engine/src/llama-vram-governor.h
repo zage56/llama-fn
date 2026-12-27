@@ -41,6 +41,9 @@ public:
     // Record boot-measured worst-case prefill compute VRAM requirement
     void   set_prefill_bytes(size_t bytes) { prefill_req_bytes = bytes; }
     size_t prefill_bytes() const { return prefill_req_bytes; }
+    void   set_tier_bytes(size_t b64, size_t b128) { tier64_req_bytes = b64; tier128_req_bytes = b128; }
+    size_t tier64_bytes() const { return tier64_req_bytes; }
+    size_t tier128_bytes() const { return tier128_req_bytes; }
 
     // Track active borrowed prefill slice
     void                    set_active_slice(const llama_vram_slice & s);
@@ -59,6 +62,8 @@ private:
     bool              enabled           = false;
     int64_t           reserve_mib       = 2400;
     size_t            prefill_req_bytes = 0;
+    size_t            tier64_req_bytes  = 0;
+    size_t            tier128_req_bytes = 0;
     llama_vram_regime cur_regime        = LLAMA_VRAM_REGIME_DECODE;
     llama_vram_slice  cur_slice         = {};
     uint64_t          borrow_count      = 0;

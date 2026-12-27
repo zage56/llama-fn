@@ -322,6 +322,8 @@ struct common_speculative_impl {
 
     virtual void record_verify(llama_seq_id /*seq_id*/, double /*verify_ms*/, uint16_t /*n_rows*/, uint16_t /*n_accepted*/, const float * /*slot_y*/, size_t /*n_y*/, uint16_t /*n_acc_gate*/ = UINT16_MAX) {}
 
+    virtual void recycle_observe(llama_token /*prev_tok*/, const llama_token * /*next_topk*/, int32_t /*k*/) {}
+
     virtual void clear_pending_calib(llama_seq_id /*id_seq*/) {}
 
     virtual void set_burst_active(llama_seq_id /*seq_id*/, bool /*active*/) {}
@@ -1977,6 +1979,124 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
     bool  dspark_gate      = false;
     float two_pass_thresh  = 0.40f;
 
+    // i544 (D-P1-13 Token Recycling, arXiv:2408.08696): <2 MB (1.25 MiB) L3-resident host adjacency matrix
+    // storing top-k target verification candidates per token to graft zero-cost draft continuations into B<=8 tree.
+    struct TokenRecycleMatrix {
+        static constexpr size_t kBuckets = 32768;
+        static constexpr int    kWidth   = 8;
+        struct row_t {
+            llama_token key     = LLAMA_TOKEN_NULL;
+            uint16_t    hits    = 0;
+            uint16_t    n_valid = 0;
+            llama_token next[kWidth] = {};
+        };
+        std::vector<row_t> rows;
+        uint64_t n_obs    = 0;
+        uint64_t n_grafts = 0;
+        bool     enabled  = [] {
+            const char * v = getenv("LLAMA_TOKEN_RECYCLE");
+            return v == nullptr || *v == '\0' || std::atoi(v) != 0;
+        }();
+        bool     saguaro_on = [] {
+            const char * v = getenv("LLAMA_SAGUARO_TREE");
+            return v == nullptr || *v == '\0' || std::atoi(v) != 0;
+        }();
+        struct bi_row_t {
+            uint64_t    key  = 0;
+            llama_token next = LLAMA_TOKEN_NULL;
+            uint16_t    hits = 0;
+        };
+        std::vector<bi_row_t> bi_rows;
+        llama_token last_prev = LLAMA_TOKEN_NULL;
+        void observe_bigram(llama_token p2, llama_token p1, llama_token nxt) {
+            if (!saguaro_on || p2 < 0 || p1 < 0 || nxt < 0) { return; }
+            if (bi_rows.empty()) { bi_rows.resize(kBuckets); }
+            const uint64_t key = (((uint64_t)(uint32_t)p2) << 32) | (uint64_t)(uint32_t)p1;
+            uint64_t h = key ^ (key >> 33); h *= 0xff51afd7ed558ccdULL; h ^= (h >> 33);
+            bi_row_t & r = bi_rows[(size_t)(h & (kBuckets - 1))];
+            if (r.key != key || r.next != nxt) { r.key = key; r.next = nxt; r.hits = 1; }
+            else if (r.hits < 65000) { r.hits++; }
+        }
+        bool query_bigram(llama_token p2, llama_token p1, llama_token & out_tok) const {
+            if (!saguaro_on || bi_rows.empty() || p2 < 0 || p1 < 0) { return false; }
+            const uint64_t key = (((uint64_t)(uint32_t)p2) << 32) | (uint64_t)(uint32_t)p1;
+            uint64_t h = key ^ (key >> 33); h *= 0xff51afd7ed558ccdULL; h ^= (h >> 33);
+            const bi_row_t & r = bi_rows[(size_t)(h & (kBuckets - 1))];
+            if (r.key == key && r.hits >= 2 && r.next >= 0) { out_tok = r.next; return true; }
+            return false;
+        }
+
+        static inline size_t bucket_of(llama_token tok) {
+            uint64_t x = (uint64_t) (uint32_t) tok;
+            x = (x ^ (x >> 16)) * 0x45d9f3bu;
+            x = x ^ (x >> 16);
+            return (size_t) (x & (kBuckets - 1));
+        }
+
+        void ensure_init() {
+            if (rows.empty() && enabled) {
+                rows.resize(kBuckets);
+            }
+        }
+
+        void observe(llama_token prev, const llama_token * topk, int32_t k) {
+            if (!enabled || prev < 0 || topk == nullptr || k <= 0) {
+                return;
+            }
+            ensure_init();
+            row_t & r = rows[bucket_of(prev)];
+            const int32_t n = std::min<int32_t>(k, kWidth);
+            if (r.key != prev) {
+                r.key     = prev;
+                r.hits    = 1;
+                r.n_valid = (uint16_t) n;
+                for (int32_t i = 0; i < n; ++i) { r.next[i] = topk[i]; }
+            } else {
+                if (r.hits < 65000) { r.hits++; }
+                if (n >= 2) {
+                    r.n_valid = (uint16_t) n;
+                    for (int32_t i = 0; i < n; ++i) { r.next[i] = topk[i]; }
+                } else {
+                    // Move-to-front single accepted transition while preserving remaining recycled candidates
+                    const llama_token t0 = topk[0];
+                    int32_t found = -1;
+                    for (int32_t i = 0; i < (int32_t) r.n_valid; ++i) {
+                        if (r.next[i] == t0) { found = i; break; }
+                    }
+                    const int32_t shift_end = (found >= 0) ? found : std::min<int32_t>(r.n_valid, kWidth - 1);
+                    for (int32_t i = shift_end; i > 0; --i) { r.next[i] = r.next[i - 1]; }
+                    r.next[0] = t0;
+                    if (found < 0 && r.n_valid < kWidth) { r.n_valid++; }
+                }
+            }
+            if (n > 0 && last_prev >= 0) {
+                observe_bigram(last_prev, prev, topk[0]);
+            }
+            last_prev = prev;
+            n_obs++;
+        }
+
+        bool query_top1(llama_token prev, uint16_t min_hits, llama_token & out_tok) const {
+            if (!enabled || rows.empty() || prev < 0) { return false; }
+            const row_t & r = rows[bucket_of(prev)];
+            if (r.key == prev && r.hits >= min_hits && r.n_valid > 0) {
+                out_tok = r.next[0];
+                return true;
+            }
+            return false;
+        }
+
+        bool contains_cand(llama_token prev, llama_token cand, uint16_t min_hits) const {
+            if (!enabled || rows.empty() || prev < 0) { return false; }
+            const row_t & r = rows[bucket_of(prev)];
+            if (r.key != prev || r.hits < min_hits) { return false; }
+            for (int32_t i = 0; i < (int32_t) r.n_valid; ++i) {
+                if (r.next[i] == cand) { return true; }
+            }
+            return false;
+        }
+    } token_recycle;
+
     // i304: Online calibration of DSpark's already-sigmoided confidence head (dspark.cpp:403, 597)
     struct DraftCalib {
         static constexpr int kPos  = 15;
@@ -2635,6 +2755,10 @@ public:
         }
     }
 
+    void recycle_observe(llama_token prev_tok, const llama_token * next_topk, int32_t k) override {
+        token_recycle.observe(prev_tok, next_topk, k);
+    }
+
     void set_burst_active(llama_seq_id seq_id, bool active) override {
         if (seq_id >= 0 && (size_t) seq_id < burst_active.size()) {
             burst_active[seq_id] = active;
@@ -3181,6 +3305,57 @@ public:
                         }
                     }
 
+                    // i544 (D-P1-13 Token Recycling): 0.0 ms host adjacency-matrix graft into free slots nodes[27..29]
+                    // when Pass-2 didn't fire and SAM didn't extend main[4], plus fork0 empirical prior reinforcement.
+                    bool recycle_attached = false;
+                    if (token_recycle.enabled && !token_recycle.rows.empty()) {
+                        if (is_valid_tok(nodes[5].tok) && nodes[5].tok != nodes[0].tok &&
+                            token_recycle.contains_cand(dp.id_last, nodes[5].tok, 2)) {
+                            nodes[5].weight = std::max(nodes[5].weight, (1.0f - cal_main[0]) * 0.45f);
+                        }
+                        if (!sam_extended_main4 && nodes[4].children[0] < 0 && nodes[4].weight >= 0.12f &&
+                            is_valid_tok(nodes[4].tok) && n_draft_req_vec[seq_id] > 5) {
+                            llama_token prev_r = nodes[3].tok;
+                            llama_token cur_r = nodes[4].tok;
+                            float pw_r = nodes[4].weight;
+                            int32_t r_added = 0;
+                            for (int32_t j = 0; j < 3; ++j) {
+                                llama_token nxt = LLAMA_TOKEN_NULL;
+                                const bool got = token_recycle.query_bigram(prev_r, cur_r, nxt) ||
+                                                 token_recycle.query_top1(cur_r, 2, nxt);
+                                if (!got || !is_valid_tok(nxt) || nxt == cur_r) {
+                                    break;
+                                }
+                                const float rc = std::max(0.25f, 0.55f - 0.10f * (float) j);
+                                pw_r *= rc;
+                                const int8_t nid = (int8_t) (27 + j);
+                                const int8_t pid = (j == 0) ? (int8_t) 4 : (int8_t) (27 + j - 1);
+                                nodes[nid] = {
+                                    /* .id       = */ nid,
+                                    /* .parent   = */ pid,
+                                    /* .depth    = */ (int8_t) (6 + j),
+                                    /* .branch   = */ 0,
+                                    /* .tok      = */ nxt,
+                                    /* .conf     = */ rc,
+                                    /* .weight   = */ pw_r,
+                                    /* .children = */ { (int8_t) -1, (int8_t) -1, (int8_t) -1 },
+                                };
+                                if (j == 0) {
+                                    nodes[4].children[0] = nid;
+                                } else {
+                                    nodes[27 + j - 1].children[0] = nid;
+                                }
+                                prev_r = cur_r;
+                                cur_r = nxt;
+                                r_added++;
+                            }
+                            if (r_added > 0) {
+                                recycle_attached = true;
+                                token_recycle.n_grafts += (uint64_t) r_added;
+                            }
+                        }
+                    }
+
                     // i318/i354/i422/i430/i436/i437/i447.1: Fixed-bucket B in {6, 8} depth-first expert-coherent speculative tree
                     // Cap to <= 7 draft nodes (B_real <= 8 == MMVQ_MAX_BATCH_SIZE on RDNA4 MXFP4 -> 100% HIP graph capture, 2 buckets = 164 graphs).
                     // Stay in B=6 bucket on low-confidence steps (nodes[4].weight < 0.15 and no SAM) to avoid CPU MoE inflation.
@@ -3202,7 +3377,7 @@ public:
                     }();
                     // B=6 -> B=8 costs ~1.7 ms total (~0.85 ms/node -> break-even survival ~0.033); avoid starving fork0/main[4].
                     const float tree_min_w = tree_min_w_env;
-                    const bool pass2_active = is_valid_tok(nodes[27].tok) && std::isfinite(nodes[27].weight) && nodes[27].weight >= 0.10f;
+                    const bool pass2_active = is_valid_tok(nodes[27].tok) && std::isfinite(nodes[27].weight) && nodes[27].weight >= 0.10f && !recycle_attached;
                     const bool fork0_active = tree_fork0_b8 && !pass2_active &&
                                               is_valid_tok(nodes[5].tok) && nodes[5].tok != nodes[0].tok &&
                                               std::isfinite(nodes[5].weight) && nodes[5].weight >= std::max(tree_fork0_min_w, tree_min_w) &&
@@ -3211,9 +3386,18 @@ public:
                     const bool verb_sam_b16 = tree_verb_b16 && !sam_from_session &&
                                               sam_match_len >= 12 && sam_extended_main4 && sam_n_added >= 2 &&
                                               n_draft_req_vec[seq_id] >= 8;
-                    const bool low_conf_b6  = (!pass2_active && !fork0_active && sam_root_nid < 0 && sam_n_added == 0 &&
-                                               (!std::isfinite(nodes[4].weight) || nodes[4].weight < 0.15f));
-                    const int32_t max_nodes = std::min<int32_t>(verb_sam_b16 ? 15 : (low_conf_b6 ? 5 : 7), n_draft_req_vec[seq_id]);
+                    static const bool specfit_snell_on = [] { const char * v = getenv("LLAMA_DSPARK_SPECFIT_SNELL"); return v != nullptr && *v != '\0' && std::atoi(v) != 0; }();
+                    const bool no_aux_branch = (!pass2_active && !fork0_active && sam_root_nid < 0 && sam_n_added == 0);
+                    const bool low_conf_b6  = no_aux_branch && (!std::isfinite(nodes[4].weight) || nodes[4].weight < 0.15f);
+                    int32_t target_nodes = verb_sam_b16 ? 15 : (low_conf_b6 ? 5 : 7);
+                    // i550 (SpecFit x SnellContract): Empirical coupon-collector contraction B in {3,4,6,8} on high-entropy prose
+                    if (specfit_snell_on && no_aux_branch && !verb_sam_b16) {
+                        const float w1 = std::isfinite(nodes[1].weight) ? nodes[1].weight : 0.0f;
+                        const float w2 = std::isfinite(nodes[2].weight) ? nodes[2].weight : 0.0f;
+                        if (w1 < 0.10f && w2 < 0.03f) { target_nodes = 3; }
+                        else if (w2 < 0.08f)          { target_nodes = 4; }
+                    }
+                    const int32_t max_nodes = std::min<int32_t>(target_nodes, n_draft_req_vec[seq_id]);
                     std::priority_queue<heap_item> pq;
                     std::vector<int8_t> selected;
                     selected.reserve((size_t) std::max<int32_t>(0, max_nodes));
@@ -3225,7 +3409,10 @@ public:
                         // i447: Suppress shallow wide forks (fork1: 10..13, fork2: 14..16) that inflate unique CPU MoE experts;
                         // gate fork0 (5..9) to high-EV steps when Pass-2 didn't fire.
                         if (nid >= 10 && nid <= 16) {
-                            return;
+                            if (!(specfit_snell_on && nid == 10 && !pass2_active && nodes[0].weight >= 0.55f &&
+                                  nodes[10].weight >= 0.14f && nodes[10].weight > nodes[4].weight)) {
+                                return;
+                            }
                         }
                         if (nid >= 5 && nid <= 9 && (pass2_active || nodes[5].weight < tree_fork0_min_w)) {
                             return;
@@ -3262,6 +3449,20 @@ public:
                                 push_node(ch);
                             }
                         }
+                    }
+
+                    // i550 (D-P1-08/20 AM-05 Renewal-Rate Optimal Stopping): exact E[acc](m)/(dspark+c_pava[m]) at m=6 vs m_full
+                    static const bool renewal_stop_on = [] { const char * v = getenv("LLAMA_DSPARK_RENEWAL_STOP"); return v == nullptr || *v == '\0' || std::atoi(v) != 0; }();
+                    if (renewal_stop_on && !verb_sam_b16 && selected.size() > 5 && selected.size() <= 7 &&
+                        dspark_gate && gate_cost.pava_enabled && gate_cost.warm_steps >= 8) {
+                        double e_6 = 1.0;
+                        for (size_t i = 0; i < 5; ++i) { e_6 += std::clamp((double) nodes[selected[i]].weight, 0.0, 1.0); }
+                        double e_full = e_6;
+                        for (size_t i = 5; i < selected.size(); ++i) { e_full += std::clamp((double) nodes[selected[i]].weight, 0.0, 1.0); }
+                        const int m_full = (int) selected.size() + 1;
+                        const double t_6    = gate_cost.dspark_pass_ms + gate_cost.c_pava[6];
+                        const double t_full = gate_cost.dspark_pass_ms + gate_cost.c_pava[m_full];
+                        if (t_6 > 1.0 && t_full > 1.0 && (e_6 / t_6) > (e_full / t_full)) { selected.resize(5); }
                     }
 
                     std::sort(selected.begin(), selected.end(), [&](int8_t a, int8_t b) {
@@ -7429,6 +7630,15 @@ void common_speculative_clear_pending_calib(struct common_speculative * spec, ll
 
     for (auto & impl : spec->impls) {
         impl->clear_pending_calib(id_seq);
+    }
+}
+
+void common_speculative_recycle_observe(struct common_speculative * spec, llama_token prev_tok, const llama_token * next_topk, int32_t k) {
+    if (spec == nullptr || prev_tok < 0 || next_topk == nullptr || k <= 0) {
+        return;
+    }
+    for (auto & impl : spec->impls) {
+        impl->recycle_observe(prev_tok, next_topk, k);
     }
 }
 

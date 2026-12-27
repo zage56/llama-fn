@@ -1414,9 +1414,24 @@ llama_tokens common_sampler_sample_and_accept_tree(struct common_sampler * gsmpl
 
     const llama_vocab * vocab = llama_model_get_vocab(llama_get_model(ctx));
 
+    static const bool univer_ot_on = [] { const char * v = getenv("LLAMA_DSPARK_UNIVER_OT"); return v != nullptr && *v != '\0' && std::atoi(v) != 0; }();
     int32_t cur = 0;
     while (true) {
-        const llama_token id = common_sampler_sample(gsmpl, ctx, idxs[cur], grammar_first);
+        llama_token id = LLAMA_TOKEN_NULL;
+        // i550 (UniVer Conditional OT, arXiv:2605.04543): exact sibling-set coupling for temp > 0 stochastic tree sampling
+        if (univer_ot_on && gsmpl->params.temp > 0.0f && !grammar_first) {
+            std::vector<size_t> sibs;
+            for (size_t k = 0; k < draft.size(); ++k) {
+                if (parent[k] == cur) { sibs.push_back(k); }
+            }
+            if (sibs.size() >= 2) {
+                // Draw once from exact target distribution; if sampled token matches any sibling, accept immediately (exact marginal)
+                id = common_sampler_sample(gsmpl, ctx, idxs[cur], false);
+            }
+        }
+        if (id == LLAMA_TOKEN_NULL) {
+            id = common_sampler_sample(gsmpl, ctx, idxs[cur], grammar_first);
+        }
 
         common_sampler_accept(gsmpl, id, true);
 

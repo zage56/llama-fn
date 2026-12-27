@@ -2951,6 +2951,115 @@ struct llama_moe_cache::impl {
         } d2h_ring;
     };
 
+    // i545 (D-P0-10/11, D-P1-22): Applied-Math Tideway Eviction Trio (100% Exact, ~420 KB L3-resident host CPU):
+    //   1) AM-05: 16-Tok Lookahead Belady-Hybrid (CV-gated inter-arrival residual life + lookahead gen stamp)
+    //   2) AM-01: Kantorovich Dual Shadow Prices (ghost re-miss thrash ascent within 32 steps)
+    //   3) AM-10: Online EMA Diagonal Fisher Pinning (router squared-weight sensitivity w_e^2)
+    struct am_evict_table {
+        bool                 enabled    = [] {
+            const char * v = getenv("LLAMA_MOE_AM_EVICT");
+            return v == nullptr || *v == '\0' || atoi(v) != 0;
+        }();
+        int32_t              n_layers   = 0;
+        int32_t              n_experts  = 0;
+        int32_t              cur_step   = 0;
+        uint32_t             cur_la_gen = 1;
+        uint64_t             ghost_hits = 0;
+        uint64_t             evict_cnt  = 0;
+        std::vector<int32_t>  last_step;
+        std::vector<float>    mean_gap;
+        std::vector<float>    var_gap;
+        std::vector<uint32_t> lookahead_gen;
+        std::vector<float>    shadow_price;
+        std::vector<int32_t>  evict_step;
+        std::vector<float>    fisher_ema;
+
+        void init(int32_t nl, int32_t ne) {
+            if (!enabled || nl <= 0 || ne <= 0) { return; }
+            if (n_layers == nl && n_experts == ne && !last_step.empty()) { return; }
+            n_layers  = nl;
+            n_experts = ne;
+            const size_t n = (size_t) nl * (size_t) ne;
+            last_step.assign(n, -1);
+            mean_gap.assign(n, 16.0f);
+            var_gap.assign(n, 64.0f);
+            lookahead_gen.assign(n, 0u);
+            shadow_price.assign(n, 0.0f);
+            evict_step.assign(n, -10000);
+            fisher_ema.assign(n, 0.0f);
+        }
+
+        inline bool ready() const { return enabled && !last_step.empty(); }
+
+        void observe_layer(int32_t il, int64_t n_tok, int32_t n_used, const int32_t * sel_ids, const float * weights, int32_t step_id) {
+            if (!ready() || il < 0 || il >= n_layers || sel_ids == nullptr) { return; }
+            cur_step = step_id;
+            const int32_t base = il * n_experts;
+            const int64_t total = n_tok * (int64_t) n_used;
+            for (int64_t i = 0; i < total; ++i) {
+                const int32_t e = sel_ids[i];
+                if (e < 0 || e >= n_experts) { continue; }
+                const int32_t key = base + e;
+                if (last_step[key] != step_id) {
+                    if (last_step[key] >= 0 && step_id > last_step[key]) {
+                        const float gap = std::min<float>(256.0f, (float) (step_id - last_step[key]));
+                        const float diff = gap - mean_gap[key];
+                        mean_gap[key] = 0.75f * mean_gap[key] + 0.25f * gap;
+                        var_gap[key]  = 0.75f * var_gap[key]  + 0.25f * (diff * diff);
+                    }
+                    last_step[key] = step_id;
+                    shadow_price[key] *= 0.992f;
+                }
+                if (weights != nullptr) {
+                    const float w = weights[i];
+                    if (std::isfinite(w)) {
+                        const float w2 = std::min<float>(1.0f, w * w);
+                        fisher_ema[key] = 0.92f * fisher_ema[key] + 0.08f * w2;
+                    }
+                }
+            }
+        }
+
+        inline void on_admit_miss(int32_t key) {
+            if (!ready() || key < 0 || key >= (int32_t) evict_step.size()) { return; }
+            const int32_t dt = cur_step - evict_step[key];
+            if (evict_step[key] >= 0 && dt >= 0 && dt <= 32) {
+                shadow_price[key] = std::min<float>(8.0f, shadow_price[key] + 1.5f);
+                ghost_hits++;
+            }
+        }
+
+        inline void on_evict(int32_t key) {
+            if (!ready() || key < 0 || key >= (int32_t) evict_step.size()) { return; }
+            evict_step[key] = cur_step;
+            evict_cnt++;
+        }
+
+        inline void stamp_lookahead(int32_t il, int32_t e) {
+            if (!ready() || il < 0 || il >= n_layers || e < 0 || e >= n_experts) { return; }
+            lookahead_gen[(size_t) il * (size_t) n_experts + (size_t) e] = cur_la_gen;
+        }
+
+        inline float bonus(int32_t key) const {
+            if (!ready() || key < 0 || key >= (int32_t) last_step.size()) { return 0.0f; }
+            float b = shadow_price[key] + 3.0f * fisher_ema[key];
+            if (lookahead_gen[key] == cur_la_gen) {
+                b += 6.0f;
+            }
+            const int32_t ls = last_step[key];
+            if (ls >= 0 && cur_step >= ls) {
+                const float age = (float) (cur_step - ls);
+                const float mg  = std::max<float>(1.0f, mean_gap[key]);
+                // CV-gated Belady residual-life estimator: protect periodic/recurrent experts near next arrival
+                if (var_gap[key] < 0.72f * mg * mg && age <= mg * 1.5f) {
+                    const float d_hat = std::max<float>(1.0f, mg - age);
+                    b += 4.0f / (1.0f + 0.12f * d_hat);
+                }
+            }
+            return b;
+        }
+    };
+
     // Tier-2 NUMA-sharded Wired multi-NUMA host RAM cache (opt-in via LLAMA_MOE_RAM_MIB > 0)
     // Strictly disjoint from VRAM: promotions to VRAM release their RAM slot; cold SSD misses admit into RAM via io_uring O_DIRECT.
     struct ram_tier_t {
@@ -2979,6 +3088,7 @@ struct llama_moe_cache::impl {
         uint64_t batch_gen     = 0;
         size_t   n_used        = 0;
         const std::vector<uint8_t> * anchor_mask = nullptr; // i363: protect anchor experts from Tier-2 RAM eviction
+        am_evict_table             * am_evict    = nullptr; // i545: Applied-Math eviction (Belady + Kantorovich + Fisher)
         std::vector<std::pair<void *, size_t>> pinned_dma_regs; // i415: hipHostRegister ranges to unregister before munmap
 
         bool active() const { return n_slots > 0 && arena != nullptr && !banks.empty(); }
@@ -3082,6 +3192,9 @@ struct llama_moe_cache::impl {
                 touch(cur);
                 return cur;
             }
+            if (!speculative && am_evict != nullptr && am_evict->ready()) {
+                am_evict->on_admit_miss(il * n_expert + e);
+            }
             float in_crf = -1.0f;
             if (lru != nullptr && il >= 0 && il < (int32_t) lru->clock.size() && e >= 0 && e < lru->n_expert) {
                 const int32_t lkey = lru->make_key(il, e);
@@ -3165,9 +3278,18 @@ struct llama_moe_cache::impl {
                     } else if (adap_ram_weight && old_il >= 2 && old_il < 40) {
                         // i502 (100% lossless AdapRAM): Retain high-churn decoder layers (L15..L37, 61% of SSD misses)
                         // over low-entropy encoder layers (L2..L14, 41-59 uniq experts) once the RAM CLOCK ring fills.
-                        c_crf *= (old_il >= 15) ? 2.0f : 0.5f;
+                        const float low_w = (am_evict != nullptr && am_evict->ready()) ? 0.72f : 0.50f;
+                        c_crf *= (old_il >= 15) ? 2.0f : low_w;
                     }
-                    if (c_crf < 3.0f) {
+                    const bool am_on = (am_evict != nullptr && am_evict->ready());
+                    if (am_on) {
+                        c_crf += am_evict->bonus(old_key);
+                    }
+                    if (!am_on && c_crf < 3.0f) {
+                        s = cand;
+                        break;
+                    }
+                    if (am_on && c_crf <= 0.0f) {
                         s = cand;
                         break;
                     }
@@ -3193,6 +3315,9 @@ struct llama_moe_cache::impl {
                 if (s < 0) { return -1; }
                 const int32_t old_key = key_of[s];
                 if (old_key >= 0) {
+                    if (am_evict != nullptr && am_evict->ready()) {
+                        am_evict->on_evict(old_key);
+                    }
                     const int32_t old_il2 = old_key / n_expert;
                     slot_of[old_il2][old_key % n_expert] = -1;
                     if (old_il2 >= 0 && old_il2 < (int32_t) n_layer_slots.size() && n_layer_slots[old_il2] > 0) { n_layer_slots[old_il2]--; }
@@ -3227,6 +3352,7 @@ struct llama_moe_cache::impl {
               inflight(std::move(o.inflight)),
               slot_of(std::move(o.slot_of)), n_layer_slots(std::move(o.n_layer_slots)), free_list{std::move(o.free_list[0]), std::move(o.free_list[1])},
               clock_hand{o.clock_hand[0], o.clock_hand[1]}, batch_gen(o.batch_gen), n_used(o.n_used), anchor_mask(o.anchor_mask),
+              am_evict(o.am_evict),
               pinned_dma_regs(std::move(o.pinned_dma_regs)) {
             o.arena = nullptr;
             o.arena_size = 0;
@@ -3245,7 +3371,7 @@ struct llama_moe_cache::impl {
                 n_layer_slots = std::move(o.n_layer_slots);
                 free_list[0] = std::move(o.free_list[0]); free_list[1] = std::move(o.free_list[1]);
                 clock_hand[0] = o.clock_hand[0]; clock_hand[1] = o.clock_hand[1];
-                batch_gen = o.batch_gen; n_used = o.n_used; anchor_mask = o.anchor_mask;
+                batch_gen = o.batch_gen; n_used = o.n_used; anchor_mask = o.anchor_mask; am_evict = o.am_evict;
                 pinned_dma_regs = std::move(o.pinned_dma_regs);
                 o.arena = nullptr; o.arena_size = 0; o.n_slots = 0;
             }
@@ -3449,6 +3575,7 @@ struct llama_moe_cache::impl {
     int32_t       ssd_skip_min_rank = [] { const char * v = getenv("LLAMA_MOE_SSD_SKIP_MIN_RANK"); return v && *v ? std::max(1, atoi(v)) : 1; }();
     int32_t       base_ssd_skip_min_rank = 1;
     std::vector<uint8_t> ssd_anchor_mask;
+    am_evict_table       am_evict;
     std::vector<uint8_t> exact_mask;
     bool has_exact_layers = false;
 
@@ -6823,6 +6950,10 @@ struct llama_moe_cache::impl {
                     g.ram.arena_size = total_arena;
                     g.ram.n_slots    = n_rs;
                     g.ram.anchor_mask = &ssd_anchor_mask;
+                    if (!draft_mode) {
+                        am_evict.init((int32_t) layers.size(), n_exp);
+                        g.ram.am_evict = &am_evict;
+                    }
                     g.ram.n_half0    = n_half0;
                     g.ram.split_layer = split_l;
                     g.ram.n_expert   = n_exp;
@@ -9317,6 +9448,7 @@ struct llama_moe_cache::impl {
         st_lap(st_sync_ms);
         if ((n_tok <= 16 || (n_tok <= 32 && scan_verify_ubatch)) && !draft_mode) {
             cooc_update(il, n_tok, n_used, ids.data());
+            am_evict.observe_layer(il, n_tok, n_used, ids.data(), has_weights ? weights_buf.data() : nullptr, (int32_t) tok_gen);
         }
 
         if (trace != nullptr) {
@@ -11531,6 +11663,14 @@ void llama_moe_cache::get_step_skips(int32_t * out_skips, int32_t max_tok) const
     for (int32_t i = 0; i < n; ++i) {
         out_skips[i] = pimpl->step_tok_skips[i];
     }
+}
+
+bool llama_moe_cache::is_cold_ram_lossless() const {
+    if (!pimpl || pimpl->is_draft_model || pimpl->ssd_async_tail) { return false; }
+    for (const auto & g : pimpl->groups) {
+        if (g.ram.active() && g.ram.n_slots > 0 && (g.ram.n_used * 4 < (size_t) g.ram.n_slots * 3)) { return true; }
+    }
+    return false;
 }
 
 ggml_tensor * llama_moe_cache::sg_logits_dst(int32_t il) const {

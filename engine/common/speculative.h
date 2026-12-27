@@ -122,6 +122,9 @@ void common_speculative_accept(common_speculative * spec, llama_seq_id, uint16_t
 // record target verification latency and per-slot empirical acceptance labels for adaptive draft-width gating
 void common_speculative_record_verify(struct common_speculative * spec, llama_seq_id id_seq, double verify_ms, uint16_t n_rows, uint16_t n_accepted, const float * slot_y, size_t n_y, uint16_t n_acc_gate = UINT16_MAX);
 
+// i544 (D-P1-13 Token Recycling): harvest top-k target candidate next-tokens into <2 MB host adjacency matrix
+void common_speculative_recycle_observe(struct common_speculative * spec, llama_token prev_tok, const llama_token * next_topk, int32_t k);
+
 // clear pending DSpark calibration metadata for a sequence (e.g. on SAM skip or checkpoint rollback)
 void common_speculative_clear_pending_calib(struct common_speculative * spec, llama_seq_id id_seq);
 

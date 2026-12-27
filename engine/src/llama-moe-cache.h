@@ -92,6 +92,7 @@ public:
     // i409.5/i411.5/i412.5 (Phase 2 B1/B2/B3): Per-token structural risk mask + CARE tau_mass + step skip telemetry
     void    set_token_risk_mask(const uint8_t * risk, int32_t n_tok, float tau_mass_base);
     void    get_step_skips(int32_t * out_skips, int32_t max_tok) const;
+    bool    is_cold_ram_lossless() const;
     // Periodic decode working-set refresh: returns true if Super-Graph topology flipped (caller must rebuild graph)
     bool begin_decode_step(int64_t n_tokens, int64_t n_outputs, const int32_t * tokens = nullptr, uint32_t n_seqs_unq = 1);
     // Zero-graph-flip shadow-logit async refresh: GPU destination for unbiased router logits + post-step async D2H

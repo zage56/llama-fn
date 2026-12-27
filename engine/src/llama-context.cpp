@@ -936,11 +936,28 @@ void llama_context::sched_reserve() {
         if (graph_reserve(n_tokens, n_seqs, n_outputs_pp, mctx.get(), /*no_alloc=*/true, measure_sizes.data()) != nullptr &&
             measure_sizes[0] > 0) {
             const size_t pp_bytes = GGML_PAD(measure_sizes[0] + (16ULL << 20), 1ULL << 20);
+            // i551 (ElasticBorrow-4Tier): measure exact ROCm0 compute scratch for <=64 & <=128 tok prompts BEFORE borrowing
+            static const bool borrow_4t_boot = [] { const char * v = getenv("LLAMA_VRAM_BORROW_4TIER"); return v == nullptr || *v == '\0' || atoi(v) != 0; }();
+            size_t b64 = 0, b128 = 0;
+            if (borrow_4t_boot && n_tokens > 128) {
+                std::vector<size_t> m64(backend_ptrs.size(), 0), m128(backend_ptrs.size(), 0);
+                if (graph_reserve(64, n_seqs, std::min<uint32_t>(64, n_outputs_pp), mctx.get(), /*no_alloc=*/true, m64.data()) != nullptr && m64[0] > 0) {
+                    b64 = GGML_PAD(m64[0] + (32ULL << 20), 1ULL << 20);
+                }
+                if (graph_reserve(128, n_seqs, std::min<uint32_t>(128, n_outputs_pp), mctx.get(), /*no_alloc=*/true, m128.data()) != nullptr && m128[0] > 0) {
+                    b128 = GGML_PAD(m128[0] + (32ULL << 20), 1ULL << 20);
+                }
+            }
             const llama_vram_slice slice = moe_cache->borrow_for_prefill(backend_ptrs[0], pp_bytes);
             if (slice.valid() &&
                 ggml_backend_sched_set_external_buffer(sched.get(), backend_ptrs[0], slice.buf, slice.base_ptr, slice.size)) {
                 vram_gov.set_prefill_bytes(slice.size);
                 vram_gov.set_active_slice(slice);
+                if (b64 > 0 || b128 > 0) {
+                    vram_gov.set_tier_bytes(b64, b128);
+                    LLAMA_LOG_INFO("llama_vram_governor (i551): 4-tier borrow measured: <=64=%.1f MiB, <=128=%.1f MiB, <=512=2816 MiB, full=%.1f MiB\n",
+                        (double) b64 / (1024.0 * 1024.0), (double) b128 / (1024.0 * 1024.0), (double) slice.size / (1024.0 * 1024.0));
+                }
                 LLAMA_LOG_INFO("llama_vram_governor (i405): bound PP compute (%.1f MiB) to top of MoE VRAM cache (0 extra VRAM allocated)\n",
                         (double) slice.size / (1024.0 * 1024.0));
             } else {
@@ -1656,6 +1673,10 @@ void llama_context::moe_cache_get_step_skips(int32_t * out_skips, int32_t max_to
     }
 }
 
+bool llama_context::moe_cache_is_cold_ram_lossless() const {
+    return moe_cache != nullptr && moe_cache->is_cold_ram_lossless();
+}
+
 void llama_context::set_sink_col(int32_t col) {
     const int32_t new_col = col < 0 ? -1 : col;
     if (cparams.sink_col != new_col) {
@@ -2159,9 +2180,15 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             // Regime 1 (17..512 tok): borrow ~2.75 GiB (~157 slots) so ~84% (~14.2+ GiB) warm Tier-1 VRAM stays intact
             // while fitting all <=512-tok PP graphs without falling back to an owned allocation!
             // Regime 2 (>512 tok): borrow full measured -ub 2048 PP compute slice.
-            const size_t tier_bytes = (ubatch.n_tokens <= 512)
-                ? std::min<size_t>(vram_gov.prefill_bytes(), 2816ULL << 20)
-                : vram_gov.prefill_bytes();
+            static const bool borrow_4t_on = [] { const char * v = getenv("LLAMA_VRAM_BORROW_4TIER"); return v == nullptr || *v == '\0' || atoi(v) != 0; }();
+            size_t tier_bytes = vram_gov.prefill_bytes();
+            if (borrow_4t_on && ubatch.n_tokens <= 64 && vram_gov.tier64_bytes() > 0) {
+                tier_bytes = std::min<size_t>(vram_gov.prefill_bytes(), vram_gov.tier64_bytes());
+            } else if (borrow_4t_on && ubatch.n_tokens <= 128 && vram_gov.tier128_bytes() > 0) {
+                tier_bytes = std::min<size_t>(vram_gov.prefill_bytes(), vram_gov.tier128_bytes());
+            } else if (ubatch.n_tokens <= 512) {
+                tier_bytes = std::min<size_t>(vram_gov.prefill_bytes(), 2816ULL << 20);
+            }
             if (!vram_gov.has_active_slice() || vram_gov.active_slice().size < tier_bytes) {
                 const llama_vram_slice slice = moe_cache->borrow_for_prefill(backend_ptrs[0], tier_bytes);
                 if (slice.valid()) {
@@ -5481,6 +5508,10 @@ void llama_moe_cache_get_step_skips(llama_context * ctx, int32_t * out_skips, in
         return;
     }
     ctx->moe_cache_get_step_skips(out_skips, max_tok);
+}
+
+bool llama_moe_cache_cold_ram_active(llama_context * ctx) {
+    return ctx != nullptr && ctx->moe_cache_is_cold_ram_lossless();
 }
 
 void llama_set_sink_col(llama_context * ctx, int32_t col) {

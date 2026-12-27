@@ -4930,7 +4930,11 @@ private:
                 const bool use_ckpt_tgt = ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
                 const bool use_ckpt_dft = ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
 
-                const int n_draft_max = (slot.sink_tries > 0 || slot.loop_break_steps > 0) ? 0 : slot.get_n_draft_max();
+                static const int cold_ram_b_cap = [] { const char * v = getenv("LLAMA_MOE_COLD_RAM_B_CAP"); return v && *v ? std::clamp(atoi(v), 0, 16) : 0; }();
+                int n_draft_max = (slot.sink_tries > 0 || slot.loop_break_steps > 0) ? 0 : slot.get_n_draft_max();
+                if (cold_ram_b_cap >= 2 && n_draft_max > cold_ram_b_cap - 1 && llama_moe_cache_cold_ram_active(slot.ctx_tgt)) {
+                    n_draft_max = cold_ram_b_cap - 1;
+                }
 
                 if (n_draft_max > 0) {
                     GGML_ASSERT(slot.can_speculate());
@@ -7249,6 +7253,21 @@ private:
                 }
                 if (t_ns_vs0 > 0) { slot.ns_vsmpl_ms += (double) (ggml_time_us() - t_ns_vs0) * 1e-3; }
 
+                // i548 (D-P1-13 Token Recycling + EXP-P2-01 Saguaro): 0.00 ms accepted-transition update
+                // (avoids 129K vocab scan & llama_synchronize on temp>0 CPU sampling paths!)
+                if (spec != nullptr && !slot.spec_is_replay && synth_probs.empty() && !accepted.empty()) {
+                    const int32_t n_vocab_r = llama_vocab_n_tokens(vocab);
+                    for (size_t t = 0; t < accepted.size(); ++t) {
+                        const int32_t node_idx = is_tree ? won_nodes[t] : (int32_t) t;
+                        const int32_t row_idx  = spec_i_batch[node_idx] - off;
+                        if (row_idx < 0 || row_idx >= (int32_t) batch.view.tokens.size()) { continue; }
+                        const llama_token src_tok = batch.view.tokens[row_idx].id;
+                        if (src_tok >= 0 && src_tok < n_vocab_r && accepted[t] >= 0 && accepted[t] < n_vocab_r) {
+                            common_speculative_recycle_observe(spec.get(), src_tok, &accepted[t], 1);
+                        }
+                    }
+                }
+
                 // i431.5 + i430.1 + i431.1: Backend-sampling fallback — if any accepted token is stray </think> or guarded EOG, cut & resample
                 if (ban_deer_close_s) {
                     for (size_t t = 0; t < accepted.size(); ++t) {
@@ -7565,10 +7584,15 @@ private:
                         const int32_t dst_idx = linear_inject.add(tok_entry.id, tok_entry.pos[0], tok_entry.seq_id, false);
                         linear_inject.tokens[dst_idx].embd_row = src_row;
                     }
+                    static const bool trt_ovl_on = [] { const char * v = getenv("LLAMA_TRT_OVERLAP_SCHED"); return v != nullptr && *v != '\0' && atoi(v) != 0; }();
                     bool ok_proc = true;
-                    queue_tasks.yield_to_queue([&]() {
+                    if (trt_ovl_on && slots.size() == 1 && slot.stats.n_gen > 4) {
                         ok_proc = common_speculative_process(spec.get(), linear_inject);
-                    });
+                    } else {
+                        queue_tasks.yield_to_queue([&]() {
+                            ok_proc = common_speculative_process(spec.get(), linear_inject);
+                        });
+                    }
                     if (!ok_proc) {
                         throw std::runtime_error("failed to process compacted speculative tree batch");
                     }

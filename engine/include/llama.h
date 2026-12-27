@@ -1259,6 +1259,7 @@ extern "C" {
     // i409.5/i411.5/i412.5 (Phase 2 B1/B2/B3): Per-token structural risk mask + CARE tau_mass + step skip telemetry
     LLAMA_API void llama_moe_cache_set_token_risk_mask(struct llama_context * ctx, const uint8_t * risk, int32_t n_tok, float tau_mass_base);
     LLAMA_API void llama_moe_cache_get_step_skips(struct llama_context * ctx, int32_t * out_skips, int32_t max_tok);
+    LLAMA_API bool llama_moe_cache_cold_ram_active(struct llama_context * ctx);
     // i434: Gate DSpark width-4 tree rollout to Pass-1 only (skip wasted forks on Pass-2/Pass-3 linear chaining)
     LLAMA_API void llama_dspark_set_tree_pass(bool enable);
 

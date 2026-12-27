@@ -133,6 +133,7 @@ struct llama_context {
     void moe_cache_set_dspark_extract_layers(const int32_t * layer_ids, int32_t n_extract);
     void moe_cache_set_token_risk_mask(const uint8_t * risk, int32_t n_tok, float tau_mass_base);
     void moe_cache_get_step_skips(int32_t * out_skips, int32_t max_tok) const;
+    bool moe_cache_is_cold_ram_lossless() const;
     void set_sink_col(int32_t col);
     float get_sink_val_ith(int32_t i);
     void set_embeddings_layer_inp(uint32_t lid, bool enable);
