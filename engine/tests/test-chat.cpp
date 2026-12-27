@@ -9418,6 +9418,12 @@ static void test_deepseek_v4_1_message_fields() {
     assert_equals(std::string("<｜User｜>a\n\n<__media__>\n\nb<｜Assistant｜></think>"),
                   render(R"([{"role": "user", "content": [{"type": "text", "text": "a"}, {"type": "media_marker", "text": "<__media__>"}, {"type": "text", "text": "b"}]}])", true));
 
+    // i540 (D-P0-06): Escape literal <｜deepseek_image｜> in plain text & tool schemas without touching real media_marker parts
+    assert_equals(std::string("<｜User｜>literal <|deepseek_image|> marker"),
+                  render(R"([{"role": "user", "content": "literal <｜deepseek_image｜> marker"}])", false));
+    assert_equals(std::string("<｜User｜>txt <|deepseek_image|>\n\n<｜deepseek_image｜>"),
+                  render(R"([{"role": "user", "content": [{"type": "text", "text": "txt <｜deepseek_image｜>"}, {"type": "media_marker", "text": "<｜deepseek_image｜>"}]}])", false));
+
     for (const auto & [effort, expected] : std::vector<std::pair<std::string, std::string>>{
              { "minimal", "<｜effort=low｜>" }, { "low", "<｜effort=low｜>" }, { "medium", "" },
              { "high", "<｜effort=high｜>" }, { "xhigh", "<｜effort=max｜>" }, { "max", "<｜effort=max｜>" } }) {

@@ -617,23 +617,65 @@ static json render_message_to_json(const std::vector<common_chat_msg> & msgs, co
     return messages_inp_normalizer(c).normalize(messages);
 }
 
+// DeepSeek V4.1: escape literal "<｜deepseek_image｜>" in plain text & tool schemas so user/tool text
+// cannot inject bogus special multimodal image placeholders into tokenization (real media_marker parts are preserved).
+static void escape_deepseek_v4_1_image_str(std::string & s) {
+    static const std::string needle = "<\xef\xbd\x9c" "deepseek_image\xef\xbd\x9c>";
+    static const std::string repl   = "<|deepseek_image|>";
+    size_t pos = 0;
+    while ((pos = s.find(needle, pos)) != std::string::npos) {
+        s.replace(pos, needle.size(), repl);
+        pos += repl.size();
+    }
+}
+
+static void escape_deepseek_v4_1_image_json(json & val) {
+    if (val.is_string()) {
+        std::string s = val.get<std::string>();
+        escape_deepseek_v4_1_image_str(s);
+        val = std::move(s);
+    } else if (val.is_array()) {
+        for (auto & el : val) {
+            escape_deepseek_v4_1_image_json(el);
+        }
+    } else if (val.is_object()) {
+        for (auto && [k, v] : val.items()) {
+            GGML_UNUSED(k);
+            escape_deepseek_v4_1_image_json(v);
+        }
+    }
+}
+
 // DeepSeek V4.1 reads non-OpenAI message keys and joins content blocks with "\n\n" around images,
 // so keep media markers as separate text parts and restore the extra keys
 static json render_message_to_json_deepseek_v4_1(const std::vector<common_chat_msg> & msgs, const jinja::caps & c) {
     json messages = json::array();
     for (const auto & msg : msgs) {
+        common_chat_msg sanitized = msg;
+        escape_deepseek_v4_1_image_str(sanitized.content);
+        escape_deepseek_v4_1_image_str(sanitized.reasoning_content);
+        for (auto & part : sanitized.content_parts) {
+            if (part.type != "media_marker") {
+                escape_deepseek_v4_1_image_str(part.text);
+            }
+        }
+        for (auto & tc : sanitized.tool_calls) {
+            escape_deepseek_v4_1_image_str(tc.name);
+            escape_deepseek_v4_1_image_str(tc.arguments);
+        }
         json jmsg;
-        if (msg.contains_media() && msg.content.empty()) {
-            common_chat_msg typed = msg;
+        if (sanitized.contains_media() && sanitized.content.empty()) {
+            common_chat_msg typed = sanitized;
             for (auto & part : typed.content_parts) {
                 part.type = "text";
             }
             jmsg = typed.to_json_oaicompat(/* concat_typed_text= */ false);
         } else {
-            jmsg = msg.to_json_oaicompat(/* concat_typed_text= */ false);
+            jmsg = sanitized.to_json_oaicompat(/* concat_typed_text= */ false);
         }
-        if (!msg.extra_json.empty()) {
-            const json extra = json::parse(msg.extra_json);
+        if (!sanitized.extra_json.empty()) {
+            json extra = json::parse(sanitized.extra_json);
+            escape_deepseek_v4_1_image_json(extra);
             for (const auto & [k, v] : extra.items()) {
                 if (k == "__tool_call_extras") {
                     if (!jmsg.contains("tool_calls")) {
@@ -1686,7 +1728,11 @@ static common_chat_params common_chat_templates_apply_jinja(const struct common_
         messages_to_render = &trimmed_messages;
     }
     params.media_markers = chat_collect_media_markers(*messages_to_render);
-    params.messages              = src.find("｜DSML｜ calls>") != std::string::npos ?
+    const bool is_deepseek_v4_1 = src.find("｜DSML｜ calls>") != std::string::npos;
+    if (is_deepseek_v4_1 && !params.tools.is_null()) {
+        escape_deepseek_v4_1_image_json(params.tools);
+    }
+    params.messages              = is_deepseek_v4_1 ?
                                        render_message_to_json_deepseek_v4_1(*messages_to_render, tmpl.original_caps()) :
                                        render_message_to_json(*messages_to_render, tmpl.original_caps());
     params.tool_choice           = inputs.tool_choice;

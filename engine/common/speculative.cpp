@@ -1793,6 +1793,14 @@ public:
                 continue;
             }
 
+            // i540 (D-P0-06): Clean DSpark trajectory capture guard — trim any overlapping draft KV tail
+            // (pos >= p_first) before injecting so replays/rollbacks/2-pass captures never hit duplicate-pos KV collisions.
+            const llama_pos p_first = batch_in.tokens[i_batch_beg[seq_id]].pos[0];
+            const llama_pos dft_pos_max = llama_memory_seq_pos_max(llama_get_memory(ctx_dft), seq_id);
+            if (dft_pos_max >= p_first && p_first >= 0) {
+                llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, p_first, -1);
+            }
+
             for (int32_t offset = 0; offset < n_rows; offset += n_ubatch) {
                 const int32_t n_chunk = std::min(n_ubatch, n_rows - offset);
 
